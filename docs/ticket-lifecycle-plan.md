@@ -4201,6 +4201,7 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
   增加 ExternalV1 路由（复用 quotes/books 的 `DATA_GATEWAY_QUOTE_BOOK_ROUTE` 模式），
   并在路由里保留健康检查/失败显式降级——16:31 起同一端点 dial timeout（TCP
   50052 仍 open、Windows VM 在运行），说明对端 gRPC 服务会挂起，不能假设常驻；
+  **20:35 复测已恢复**：`GetHealth live=true ready=true`，可以开始接 minute 路由。
   没有可用源就不做盘中 MACD，不用日线值冒充。T0Evidence 恢复另见 A2。
 - **7.5 验收（部分已落）**：决策卡 CLI 实跑（600703）已能回答“现在什么状态、
   进价在哪、放弃/止损在哪、指标和量能什么状态”，缺数据进 `missing`；09:25 已带
