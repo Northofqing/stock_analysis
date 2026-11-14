@@ -4497,6 +4497,23 @@ OrderBook 口径、T0 选项。
 - 测试：`monitor::ticket_regime` 7/7；新增 `bse_ten_percent_gain_is_not_limit_up`。
 - ST 5% 仍未识别，原因是没有名称/`is_st` 输入；已在 7.6 P2 行注明。
 
+**2026-11-14 19:49 已部署（7.3 突破确认指标行 + 6.10 明日计划参考语义）**：
+
+- 源码 `f2787bb8a`；runtime 同步 `buy_zone_dispatch.rs`（6.10，18:56 已上线）与
+  `ticket_entry_trigger.rs` / `main.rs`（7.3）。
+- release `monitor` 55,049,928 bytes（build 12m11s）；pid 29377；
+  旧二进制保留 `monitor.bak-20261114-2000`（55,077,160 bytes）。
+- 19:54:10 `startup_health_check=degraded`（`perf_recent=false`，按惯例）。
+- 6.10：明日计划 reference 下 `买点→参考区间`、`加仓价→加仓参考`、
+  `目标价→目标参考`，footer 加“未核验成交/非下单指令”；文案审计新增
+  明日计划/明日观察池/P01/竞价量能分类。
+- 7.3：盘中突破确认触发附一行 `指标: 日线(MM-DD)…`，只读展示、不参与触发；
+  读不到就省略，不阻断推送。
+- 测试：`monitor::buy_zone_dispatch` 3/3；`monitor::ticket_entry_trigger` 14/14；
+  `cargo check --bin monitor` 无 error。
+- 验收：下一份 16:00 明日计划应出现“参考区间/非下单指令”；下一次盘中突破
+  确认应多一行指标。6.10 剩余 P01/R-07/持仓/竞价量能四态断言未补。
+
 **当前状态**：7.1 已实跑（2026-11-13，生产库副本只读，6 持仓 + 002205 共 7 张卡）：
 
 ```
