@@ -29,15 +29,29 @@ def classify(first_line: str) -> str:
         return "candidate_triggered"
     if "价格失效" in first_line or "候选失效" in first_line:
         return "price_invalidated"
-    if "持仓建议" in first_line:
+    if "持仓建议" in first_line or "持仓风险" in first_line:
         return "holding_plan"
+    if "明日观察池" in first_line:
+        return "tomorrow_watch"
+    if "明日计划" in first_line:
+        return "tomorrow_plan"
+    if "竞价热点量能" in first_line:
+        return "auction_volume"
+    if "盘前热点" in first_line:
+        return "p01"
     if "定向监控" in first_line:
         return "intraday_watch"
     return "other"
 
 
+def _without_negated_buy(text: str) -> str:
+    """「不建议买入」是负面提示，不能当成「建议买入」违规。"""
+    return text.replace("不建议买入", "")
+
+
 def audit_text(text: str, kind: str, expect: str) -> list[str]:
     errors: list[str] = []
+    body = _without_negated_buy(text)
     if kind == "auction_0925":
         if expect == "reference":
             if "竞价参考价" not in text:
@@ -47,7 +61,7 @@ def audit_text(text: str, kind: str, expect: str) -> list[str]:
         if "T+1 不可卖" not in text:
             errors.append("缺少「T+1 不可卖」")
     elif kind == "candidate_triggered":
-        if "低吸参考" in text:
+        if "低吸参考" in body:
             errors.append("仍出现「低吸参考」")
         if "参考区间" not in text:
             errors.append("缺少「参考区间」")
@@ -55,11 +69,41 @@ def audit_text(text: str, kind: str, expect: str) -> list[str]:
             errors.append("缺少「非自动买入」")
     elif kind == "price_invalidated":
         for word in ("买价", "低吸", "建议买入", "保证成交"):
-            if word in text:
+            if word in body:
                 errors.append(f"出现「{word}」")
     elif kind == "holding_plan":
         if "非下单指令" not in text:
             errors.append("缺少「非下单指令」")
+    elif kind == "tomorrow_watch":
+        if expect == "reference":
+            if "参考区间" not in text:
+                errors.append("缺少「参考区间」")
+            if "未核验成交" not in text:
+                errors.append("缺少「未核验成交」")
+        for word in ("低吸", "买价", "建议买入", "保证成交"):
+            if word in body:
+                errors.append(f"出现「{word}」")
+    elif kind == "tomorrow_plan":
+        if expect == "reference":
+            if "参考区间" not in text:
+                errors.append("缺少「参考区间」")
+            if "非下单指令" not in text:
+                errors.append("缺少「非下单指令」")
+        for word in ("买点", "加仓价", "目标价", "买价", "建议买入", "保证成交"):
+            if word in body:
+                errors.append(f"出现「{word}」")
+    elif kind == "auction_volume":
+        if "非下单指令" not in text and "辅助建议" not in text:
+            errors.append("缺少「非下单指令/辅助建议」")
+        for word in ("买价", "建议买入", "保证成交"):
+            if word in body:
+                errors.append(f"出现「{word}」")
+    elif kind == "p01":
+        if "样本观察" not in text:
+            errors.append("缺少「样本观察」")
+        for word in ("建议买入", "保证成交", "买价"):
+            if word in body:
+                errors.append(f"出现「{word}」")
     elif kind == "intraday_watch":
         for word in ("保证成交", "可执行"):
             if word in text:

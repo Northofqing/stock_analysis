@@ -45,10 +45,13 @@ pub struct PlanRow {
     pub prev_high: Option<f64>,
 }
 
-/// 突破确认行的文案。两个价格是两种执行方式：买点是回踩区间，
+/// 突破确认行的文案。两个价格是两种执行方式：参考区间是回踩区间，
 /// 突破确认是站上昨高才追；缺失时明写缺失，不用 0 代替（BR-222）。
-fn breakout_confirmation_line(prev_high: Option<f64>) -> String {
+fn breakout_confirmation_line(prev_high: Option<f64>, reference: bool) -> String {
     match prev_high {
+        Some(value) if reference => {
+            format!("  突破参考：站上 {value:.2}（未核验成交，非自动买入）")
+        }
         Some(value) => format!("  突破确认：站上 {value:.2} 才追"),
         None => "  突破确认：缺失（无日线）".to_string(),
     }
@@ -78,6 +81,9 @@ fn prev_high_on_or_before(conn: &mut SqliteConnection, code: &str, as_of: &str) 
 impl PlanRow {
     /// 观察池票的渲染（新买入）。
     pub fn render(&self) -> String {
+        let reference =
+            crate::monitor::output_contract::reference_language_enabled();
+        let entry_label = if reference { "参考区间" } else { "买点" };
         let mut lines: Vec<String> = Vec::new();
         lines.push(format!("{}  收盘 {}", self.label, self.zone.close));
 
@@ -89,16 +95,16 @@ impl PlanRow {
 
         match (self.zone.entry_low, self.zone.entry_high) {
             (Some(low), Some(high)) => {
-                lines.push(format!("  买点：{low}-{high}"));
-                lines.push(breakout_confirmation_line(self.prev_high));
+                lines.push(format!("  {entry_label}：{low}-{high}"));
+                lines.push(breakout_confirmation_line(self.prev_high, reference));
             }
             _ if self.zone.overheated => {
-                lines.push("  买点：不给（超买/异动，不参与）".to_string())
+                lines.push(format!("  {entry_label}：不给（超买/异动，不参与）"))
             }
             _ if self.zone.at_support => {
-                lines.push("  买点：不给（已在 20 日低点附近，不追）".to_string())
+                lines.push(format!("  {entry_label}：不给（已在 20 日低点附近，不追）"))
             }
-            _ => lines.push("  买点：不给（均线数据不足）".to_string()),
+            _ => lines.push(format!("  {entry_label}：不给（均线数据不足）")),
         }
 
         if !self.zone.trigger.is_empty() {
@@ -368,6 +374,9 @@ SELECT code, MIN(source) AS source, MIN(open_date) AS open_date
 /// 生成明日计划文本。空池返回提示文本（不是错误）。
 pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> {
     let mut conn = db.get_conn().map_err(|error| error.to_string())?;
+    let reference = crate::monitor::output_contract::reference_language_enabled();
+    let entry_label = if reference { "参考区间" } else { "买点" };
+    let add_label = if reference { "加仓参考" } else { "加仓价" };
 
     // 持仓：只读 open。`load_positions` 已按 status 过滤，这里不再重复判断
     // （`PositionStatus` 只有 Holding/Watching，没有 Open 变体）。
@@ -451,8 +460,10 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
     } else {
         parts.push(String::new());
         parts.push(format!(
-            "💼 持仓 {} 只（只给加仓/止损，不给买点）",
-            holdings.len()
+            "💼 持仓 {} 只（只给{} / 止损，不给{}）",
+            holdings.len(),
+            add_label,
+            entry_label
         ));
         let mut ordered = holdings.clone();
         ordered.sort_by(|a, b| a.code.cmp(&b.code));
@@ -509,7 +520,7 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
                 // 加仓价：现价回踩 3% 以内，且不低于 20 日低点。
                 let add_low = (zone.close * 0.97).max(zone.low_20d.unwrap_or(0.0));
                 parts.push(format!(
-                    "  加仓价：{:.2}-{:.2}（回踩不破 20 日低点）",
+                    "  {add_label}：{:.2}-{:.2}（回踩不破 20 日低点）",
                     add_low, zone.close
                 ));
                 if let Some(abandon) = zone.abandon {
@@ -517,7 +528,7 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
                 }
                 // 批 2.10（拓 3.1）：止盈侧只给参考线，不做自动卖。
                 if let Some(high) = zone.high_20d {
-                    parts.push(format!("  目标价：{high:.2}（20 日最高，参考）"));
+                    parts.push(format!("  目标参考：{high:.2}（20 日最高）"));
                 }
                 if let Some(low5) = recent_low(&mut conn, &position.code, as_of, 5) {
                     let trail = low5.max(position.cost_price);
@@ -526,7 +537,7 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
                     ));
                 }
             } else {
-                parts.push("  加仓价：不给（日线数据缺失）".to_string());
+                parts.push(format!("  {add_label}：不给（日线数据缺失）"));
             }
         }
     }
@@ -548,7 +559,7 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
             let used_days = trading_days_since(&mut conn, open_date, as_of);
             if used_days > WATCH_TTL_TRADING_DAYS {
                 expired.push(format!(
-                    "{code}（观察 {used_days} 个交易日未触发买点，超过 {WATCH_TTL_TRADING_DAYS} 日上限）"
+                    "{code}（观察 {used_days} 个交易日未触发{entry_label}，超过 {WATCH_TTL_TRADING_DAYS} 日上限）"
                 ));
                 continue;
             }
@@ -587,7 +598,7 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
                     {
                         if abandon >= low {
                             rejected.push(format!(
-                                "{code}（放弃价 {abandon} 不低于买点下限 {low}，口径矛盾）"
+                                "{code}（放弃价 {abandon} 不低于{entry_label}下限 {low}，口径矛盾）"
                             ));
                             continue;
                         }
@@ -789,11 +800,16 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
     }
 
     parts.push(String::new());
-    parts.push(
+    parts.push(if reference {
+        "口径：参考区间/放弃价来自收盘后均线与 20 日区间；仓位按 2% 风险预算算，\
+         受 30% 单票上限约束。参考价，未核验成交；持仓段只给加仓参考/止损，\
+         参考区间仅对新买入候选给出；辅助建议, 非下单指令。"
+            .to_string()
+    } else {
         "口径：买点/放弃价来自收盘后均线与 20 日区间；仓位按 2% 风险预算算，\
          受 30% 单票上限约束。持仓段只给加仓/止损，买点仅对新买入候选给出。"
-            .to_string(),
-    );
+            .to_string()
+    });
 
     Ok(parts.join("\n"))
 }
@@ -804,9 +820,13 @@ mod tests {
 
     #[test]
     fn breakout_confirmation_line_marks_missing_without_zero() {
-        assert!(breakout_confirmation_line(Some(13.88)).contains("站上 13.88"));
-        assert!(breakout_confirmation_line(None).contains("缺失"));
-        assert!(!breakout_confirmation_line(None).contains("0.00"));
+        assert!(breakout_confirmation_line(Some(13.88), false).contains("站上 13.88"));
+        assert!(breakout_confirmation_line(None, false).contains("缺失"));
+        assert!(!breakout_confirmation_line(None, false).contains("0.00"));
+        let reference = breakout_confirmation_line(Some(13.88), true);
+        assert!(reference.contains("突破参考"));
+        assert!(reference.contains("未核验成交"));
+        assert!(reference.contains("非自动买入"));
     }
 
     #[test]

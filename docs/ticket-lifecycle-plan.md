@@ -1814,7 +1814,7 @@ PositionContext{Held,NoPosition,Unknown}` 与 `risk_note`；参考价正文前�
 | `push_templates::render_candidate_triggered` / `render_candidate_invalidated`（突破确认） | “低吸参考”“止损”“需人工确认”，已带证据质量行 | 把“低吸参考”改成“参考区间（未核验成交）”；输出证据包状态和失效原因，不把触发写成成交 |
 | `push_templates::render_tomorrow_watch`（R-07 明日观察池） | “触发 / 低吸 lo~hi / 止损”，来源和理由 | 改为“参考区间 / 失效价”；标来源与证据等级；无证据不得写“低吸” |
 | `push_templates::render_holding_plan` / `render_holding_event`（持仓） | “成本参考价位 / 止损线 / 可用股数”，已有“非下单指令” | 明确“参考价”，补持仓上下文和行情证据状态；无可用行情时不写确定价位 |
-| `buy_zone_dispatch` 明日计划正文（非 `push_templates`） | “买点 / 止损 / 仓位建议”，持仓段只给加仓/止损 | 同样按“参考价/参考区间”口径；与证据包字段对账，不只改模板函数 |
+| `buy_zone_dispatch` 明日计划正文（非 `push_templates`） | “买点 / 止损 / 仓位建议”，持仓段只给加仓/止损 | 已改（2026-11-14）：reference 下 `买点→参考区间`、`加仓价→加仓参考`、`目标价→目标参考`，footer 加「未核验成交/非下单指令」；legacy 文案保留 |
 | `push_templates::render_auction_volume`（盘中竞价热点） | “观察池今日… 辅助建议，非下单指令” | 不含个股买价；保留“非下单指令”，不得新增“买价”字样 |
 
 **模板验收（不是只看 render 编译通过）：**
@@ -1826,6 +1826,13 @@ PositionContext{Held,NoPosition,Unknown}` 与 `risk_note`；参考价正文前�
 4. 用 `data/push_log/` 或 `delivery_decisions` 的 `rendered_content` 与同一 ticket
    证据包逐字段对账；正文与证据包不一致时审计判 `FAIL`，不能只看日志“已推送”；
 5. 新增模板或新增输出字段时，必须先补本矩阵和对应四态用例，否则不允许上线。
+
+**2026-11-14 矩阵复查（脚本 `scripts/ticket_push_wording_audit.py`）**：
+脚本已覆盖 P01 / 09:25 / 突破确认 / 价格失效 / 持仓 / 明日观察池 / 明日计划 /
+竞价量能 / 定向监控 九类。11-14 实跑抓到明日计划仍用 `买点/加仓价/目标价`
+且缺 `非下单指令`；已按 reference 语义改 `buy_zone_dispatch`。11-14 的旧消息
+仍会 FAIL，属改动前存量；下一份 16:00 明日计划起按新文案验收。11-12 的
+09:25/突破确认 FAIL 同样是 WP5 切换前存量，不作为当前模板结论。
 
 ### 11.5 交付顺序与验收门
 
