@@ -4160,7 +4160,7 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
 | 技术指标 | 计算模块齐全：MACD/KDJ/SKDJ/RSI/背离/多周期；但只进 pipeline 评分与 offline sell_reminder，**未进任何 ticket/盘中推送** | `src/indicators/{macd,kdj,skdj,rsi,cross,divergence}.rs`、`src/strategy/boll_macd.rs`；`grep ticket_card` 之前为 0 |
 | 量能/量比 | 日线 `stock_daily.volume_ratio` 有值；实时 `TopStock.volume_ratio`（f10）有值；但没有把量比与进出场放在同一张卡上 | `stock_daily` 11-12 每票有 volume_ratio；`market_data::TopStock` |
 | 进出场 | 提案有回踩区间/突破确认/放弃价；持仓有止损参考线与动作倾向；但三处分散，没有“进/出/状态”统一视图 | `ticket_decision::DecisionContext`、`buy_zone`、`holding_plan::position_intent` |
-| 分钟级指标 | 无分钟 K 表；TDX 5 分钟源当前不可用（T0Evidence 同一根因）；ExternalV1/腾讯分钟线未评估 | `sqlite_master` 无 minute/kline 表；A2 记录 |
+| 分钟级指标 | 无分钟 K 表；ExternalV1 合同有 `MinuteData`，2026-11-14 `GetCapabilities` 实测 `ADMITTED/runtimeAvailable=true`（Tencent/Sina/Tdx）；但主仓 `MarketCapabilitiesGateway::minute_data` 走本地桥 `MinuteData`（`market_capabilities.rs:160`），本地桥分钟源是 TDX（当前不可用），ticket 路径未接 ExternalV1 | `market.proto:322`；`src/data_gateway/market_capabilities.rs:146-168`；capability 非端到端验证 |
 
 **P7 实施项**：
 
@@ -4178,7 +4178,13 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
 - **7.3 盘中感知（未做）**：09:25/定向监控/突破确认正文附一行指标与区间状态，
   仅在状态变化（进入区间/触发/失效）时推；盘中仍只叠现价/涨跌幅/量比，
   日线指标明确标注日期。
-- **7.4 分钟级指标（未做，依赖数据源）**：先评估 ExternalV1/腾讯 5 分钟线；
+- **7.4 分钟级指标（未做，缺 ExternalV1 路由而非换源）**：ExternalV1 合同已有
+  `MinuteData`（`market.proto:322`），2026-11-14 `GetCapabilities` 实测
+  `ADMITTED/runtimeAvailable=true`（Tencent/Sina/Tdx）；但主仓
+  `MarketCapabilitiesGateway::minute_data` 只走本地桥 `MinuteData`
+  （`market_capabilities.rs:160`），本地桥分钟源是 TDX（当前不可用）。
+  下一步评估给 minute 增加 ExternalV1 路由（复用 quotes/books 的
+  `DATA_GATEWAY_QUOTE_BOOK_ROUTE` 模式），并先用一次真实请求做端到端验证；
   没有可用源就不做盘中 MACD，不用日线值冒充。T0Evidence 恢复另见 A2。
 - **7.5 验收（部分已落）**：决策卡 CLI 实跑（600703）已能回答“现在什么状态、
   进价在哪、放弃/止损在哪、指标和量能什么状态”，缺数据进 `missing`；09:25 已带
@@ -4433,6 +4439,22 @@ OrderBook 口径、T0 选项。
 - 验收：11-16 15:40 提案轮看候选数（基线 9）与无 `[dual]` 日志；
   11-16 21:00 R-07 每票多一行“指标: 日线(…)”；若 21:00 当日日线未入库，
   行内日期为上一交易日（11-13 实测日线行 21:34 CST 才写入）。
+
+**2026-11-14 16:23 已部署（量比台账 + 诚实触发文案）**：
+
+- 源码 `e4ca90ce2`；runtime 同步 `buy_zone.rs` / `ticket_entry_proposal.rs`，
+  同步前 runtime 版本 == `e2f2524b2`（未夹带其他改动）。
+- release `monitor` 55,068,656 bytes（build 20m10s）；pid 70864；
+  旧二进制保留 `target/release/monitor.bak-20261114-1455`（55,095,136 bytes）。
+- 16:27:02 `startup_health_check=degraded`（`perf_recent=false`，按惯例）；
+  16:23:56 `selection-v2 capability=disabled reason_code=activation_not_effective`
+  （与本次改动无关，见 data-gap B1）。
+- 二进制字节校验：新 `量比未校验` 命中；`确认条件：量比` 为 -1；旧二进制
+  `确认条件：量比` 命中、`量比未校验` 为 -1。
+- 影响边界：只改提案触发说明文案，不改价位/选票/触发逻辑；已写入库的旧提案
+  文本不变，重启后的新提案才用新文案。
+- 验收：下一轮提案（11-16 15:40）正文应出现“量比未校验（自行确认）”，
+  不再出现“确认条件：量比>1.2”。
 
 **当前状态**：7.1 已实跑（2026-11-13，生产库副本只读，6 持仓 + 002205 共 7 张卡）：
 
