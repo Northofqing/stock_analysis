@@ -4187,9 +4187,10 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
   （MM-DD 提案）”；没有提案写“计划: 无（等 15:40 生成）”。
   已落：逐票“指标: 日线(MM-DD) …”行（09:00 只读 `business_date` 前已收盘日线）；
   无正式提案时用 `buy_zone` 生成“临时参考”区间，并标“无正式提案，非自动买入”。
-- **7.3 盘中感知（部分已落）**：09:25 已有完整日线指标/量比/区间状态；定向监控已有
-  量价/提案区间/state_key；突破确认正文只有区间，不含日线指标。盘中仍只叠现价/
-  涨跌幅/量比。剩余：给突破确认/盘中正文补指标行，或明确不做。
+- **7.3 盘中感知（已落 2026-11-14）**：09:25 有完整日线指标/量比/区间状态；
+  定向监控有量价/提案区间/state_key；突破确认触发附一行日线指标
+  （`TriggerHit::render_with`，只读不参与触发）；R-07 有日线指标行。
+  盘中仍保留现价/涨跌幅，指标一律标日线日期，不冒充盘中。
 - **7.4 分钟级指标（未做，缺 ExternalV1 路由而非换源）**：ExternalV1 合同已有
   `MinuteData`（`market.proto:322`），2026-11-14 `GetCapabilities` 实测
   `ADMITTED/runtimeAvailable=true`（Tencent/Sina/Tdx）；同日 16:29 用 mTLS
@@ -4239,7 +4240,7 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
 |---|---|---|---|---|
 | P0 | 量比不参与决策 | `EntryPolicy::evaluate_with_trigger_level` 只判价位；`confirmation=price_only`、`missing_fields` 含 `volume_ratio`（`ticket_decision.rs:11-12,348-403`）；`buy_zone.volume_ratio` 只展示（`buy_zone.rs:421,467`） | 提案文案写“量比>1.2 才算有效”，系统实际不校验；用户看到的是未兑现的条件 | 文案已改“量比未校验（自行确认）”（2026-11-14）；首版台账无优势，A 门未做 |
 | P0 | P01 有价不显示 | `P01BoundHead` 已有 `recommend_price/streak/sealed_amount/turnover/break_count`（`p01.rs:220-242`），`render_bound_preopen_news_hot` 只用 name/code/concept/news（`push_templates.rs:18353-18373`） | 盘前热点只有故事，没有价格/买点 | 已落：价格行＋计划价位＋日线指标（2026-11-13） |
-| P0 | 09:25/定向监控/R-07 无量比/指标 | `PriceLine` 无 volume 字段（`ticket_auction_price.rs:128-149`）；定向监控只 render code/name/price/change（`watch_pool_monitor.rs:63-68`）；R-07 只有 trigger/lo/hi/stop/reason（`push_templates.rs:2849-2878`） | 用户“感知不到走势/量能/指标” | 09:25/定向监控已落；R-07 已落并部署（2026-11-14 14:55） |
+| P0 | 09:25/定向监控/R-07 无量比/指标 | `PriceLine` 无 volume 字段（`ticket_auction_price.rs:128-149`）；定向监控只 render code/name/price/change（`watch_pool_monitor.rs:63-68`）；R-07 只有 trigger/lo/hi/stop/reason（`push_templates.rs:2849-2878`） | 用户“感知不到走势/量能/指标” | 09:25/定向监控已落；R-07 已落并部署（2026-11-14 14:55）；突破确认已加日线指标行（2026-11-14） |
 | P0 | 持仓只有成本止损 | `holding_plan::position_intent` 只用 `cost*0.92` 与浮盈阈值（`holding_plan.rs:36-60`），无 MA20/ATR/结构位 | 深度浮亏时“止损线”远高于现价，不可执行 | 卡已标“已跌破”；技术止损单列规则，先不擅自加 |
 | P1 | 无分钟 K | `sqlite_master` 无 minute/kline 表；TDX 5min 源不可用（A2） | 盘中 MACD/KDJ 做不了 | 7.4，先评估 ExternalV1/腾讯分钟线 |
 | P1 | `is_limit_up` 死字段 | `stock_daily` 11-10..11-12 `SUM(is_limit_up)=0`；无 `SELECT ... FROM stock_daily` 消费者；现用 `pct_chg >= limit_up_pct` 计算 | 任何依赖该列的判断都会误判 | 不使用该列；后续清理或回填 |
@@ -4345,9 +4346,9 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
 **2026-11-14 状态校正（按代码/日志复核，不改行为）**：
 已完成：6.9 统一入口（11-12 65 PASS）、6.5 P01/09:25/盘中公告接线、12.4.7 读路径切读、
 券商导入防呆（待 dry-run 确认 7475）、BSE 30% 涨停阈值。
-部分完成：7.3（09:25/定向监控已带指标/量价，突破确认只有区间）、6.6（external 预取 +
-CLI 已落，monitor 盘后调度/09:25 读缓存未做）、6.10（candidate_triggered 已修，矩阵未做）、
-定向监控（状态机已落，每日上限未定）。
+部分完成：6.6（external 预取 + CLI 已落，monitor 盘后调度/09:25 读缓存未做）、
+6.10（candidate_triggered/明日计划已修，P01/R-07/持仓/竞价量能四态未补）。
+已落：7.3（09:25/定向监控/突破确认/R-07 均带指标或量价状态）。
 未做：7.4 分钟路由、09:25 趋势复核、持仓技术退出硬规则、P-02 价位、ST 5%、OrderBook 口径、
 MACD 参数确认、实时账户/成交回执、6.8 时间门、WP8 切 new、per-push 数据依赖。
 

@@ -249,6 +249,11 @@ impl TriggerHit {
     }
 
     pub fn render(&self) -> String {
+        self.render_with(None)
+    }
+
+    /// 7.3：盘中触发正文可附一行日线指标（只读展示，不参与触发判定）。
+    pub fn render_with(&self, daily_note: Option<&str>) -> String {
         let head = match self.action {
             HitAction::Triggered => "⚡ 突破确认",
             HitAction::Invalidated => "⚠ 价格失效",
@@ -266,13 +271,17 @@ impl TriggerHit {
             HitAction::Triggered => "｜未核验成交，非自动买入",
             HitAction::Invalidated => "",
         };
-        format!(
+        let mut out = format!(
             "{head} {label} 现价 {:.2}（{:+.2}%）— {}｜{}{suffix}",
             self.price,
             self.change_pct,
             self.regime.label(),
             self.basis()
-        )
+        );
+        if let Some(note) = daily_note.filter(|note| !note.is_empty()) {
+            out.push_str(&format!("\n  指标: {note}"));
+        }
+        out
     }
 }
 
@@ -1410,6 +1419,12 @@ mod tests {
         assert!(text.contains("002696"));
         // 6.10：触发不是成交，正文必须带参考语义。
         assert!(text.contains("未核验成交，非自动买入"));
+
+        // 7.3：日线指标只读追加，不改变触发判定。
+        let with_note = hit.render_with(Some("日线(11-13)：MACD 金叉 柱0.12"));
+        assert!(with_note.contains("\n  指标: 日线(11-13)：MACD 金叉 柱0.12"));
+        assert!(with_note.contains("未核验成交，非自动买入"));
+        assert!(!hit.render_with(None).contains("指标:"));
 
         // 名称缺失时调用方回退成代码，不应把代码打印两遍。
         let mut fallback = hit.clone();

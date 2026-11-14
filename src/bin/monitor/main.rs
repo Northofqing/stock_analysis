@@ -15802,7 +15802,18 @@ async fn watch_pool_monitor_loop() {
                                         hit.action.as_str(),
                                         hit.basis()
                                     );
-                                    let text = format!("【{}】", date_text) + &hit.render();
+                                    // 7.3：盘中触发附一行日线指标；读不到就省略，不阻断推送。
+                                    let daily_note = db.get_conn().ok().and_then(|mut conn| {
+                                        stock_analysis::monitor::ticket_card::daily_note_before(
+                                            &mut conn,
+                                            &hit.code,
+                                            &date_text,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                    });
+                                    let text = format!("【{}】", date_text)
+                                        + &hit.render_with(daily_note.as_deref());
                                     if !crate::notify::push_wechat(&text).await {
                                         log::warn!("[触发确认] {} 推送失败（事件已记账）", hit.code);
                                     }
