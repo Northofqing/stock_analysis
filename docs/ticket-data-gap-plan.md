@@ -181,10 +181,11 @@ T0Advice 在 T0 修好前继续显式 unavailable，绝不用 stale T0 标记 Or
   （输出新 hash）+ 人工 review + 写回 + 重启；B) 把权益新闻评估从 selection-v2
   解耦（需设计评审，改变门禁语义）。
 
-首选修法：2026-11-14 已按 **B（解耦）** 落地：`live_news_ai_scope` 不再要求
-`selection_enabled`，交易/竞价时段一律返回 `EquityAndPublic`；selection-v2 只影响
-选票，不再挡住股票级新闻采集。待 11-16 盘中验收 `target_code` 非空；若仍为 0，
-再回到 A（激活仪式）或 C（规则映射）。
+首选修法：2026-11-14 已按 **B（解耦）** 落地：启动时不再用
+`uninitialized_global_news_pipeline_registration`（0 feeds），新闻源始终初始化；
+`live_news_ai_scope` 也不再要求 `selection_enabled`，交易/竞价时段一律返回
+`EquityAndPublic`。selection-v2 只影响选票，不再挡住股票级新闻采集。待 11-16
+盘中验收 `target_code` 非空；若仍为 0，再回到 A（激活仪式）或 C（规则映射）。
 
 备选：用 `news_items`/公告标题做确定性的“公司名/代码 → 股票”映射，产出低证据等级的 catalyst；
 不能冒充 AI 评估。
@@ -301,9 +302,10 @@ f62 用这份映射选票；确保 `eastmoney_members` 有数据。
   重启，P0-2 换源（Tencent/Sina 订单簿或等待 TDX 恢复）需要单独决定。
 - **A3 MoneyFlow：无需改代码**。`Capability::MoneyFlow` 已是非关键能力，
   `is_critical=false`；不做备源、不做额外 try/catch。
-- **B1 news：已按 B 解耦（2026-11-14），待实盘验收**。`live_news_ai_scope` 不再要求
-  `selection_enabled`，交易/竞价时段一律评估权益候选；股票级 `news_ai_assessment`
-  是否恢复以 11-16 盘中 `target_code` 非空为准，不能提前宣称恢复。
+- **B1 news：已按 B 解耦（2026-11-14），待实盘验收**。启动时始终初始化新闻源
+  （`main.rs` 不再走 uninitialized 0-feed 注册），`live_news_ai_scope` 也不再要求
+  `selection_enabled`；股票级 `news_ai_assessment` 是否恢复以 11-16 盘中
+  `target_code` 非空为准，不能提前宣称恢复。
 - **B2 mf：未开始**（2026-11-14 核实：`eastmoney_members` 表不存在，f62 每天
   100 行但无成分映射；`board_member` 仅 157 个 TDX 板块名）。需要东财板块→成分映射；`BoardFlows` 仍报 server internal error，
   本轮没有加静态映射。

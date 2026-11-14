@@ -6244,19 +6244,15 @@ async fn main() {
         }
     );
 
-    // BR-174/BR-183: only initialize the receipt-gated global-news pipeline
-    // after selection-v2 activation is released. The disabled capability must
-    // not claim provider readiness or warm notification state.
-    let news_registration = if selection_v2_enabled {
-        let news_registration = news_aggregator_init::init_global_news_pipeline();
-        log::info!(
-            "[v17.4][BR-174] NewsAggregator 已初始化 ({} feeds registered)",
-            news_registration.feed_count
-        );
-        news_registration
-    } else {
-        news_aggregator_init::uninitialized_global_news_pipeline_registration()
-    };
+    // 2026-11-14 B1：新闻采集不再等 selection-v2 激活。此前 selection 关闭时
+    // 走 uninitialized 注册（0 feeds），股票级 news_ai_assessment 整月断供；
+    // selection 只应影响选票/候选 ingest，不应让新闻源整体不注册。
+    let news_registration = news_aggregator_init::init_global_news_pipeline();
+    log::info!(
+        "[v17.4][BR-174] NewsAggregator 已初始化 ({} feeds registered; selection_v2_enabled={})",
+        news_registration.feed_count,
+        selection_v2_enabled
+    );
     let br196_news_capability = match br196_test_delivery::capture_news_process_capability(
         selection_v2_enabled,
         news_registration.feed_count,
