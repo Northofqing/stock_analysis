@@ -4515,6 +4515,21 @@ OrderBook 口径、T0 选项。
 - 验收：下一份 16:00 明日计划应出现“参考区间/非下单指令”；下一次盘中突破
   确认应多一行指标。6.10 剩余 P01/R-07/持仓/竞价量能四态断言未补。
 
+**2026-11-14 20:29 已部署（B1 新闻解耦 + 定向监控每日上限 4）**：
+
+- 源码 `d5414823e`（含 `23a16997a`）；runtime 同步 `news_ai_shadow.rs`、`main.rs`。
+- release `monitor` 55,026,792 bytes（增量 build 2m21s）；pid 35816；
+  旧二进制保留 `monitor.bak-20261114-2027`（55,075,264 bytes）。
+- 20:32:04 `startup_health_check=degraded`（`perf_recent=false`，按惯例）。
+- B1 解耦两处都生效：启动不再走 uninitialized 0-feed 注册；20:30:09 日志
+  `NewsAggregator 已初始化 (4 feeds registered; selection_v2_enabled=false)`，
+  即 selection-v2 仍 disabled 但新闻源已注册。`live_news_ai_scope` 同步不再要求
+  selection_enabled。
+- 定向监控：每票每日 L1 推送上限 4 条，按日期重置；状态机/30 分钟窗不变。
+- 验收边界：现在是周六收盘后，`live_news_ai_scope` 只在交易/竞价时段评估权益，
+  所以**不能**用今天的 `news_ai_assessment` 判断恢复；以 11-16 盘中
+  `target_code` 非空为准。定向监控上限以 11-16 盘中每票条数 ≤4 为准。
+
 **当前状态**：7.1 已实跑（2026-11-13，生产库副本只读，6 持仓 + 002205 共 7 张卡）：
 
 ```
