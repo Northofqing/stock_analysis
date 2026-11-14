@@ -41,7 +41,7 @@ use crate::market_domain::{
     NorthboundChannel, PositiveU32, Price, Ratio,
 };
 use crate::selection::schema_v2::OutcomeTransportAttemptPreimage;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use serde_json::Value;
 
 /// bridge 缺证据时的 capability 标记 (audit_outcome=invalid_evidence)。
@@ -735,6 +735,82 @@ pub fn minute_data(q: &QueryResult) -> Result<GatewayBatch<MarketMinutePoint>, G
         records,
         evidence: ev,
     })
+}
+
+/// 7.4 ExternalV1 分钟线：每条 record 是一个 minute_point，`minute_at` 为
+/// `YYYY-MM-DD HH:MM`（交易所本地 +08:00），不是本地桥的 RFC3339。只接受
+/// `status=Available` 且 instrument.code 与请求票一致，避免错票/停牌记录混入。
+pub fn external_minute_data(
+    q: &QueryResult,
+    expected_code: &str,
+) -> Result<GatewayBatch<MarketMinutePoint>, GatewayError> {
+    let capability = "MarketMinuteData";
+    let ev = evidence_of(q, capability)?;
+    if q.records.is_empty() {
+        return Ok(GatewayBatch::VerifiedEmpty(ev));
+    }
+    let observed_at = record_observed_at(q, capability)?;
+    let records: Vec<MarketMinutePoint> = q
+        .records
+        .iter()
+        .map(|record| {
+            let v: Value = serde_json::from_slice(&record.data)
+                .map_err(|e| err(capability, format!("minute_point 记录非 JSON: {e}")))?;
+            let code = v
+                .get("instrument")
+                .and_then(|instrument| instrument.get("code"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| err(capability, "minute_point 缺 instrument.code"))?;
+            if code != expected_code {
+                return Err(err(
+                    capability,
+                    format!("minute_point 票号不一致: 期望 {expected_code}, 实际 {code}"),
+                ));
+            }
+            let status = as_str(&v, "status", capability)?;
+            if status != "Available" {
+                return Err(err(
+                    capability,
+                    format!("minute_point 状态 {status}（票 {code}）"),
+                ));
+            }
+            Ok(MarketMinutePoint {
+                code: code.to_owned(),
+                minute_at: external_minute_at(&v, capability)?,
+                price: as_f64(&v, "price", capability)?,
+                cumulative_quantity: as_f64(&v, "cumulative_quantity", capability)?,
+                cumulative_amount: v.get("cumulative_amount").and_then(Value::as_f64),
+                source_at: as_rfc3339(&v, "source_at", capability)?,
+                observed_at,
+                provider: ev.provider,
+                batch_id: ev.batch_id.clone(),
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(GatewayBatch::Available {
+        records,
+        evidence: ev,
+    })
+}
+
+fn external_minute_at(
+    v: &Value,
+    capability: &'static str,
+) -> Result<DateTime<Utc>, GatewayError> {
+    let text = as_str(v, "minute_at", capability)?;
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(&text) {
+        return Ok(parsed.with_timezone(&Utc));
+    }
+    let naive = NaiveDateTime::parse_from_str(&text, "%Y-%m-%d %H:%M").map_err(|e| {
+        err(
+            capability,
+            format!("minute_at 非法 {text:?}（期望 YYYY-MM-DD HH:MM）: {e}"),
+        )
+    })?;
+    chrono::FixedOffset::east_opt(8 * 3600)
+        .and_then(|offset| offset.from_local_datetime(&naive).single())
+        .map(|dt| dt.with_timezone(&Utc))
+        .ok_or_else(|| err(capability, format!("minute_at 无法映射到 +08:00: {text}")))
 }
 
 /// 盘口 5 档。视图: delegate.rs fetch_order_books (:235-244)
@@ -4393,6 +4469,22 @@ mod tests {
 
     /// 2026-10-17 对端实测帧：公告记录没有顶层 `code` / `url`，
     /// 代码在 `instrument.code`，链接在 `canonical_url`。
+    #[test]
+    fn external_minute_at_maps_exchange_local_time_to_utc() {
+        let local = serde_json::json!({"minute_at": "2026-11-13 09:31"});
+        assert_eq!(
+            external_minute_at(&local, "MarketMinuteData").expect("local minute_at"),
+            Utc.with_ymd_and_hms(2026, 11, 13, 1, 31, 0).unwrap()
+        );
+        let rfc = serde_json::json!({"minute_at": "2026-11-13T09:31:00+08:00"});
+        assert_eq!(
+            external_minute_at(&rfc, "MarketMinuteData").expect("rfc3339 minute_at"),
+            Utc.with_ymd_and_hms(2026, 11, 13, 1, 31, 0).unwrap()
+        );
+        assert!(external_minute_at(&serde_json::json!({"minute_at": "09:31"}), "MarketMinuteData")
+            .is_err());
+    }
+
     #[test]
     fn announcement_reads_instrument_code_and_canonical_url() {
         let record = serde_json::json!({

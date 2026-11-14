@@ -157,7 +157,18 @@ impl MarketCapabilitiesGateway {
         let request_hash = acquisition_request_hash(MINUTE_CAPABILITY, &canonical);
         // P4 M2 钩子: remote gRPC → gRPC 通道 (fail-closed, 连接失败
         // 也走 audit 对等, 不绕过 DataAcquisitionAuditRecord)。
+        // 7.4：本地桥 TDX 分钟源自 11-13 起不可用；默认走 ExternalV1（Sina），
+        // `DATA_GATEWAY_MINUTE_ROUTE=local` 可回退本地桥。两条路都保留审计。
+        let route_external = std::env::var("DATA_GATEWAY_MINUTE_ROUTE")
+            .map(|value| !value.eq_ignore_ascii_case("local"))
+            .unwrap_or(true);
         match super::grpc_source::bridge_for("MinuteData") {
+            Ok(bridge) if route_external => {
+                let result = bridge
+                    .minute_data_external_async(&storage_code, date)
+                    .await;
+                return audit_routed_gateway_result(MINUTE_CAPABILITY, &request_hash, result);
+            }
             Ok(bridge) => {
                 let result = bridge.minute_data_async(&storage_code).await;
                 return audit_routed_gateway_result(MINUTE_CAPABILITY, &request_hash, result);

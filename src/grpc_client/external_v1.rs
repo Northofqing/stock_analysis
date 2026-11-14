@@ -521,6 +521,22 @@ pub fn build_external_native_query_request(
                 serde_json::json!({ "instruments": instruments }),
             )
         }
+        ExternalOperation::MinuteData => {
+            // 7.4：分钟线走 ExternalV1；Sina 是唯一本轮实测 complete=true 的源，
+            // Tencent 返回 10054，Tdx 仅交易时段。日期可选，服务端默认最近交易日。
+            ensure_only_keys(&params, &["instrument", "date"])?;
+            let instrument = required_instrument(&params)?;
+            let mut data = serde_json::json!({ "instrument": instrument });
+            if let Some(date) = params.get("date") {
+                data["date"] = Value::String(parse_iso_date(date)?.to_string());
+            }
+            (
+                "magic.market.minute_data.request",
+                1,
+                "Sina".to_owned(),
+                data,
+            )
+        }
         _ => return Err(ExternalContractError::UndeliveredOperation),
     };
     assemble_request(schema, schema_version, preferred_provider, data)
@@ -709,6 +725,36 @@ mod tests {
         let payload = request.payload.expect("external request payload");
         let data = serde_json::from_slice(&payload.data).expect("external request JSON");
         (payload.schema, data, request.allow_unadmitted)
+    }
+
+    #[test]
+    fn minute_data_uses_sina_schema_and_optional_date() {
+        let instrument = json!({
+            "exchange": "Shanghai", "code": "600703", "asset_class": "Equity"
+        });
+        let request = build_external_native_query_request(
+            ExternalOperation::MinuteData,
+            json!({"instrument": instrument.clone()}),
+        )
+        .expect("published MinuteData contract");
+        assert_eq!(request.preferred_provider, "Sina");
+        let (schema, data, allow_unadmitted) = payload_json(request);
+        assert_eq!(schema, "magic.market.minute_data.request");
+        assert_eq!(data, json!({"instrument": instrument.clone()}));
+        assert!(!allow_unadmitted);
+
+        let dated = build_external_native_query_request(
+            ExternalOperation::MinuteData,
+            json!({"instrument": instrument, "date": "2026-11-13"}),
+        )
+        .expect("dated MinuteData contract");
+        let (_, data, _) = payload_json(dated);
+        assert_eq!(data["date"], "2026-11-13");
+        assert!(build_external_native_query_request(
+            ExternalOperation::MinuteData,
+            json!({"instrument": {"exchange": "Shanghai", "code": "600703", "asset_class": "Equity"}, "provider": "Tencent"}),
+        )
+        .is_err());
     }
 
     #[test]

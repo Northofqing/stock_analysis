@@ -4191,7 +4191,7 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
   定向监控有量价/提案区间/state_key；突破确认触发附一行日线指标
   （`TriggerHit::render_with`，只读不参与触发）；R-07 有日线指标行。
   盘中仍保留现价/涨跌幅，指标一律标日线日期，不冒充盘中。
-- **7.4 分钟级指标（未做，缺 ExternalV1 路由而非换源）**：ExternalV1 合同已有
+- **7.4 分钟级指标（2026-11-14 已接 ExternalV1 路由，待盘中验收）**：ExternalV1 合同已有
   `MinuteData`（`market.proto:322`），2026-11-14 `GetCapabilities` 实测
   `ADMITTED/runtimeAvailable=true`（Tencent/Sina/Tdx）；同日 16:29 用 mTLS
   grpcurl 端到端实测：Sina 返回 `complete=true`、`sourceAt=2026-11-13T15:00+08:00`；
@@ -4203,6 +4203,14 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
   50052 仍 open、Windows VM 在运行），说明对端 gRPC 服务会挂起，不能假设常驻；
   **20:35 复测已恢复**：`GetHealth live=true ready=true`，可以开始接 minute 路由。
   没有可用源就不做盘中 MACD，不用日线值冒充。T0Evidence 恢复另见 A2。
+  **2026-11-14 已落**：`build_external_native_query_request` 增加 `MinuteData`
+  （`magic.market.minute_data.request` v1，preferred_provider=Sina，date 可选）；
+  `GrpcSource::minute_data_external_async` 逐 record 解析 `minute_point`
+  （`minute_at` 支持 `YYYY-MM-DD HH:MM` 与 RFC3339，票号/status 校验）；
+  `MarketCapabilitiesGateway::minute_data` 默认走 ExternalV1，
+  `DATA_GATEWAY_MINUTE_ROUTE=local` 可回退本地桥。单测：request 2/2、
+  `minute_at` 1/1；e2e grpcurl 600703 返回 238 条、`complete=true`。盘中仍需
+  验收首根/最新分钟与 `source_at`，失败时 fail-closed，不看日线冒充。
 - **7.5 验收（部分已落）**：决策卡 CLI 实跑（600703）已能回答“现在什么状态、
   进价在哪、放弃/止损在哪、指标和量能什么状态”，缺数据进 `missing`；09:25 已带
   竞价量比/日线指标/提案状态；P01 已带价格事实＋上一交易日计划价位＋日线指标摘要。

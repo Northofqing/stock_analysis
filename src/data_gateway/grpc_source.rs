@@ -3841,6 +3841,31 @@ impl GrpcSource {
         block_on(self.minute_data_async(code))
     }
 
+    /// 7.4：分钟线走 ExternalV1（Sina）。date 为 None 时由服务端选最近交易日。
+    pub async fn minute_data_external_async(
+        &self,
+        code: &str,
+        date: Option<NaiveDate>,
+    ) -> Result<GatewayBatch<MarketMinutePoint>, GatewayError> {
+        let instrument = production_equity_instrument(code)?;
+        let mut params = serde_json::json!({ "instrument": instrument });
+        if let Some(date) = date {
+            params["date"] = Value::String(date.format("%Y-%m-%d").to_string());
+        }
+        let q = self
+            .query_external_native_op(ExternalOperation::MinuteData, params)
+            .await?;
+        convert::external_minute_data(&q, code)
+    }
+
+    pub fn minute_data_external(
+        &self,
+        code: &str,
+        date: Option<NaiveDate>,
+    ) -> Result<GatewayBatch<MarketMinutePoint>, GatewayError> {
+        block_on(self.minute_data_external_async(code, date))
+    }
+
     pub async fn order_books_async(
         &self,
         codes: &[String],
