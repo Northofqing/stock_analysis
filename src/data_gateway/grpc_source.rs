@@ -3886,6 +3886,21 @@ impl GrpcSource {
             &returned,
             batch.evidence().provider,
         )?;
+        // 2026-11-14 operator 批准：腾讯五档盘口可用时也标 OrderBook capability，
+        // 不再只由 T0 严格批次标记（T0 断供会让可用五档恒 missing）。
+        if batch.evidence().provider == crate::market_domain::ProviderId::Tencent {
+            crate::monitor::data_mode::mark_capability_success(
+                crate::monitor::data_mode::Capability::OrderBook,
+            )
+            .map_err(|error| {
+                GatewayError::unavailable(
+                    "MarketOrderBooks",
+                    Some(batch.evidence().provider),
+                    false,
+                    error,
+                )
+            })?;
+        }
         Ok(batch)
     }
 

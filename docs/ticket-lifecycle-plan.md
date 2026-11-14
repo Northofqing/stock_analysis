@@ -4209,8 +4209,11 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
   （`minute_at` 支持 `YYYY-MM-DD HH:MM` 与 RFC3339，票号/status 校验）；
   `MarketCapabilitiesGateway::minute_data` 默认走 ExternalV1，
   `DATA_GATEWAY_MINUTE_ROUTE=local` 可回退本地桥。单测：request 2/2、
-  `minute_at` 1/1；e2e grpcurl 600703 返回 238 条、`complete=true`。盘中仍需
-  验收首根/最新分钟与 `source_at`，失败时 fail-closed，不看日线冒充。
+  `minute_at` 1/1；e2e grpcurl 600703 返回 238 条、`complete=true`。
+  **边界**：路由已落到 `MarketCapabilitiesGateway`，但 monitor 目前没有调用
+  `minute_data` 的盘中指标消费者（`pipeline/analyze`/bridge 才有）；所以
+  “盘中 MACD/KDJ”仍未完成，不能把本条当 7.4 全量验收。下一步把
+  `multi_timeframe` 接进盘中卡片/定向监控，再验首根/最新分钟与 `source_at`。
 - **7.5 验收（部分已落）**：决策卡 CLI 实跑（600703）已能回答“现在什么状态、
   进价在哪、放弃/止损在哪、指标和量能什么状态”，缺数据进 `missing`；09:25 已带
   竞价量比/日线指标/提案状态；P01 已带价格事实＋上一交易日计划价位＋日线指标摘要。
@@ -4257,7 +4260,7 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
 | P1 | P01 当天无入场计划 | P01 09:00 开票 `observing`，提案要等 15:40；早上只有新闻 | 热点票当天没有可执行价位 | 已落：正式提案优先；无提案用 `buy_zone` 临时参考并标注 |
 | P1 | 成交回执缺失 | `ticket_signal_execution` 只是信号结果账本，不是用户成交；paper 账本 0 条 `Executed`（12.8）；用户当天真实买入要等下一份快照才进持仓 | 触发了也不知道你买没买，“什么时候出”只能等快照 | 先明确“信号≠持仓”；成交回执另立（paper/券商导入） |
 | P2 | 定向监控无每日上限 | 状态机已有：`state_key` + 同状态 30 分钟窗（`main.rs:15738-15760`），量价/提案区间已附（`watch_pool_monitor.rs:63-100`）；每日上限已定 4 条/票/日并落代码（2026-11-14） | 11-13 单票最多 8 条；真正的状态变化仍可能被同状态重复淹没 | 已落 4 条上限，待 11-16 盘中验收；60 分钟窗未单独加，沿用 30 分钟同状态窗 |
-| P1 | OrderBook 能力只由 T0Evidence 标记 | `mark_capability_success(Capability::OrderBook)` 唯一调用在 `grpc_source.rs:4816` 的 T0 完整批次；T0 死则 OrderBook 恒 missing | 腾讯五档可用也不被 DataMode 承认；09:25 只能写“不含承接判断” | 单独评估：是否允许 ExternalV1/腾讯五档标 OrderBook（改证据口径，需拍板） |
+| P1 | OrderBook 能力只由 T0Evidence 标记 | 已落：ExternalV1 腾讯五档 `order_books` 精确响应通过后也 `mark_capability_success(OrderBook)`（2026-11-14）；T0 严格批次仍保留 | 腾讯五档可用也不被 DataMode 承认；09:25 只能写“不含承接判断” | 已落；待 11-16 盘中验收 DataMode 是否转 Complete/承接判断是否出现 |
 | P1 | 09:25 只覆盖情绪型 | 已落：`ticket_auction_price` 对趋势型输出只读复核（`TrendReviewLine`，不给价/不进 evidence_facts，2026-11-14）；情绪型给价逻辑不变 | 趋势型早上只有前晚 R-07 | 已落只读复核，待 11-16 盘中验收；趋势型仍按明日计划 ma 回踩 |
 | P1 | 指标参数口径未确认 | MACD 6/13/5、SKDJ 40/5、KDJ 9/3/3、RSI 6/12/24（`indicators/mod.rs`） | 与你软件里的默认参数可能不同，数值会不一致 | 确认是否改用标准 MACD 12/26/9；确认后写进卡和文档 |
 | P1 | 实时账户未接入 | 09:25/持仓正文写「实时账户未接入」；成本/数量来自最新快照，盘中可用数量未知 | 盘中减仓/止损动作可能撞 T+1；浮盈亏是快照口径 | 6.4/12.10 已记录；需券商实时可用量或明确“按快照” |
@@ -4538,6 +4541,19 @@ OrderBook 口径、T0 选项。
 - 验收边界：现在是周六收盘后，`live_news_ai_scope` 只在交易/竞价时段评估权益，
   所以**不能**用今天的 `news_ai_assessment` 判断恢复；以 11-16 盘中
   `target_code` 非空为准。定向监控上限以 11-16 盘中每票条数 ≤4 为准。
+
+**2026-11-14 21:43 已部署（7.4 minute 路由 + 09:25 趋势只读复核）**：
+
+- 源码 `3d5d8b43a`（含 `9071b95ab`）；runtime 同步 `ticket_auction_price.rs`，
+  并重编译 7.4 的 gateway/convert 文件。
+- release `monitor` 55,167,656 bytes；pid 48895；旧二进制保留
+  `monitor.bak-20261114-2143`（55,461,216 bytes）。
+- 21:47:19 `startup_health_check=degraded`（`perf_recent=false`，按惯例）。
+- 7.4：request 2/2、`minute_at` 1/1、grpcurl 238 条；但 monitor 无 `minute_data`
+  消费者，路由未在本进程内被调用，**不能宣称盘中 MACD 已可用**。
+- 09:25：趋势型票输出“趋势复核（只读）”，不给参考价、不进 evidence_facts；
+  情绪型给价不变。单测 12/12。
+- 验收：11-16 09:25 若观察池有趋势型票，应出现只读段；情绪型段落不应被它替代。
 
 **当前状态**：7.1 已实跑（2026-11-13，生产库副本只读，6 持仓 + 002205 共 7 张卡）：
 
