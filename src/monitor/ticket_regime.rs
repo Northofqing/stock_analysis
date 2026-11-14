@@ -25,7 +25,7 @@
 //! ## 判据
 //!
 //! 情绪型 = `source='p01_preopen'` ∪ 近 5 个交易日出现过涨停。
-//! 涨停阈值按板分（[`limit_up_pct`]）：20cm 板（300/301/688/689）19.5%，其余 9.85%。
+//! 涨停阈值按板分（[`limit_up_pct`]）：20cm 板（300/301/688/689）19.5%，北交所（43/83/87/88/920）29.5%，其余 9.85%。
 //! **不依赖 `stock_daily.is_limit_up`** —— 该列在 `kline.rs` / `repository.rs` 硬编码 false。
 //!
 //! 边界：
@@ -89,16 +89,27 @@ impl Regime {
     }
 }
 
-/// 分板涨停阈值（`pct_chg` 是百分数）。
+/// 分板涨停阈值（`pct_chg` 是百分数，留 0.15/0.5 个点余量，避免浮点误判）。
 ///
-/// 20cm 板：创业板 `300`/`301`、科创板 `688`/`689` → **19.5**；
-/// 其余（主板 000/001/002/003/600/601/603/605）→ **9.85**。
+/// - 北交所 `43`/`83`/`87`/`88`/`920` → **29.5**（30% 限制）
+/// - 创业板 `300`/`301`、科创板 `688`/`689` → **19.5**（20% 限制）
+/// - 其余主板 `000`/`001`/`002`/`003`/`600`/`601`/`603`/`605` → **9.85**（10% 限制）
 ///
 /// 20cm 板用 9.85 判涨停会把 +10% 的普通上涨当成涨停：实测 151 个样本 / 93 只票
 /// （占 20cm 板全部 >=9.85 样本的 58%）被误计，同时污染分型、P1.1 涨停优先与回测。
+/// 北交所此前也统一落到 9.85，会把 +10% 误判成涨停，进而错误触发
+/// “不追高/涨停豁免”分支。
+///
+/// ST 的 5% 限制仍未识别：本函数只有 code，没有证券名称；ST 判断需要
+/// 调用方传 name，属于 7.6 的已知缺口，不能在这里猜。
 pub fn limit_up_pct(code: &str) -> f64 {
     let code = code.trim();
-    if code.starts_with("300")
+    if ["43", "83", "87", "88", "920"]
+        .iter()
+        .any(|prefix| code.starts_with(prefix))
+    {
+        29.5
+    } else if code.starts_with("300")
         || code.starts_with("301")
         || code.starts_with("688")
         || code.starts_with("689")
@@ -368,6 +379,10 @@ mod tests {
         assert!((limit_up_pct("300750") - 19.5).abs() < f64::EPSILON);
         assert!((limit_up_pct("301029") - 19.5).abs() < f64::EPSILON);
         assert!((limit_up_pct("688981") - 19.5).abs() < f64::EPSILON);
+        assert!((limit_up_pct("920249") - 29.5).abs() < f64::EPSILON);
+        assert!((limit_up_pct("430047") - 29.5).abs() < f64::EPSILON);
+        assert!((limit_up_pct("830799") - 29.5).abs() < f64::EPSILON);
+        assert!((limit_up_pct("870299") - 29.5).abs() < f64::EPSILON);
         assert!((limit_up_pct("002696") - 9.85).abs() < f64::EPSILON);
         assert!((limit_up_pct("600396") - 9.85).abs() < f64::EPSILON);
         assert!((limit_up_pct("603278") - 9.85).abs() < f64::EPSILON);
@@ -386,6 +401,21 @@ mod tests {
         let decision = classify(&mut conn, "002696", "board_rotation", "2026-10-22")
             .expect("classify main board");
         assert_eq!(decision.regime, Regime::Emotion, "主板 +10% 应判情绪型");
+    }
+
+    #[test]
+    fn bse_ten_percent_gain_is_not_limit_up() {
+        let mut conn = connection();
+        insert_bar(&mut conn, "920249", "2026-10-22", 10.02);
+        let decision =
+            classify(&mut conn, "920249", "board_rotation", "2026-10-22").expect("classify BSE");
+        assert_eq!(decision.regime, Regime::Trend, "北交所 +10% 不该判成涨停");
+
+        let mut conn = connection();
+        insert_bar(&mut conn, "920249", "2026-10-22", 29.8);
+        let decision =
+            classify(&mut conn, "920249", "board_rotation", "2026-10-22").expect("classify BSE up");
+        assert_eq!(decision.regime, Regime::Emotion, "北交所 +29.8% 应判情绪型");
     }
 
     #[test]
