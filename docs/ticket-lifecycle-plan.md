@@ -4555,6 +4555,13 @@ OrderBook 口径、T0 选项。
   情绪型给价不变。单测 12/12。
 - 验收：11-16 09:25 若观察池有趋势型票，应出现只读段；情绪型段落不应被它替代。
 
+**2026-11-14 22:05 二次重启（OrderBook 库侧改动）**：
+
+- release `monitor` 55,166,448 bytes；pid 52159；备份 `monitor.bak-20261114-2205`
+  （55,167,656 bytes）；22:08:41 `startup_health_check=degraded`（`perf_recent=false`）。
+- 该二进制含 ExternalV1 腾讯五档标 OrderBook 的库侧代码，但 monitor 未调用
+  `order_books`，**运行行为与 21:43 版本相同**；不把这次重启当 OrderBook 已解决。
+
 **当前状态**：7.1 已实跑（2026-11-13，生产库副本只读，6 持仓 + 002205 共 7 张卡）：
 
 ```
