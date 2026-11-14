@@ -4216,9 +4216,9 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
 
 | 优先级 | 缺口 | 证据 | 影响 | 处理 |
 |---|---|---|---|---|
-| P0 | 量比不参与决策 | `EntryPolicy::evaluate_with_trigger_level` 只判价位；`confirmation=price_only`、`missing_fields` 含 `volume_ratio`（`ticket_decision.rs:11-12,348-403`）；`buy_zone.volume_ratio` 只展示（`buy_zone.rs:421,467`） | 提案文案写“量比>1.2 才算有效”，系统实际不校验；用户看到的是未兑现的条件 | 7.3 要么把量比纳入触发，要么文案改成“量比未校验” |
+| P0 | 量比不参与决策 | `EntryPolicy::evaluate_with_trigger_level` 只判价位；`confirmation=price_only`、`missing_fields` 含 `volume_ratio`（`ticket_decision.rs:11-12,348-403`）；`buy_zone.volume_ratio` 只展示（`buy_zone.rs:421,467`） | 提案文案写“量比>1.2 才算有效”，系统实际不校验；用户看到的是未兑现的条件 | 文案已改“量比未校验（自行确认）”（2026-11-14）；首版台账无优势，A 门未做 |
 | P0 | P01 有价不显示 | `P01BoundHead` 已有 `recommend_price/streak/sealed_amount/turnover/break_count`（`p01.rs:220-242`），`render_bound_preopen_news_hot` 只用 name/code/concept/news（`push_templates.rs:18353-18373`） | 盘前热点只有故事，没有价格/买点 | 已落：价格行＋计划价位＋日线指标（2026-11-13） |
-| P0 | 09:25/定向监控/R-07 无量比/指标 | `PriceLine` 无 volume 字段（`ticket_auction_price.rs:128-149`）；定向监控只 render code/name/price/change（`watch_pool_monitor.rs:63-68`）；R-07 只有 trigger/lo/hi/stop/reason（`push_templates.rs:2849-2878`） | 用户“感知不到走势/量能/指标” | 09:25/定向监控已落；R-07 已落（2026-11-14，日线摘要行，未部署） |
+| P0 | 09:25/定向监控/R-07 无量比/指标 | `PriceLine` 无 volume 字段（`ticket_auction_price.rs:128-149`）；定向监控只 render code/name/price/change（`watch_pool_monitor.rs:63-68`）；R-07 只有 trigger/lo/hi/stop/reason（`push_templates.rs:2849-2878`） | 用户“感知不到走势/量能/指标” | 09:25/定向监控已落；R-07 已落并部署（2026-11-14 14:55） |
 | P0 | 持仓只有成本止损 | `holding_plan::position_intent` 只用 `cost*0.92` 与浮盈阈值（`holding_plan.rs:36-60`），无 MA20/ATR/结构位 | 深度浮亏时“止损线”远高于现价，不可执行 | 卡已标“已跌破”；技术止损单列规则，先不擅自加 |
 | P1 | 无分钟 K | `sqlite_master` 无 minute/kline 表；TDX 5min 源不可用（A2） | 盘中 MACD/KDJ 做不了 | 7.4，先评估 ExternalV1/腾讯分钟线 |
 | P1 | `is_limit_up` 死字段 | `stock_daily` 11-10..11-12 `SUM(is_limit_up)=0`；无 `SELECT ... FROM stock_daily` 消费者；现用 `pct_chg >= limit_up_pct` 计算 | 任何依赖该列的判断都会误判 | 不使用该列；后续清理或回填 |
@@ -4298,8 +4298,12 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
 
 第二批（1–2 周，需拍板）：
 
-4. **量比进触发（先 B 后 A）**：先显示并标“未参与触发”，记录量比>1.2 与
-   <1.2 的触发后收益两周，再决定是否做门。
+4. **量比进触发（先 B 后 A）**：展示并标“未参与触发”已落；首版台账
+   （`scripts/ticket_volume_ratio_audit.py`，2026-10-28~11-13，326 次触发）显示
+   前一日量比 >1.2 组 T+1 -0.36% / T+5 +1.70%（n=94），≤1.2 组 +0.38% / +2.03%（n=232）；
+   低量比组（≤0.8）反而更好：T+1 +0.78% / T+5 +2.04%、T+5 胜率 63.6%（n=69）。
+   触发日全日量比分组同向。**暂不把量比做成硬门**，继续观察；入场价用触发日收盘，
+   不是真实成交，结论只作方向性证据。
 5. **定向监控降噪 + 量价 tag（7.3b）**：状态变化才推（进入区间/触发/跌破放弃），
    每票每日上限；接 `VolumePriceView`。
 6. **决策卡 T+1**：接 `trade_ledger` 推断可卖，卡上标“今日买入锁定”；
@@ -4308,13 +4312,13 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
 
 第三批（方案债/数据）：
 
-8. 12.4.7 切读（proposal/eviction）——需双读样本连续达标。
+8. 12.4.7 切读（proposal/eviction）——已完成（2026-11-14）。
 9. 6.9 审计合并、6.10 模板矩阵、6.5/6.6 实盘验证、6.8 时间门、WP8。
 10. OrderBook 口径：腾讯五档是否允许标 capability（需拍板）。
 11. 分钟级指标：无源，评估 ExternalV1/腾讯分钟线。
 12. T0Advice：等 B/C/D 决策；不选则挂起。
 
-决策点：量比（B→A）、MACD 参数（6/13/5 vs 12/26/9）、技术退出是否硬规则、
+决策点：量比（首版台账无优势，维持 B）、MACD 参数（6/13/5 vs 12/26/9）、技术退出是否硬规则、
 OrderBook 口径、T0 选项。
 
 **2026-11-13 第一批实施状态**（决策：量比 B、MACD 保持、技术退出先展示）：

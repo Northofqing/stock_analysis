@@ -159,9 +159,31 @@ T0Advice 在 T0 修好前继续显式 unavailable，绝不用 stale T0 标记 Or
   是恢复/投递路径，不等于股票级 `target_code` 已产出；global 新闻还走
   `news_ai_global_critical_v1`，不能混表。
 
-首选修法：恢复股票级 `news_ai_assessment` 写入，要求
-`impact ∈ positive/major_positive` 且 `target_code` 非空；先查 `[NewsAI]` 的
-timestamp 解析（`unix-ms:` 毫秒）、model unavailable、manual_review 三类错误。
+**2026-11-14 根因下钻（已定位到门禁，不是新闻解析）**：
+
+- `news_ai_assessment` 最后一条是 `2026-10-14T06:50:34Z`，与 runtime
+  `config/selection/selection_activation.v1.json` 的 `effective_from`
+  （`2026-10-14T10:57:24Z`，本地 18:57）同一天；此后股票级再无非空
+  `target_code` 行（近 7 日 0 条）。
+- 启动日志：`[selection-v2][BR-183] capability=disabled reason_code=activation_not_effective`。
+  该 token 在 `src/selection/activation_gate.rs::map_preparation_error` 里同时映射
+  `activation_expected_config_hash_mismatch` 与 `activation_chronology_invalid`，
+  **不是**“生效时间未到”。`prepare_activation_materials` 的 `executable_revision`
+  覆盖全部 `src/` + `config/`，任何代码/配置改动都会使激活文件里的
+  `expected_config_hash` 失效。
+- 权益新闻候选只在 `live_news_ai_scope` 的
+  `selection_enabled && (session.is_trading() || session.is_auction())` 分支
+  进入；`selection_v2_enabled=false` 时只跑 `PublicGlobalOnly`，全局关键新闻
+  （`news_ai_global_critical_v1`，50,834 行）仍在写，股票级 `news_ai_assessment`
+  被整体跳过。
+- 结论：B1 不是“恢复解析/换源”问题，是 **selection-v2 激活仪式债**。两条路：
+  A) 每次源码变更后重跑 `selection_activation_prepare print-activation`
+  （输出新 hash）+ 人工 review + 写回 + 重启；B) 把权益新闻评估从 selection-v2
+  解耦（需设计评审，改变门禁语义）。
+
+首选修法：先按 A 走激活仪式（operator review），恢复股票级
+`news_ai_assessment`；恢复后要求 `impact ∈ positive/major_positive` 且
+`target_code` 非空。若 operator 不愿每次部署重跑仪式，再评审 B。
 
 备选：用 `news_items`/公告标题做确定性的“公司名/代码 → 股票”映射，产出低证据等级的 catalyst；
 不能冒充 AI 评估。
@@ -278,8 +300,12 @@ f62 用这份映射选票；确保 `eastmoney_members` 有数据。
   重启，P0-2 换源（Tencent/Sina 订单簿或等待 TDX 恢复）需要单独决定。
 - **A3 MoneyFlow：无需改代码**。`Capability::MoneyFlow` 已是非关键能力，
   `is_critical=false`；不做备源、不做额外 try/catch。
-- **B1 news：未开始**。卡在股票级 `news_ai_assessment` 不更新；本轮没有加规则版 fallback。
-- **B2 mf：未开始**。需要东财板块→成分映射；`BoardFlows` 仍报 server internal error，
+- **B1 news：根因已定位（2026-11-14），未修复**。不是新闻源/解析问题；
+  `selection-v2` 激活哈希被源码变更打失效后，权益候选只走 `PublicGlobalOnly`，
+  股票级 `news_ai_assessment` 从 10-14 起停止。需 operator 走激活仪式
+  （重跑 `print-activation` + review）或评审“权益新闻与 selection-v2 解耦”。
+- **B2 mf：未开始**（2026-11-14 核实：`eastmoney_members` 表不存在，f62 每天
+  100 行但无成分映射；`board_member` 仅 157 个 TDX 板块名）。需要东财板块→成分映射；`BoardFlows` 仍报 server internal error，
   本轮没有加静态映射。
 - **per-push 数据依赖：未开始**。按工程约束，先只做 A1；能力表若要落代码，
   只写现有 5 类推送的最小映射，不做通用框架。

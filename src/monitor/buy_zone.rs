@@ -15,7 +15,7 @@
 //!
 //! 买点区间：
 //! - 多头：回踩 ma10 附近 `[ma10*0.99, ma10*1.01]`
-//! - 空头或纠缠：`[close*0.98, min(close*1.01, ma5)]`，并要求"站上 ma5 且量比>1.2"
+//! - 空头或纠缠：`[close*0.98, min(close*1.01, ma5)]`，并要求"站上 ma5"
 //! - 已跌破 ma20 且为空头排列：不给买点区间（只给"观察"）
 //!
 //! 放弃价：
@@ -33,7 +33,6 @@ use diesel::sql_types::{Double, Nullable, Text};
 
 const LOOKBACK_DAYS: i64 = 30;
 const SUPPORT_WINDOW: usize = 20;
-const VOLUME_CONFIRM: f64 = 1.2;
 
 /// 三道超买门：任一命中就不给买点（2026-10-17 由 601811 三连板暴露）。
 ///
@@ -336,7 +335,7 @@ pub fn compute_with_options(
             };
             abandon = floor.map(|value| round2(value * 0.99));
             trigger = format!(
-                "回踩 ma10 {} 附近可买；确认条件：量比>{VOLUME_CONFIRM:.1}",
+                "回踩 ma10 {} 附近可买；量比未校验（自行确认）",
                 latest.ma10.map(round2).unwrap_or_default()
             );
         }
@@ -375,7 +374,7 @@ pub fn compute_with_options(
                 entry_high = Some(round2(upper));
                 abandon = floor_abandon;
                 trigger = format!(
-                    "不追高；站上 ma5 {} 且量比>{VOLUME_CONFIRM:.1} 才算有效",
+                    "不追高；站上 ma5 {} 才算有效（量比未校验，自行确认）",
                     latest.ma5.map(round2).unwrap_or_default()
                 );
             }
