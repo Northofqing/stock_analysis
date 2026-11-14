@@ -46,10 +46,14 @@ fn live_news_ai_scope(
     batches: &[AdmittedGlobalNewsBatch],
     public_completion_available: bool,
 ) -> Option<LiveNewsAiScope> {
+    // 2026-11-14 B1：权益新闻评估不再依赖 selection-v2 激活。此前 selection
+    // 关闭时只跑 PublicGlobalOnly，导致股票级 news_ai_assessment 整月断供；
+    // 交易/竞价时段一律评估权益候选，selection 只影响选票，不应影响新闻采集。
+    let _ = selection_enabled;
     if batches.is_empty() {
         return None;
     }
-    if selection_enabled && (session.is_trading() || session.is_auction()) {
+    if session.is_trading() || session.is_auction() {
         // Keep the original mixed callback, including an empty-record batch.
         return Some(LiveNewsAiScope::EquityAndPublic);
     }
@@ -2079,7 +2083,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn news_public_global_scheduler_session_matrix_keeps_equity_gated() {
+    async fn news_public_global_scheduler_session_matrix_decouples_equity_from_selection() {
         let calls = Arc::new(AtomicUsize::new(0));
         let analyzer = NewsAIAnalyzer::new(Arc::new(PublicGlobalCountingProvider(calls.clone())));
         let profile = analyzer.identity_profile().unwrap();
@@ -2108,7 +2112,7 @@ mod tests {
                 MarketSession::LunchBreak,
                 MarketSession::AfterHours,
             ] {
-                let expected = if selection && (session.is_trading() || session.is_auction()) {
+                let expected = if session.is_trading() || session.is_auction() {
                     LiveNewsAiScope::EquityAndPublic
                 } else {
                     LiveNewsAiScope::PublicGlobalOnly

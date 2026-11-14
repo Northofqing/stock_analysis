@@ -15665,6 +15665,11 @@ async fn watch_pool_monitor_loop() {
 
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let mut alerted_at: HashMap<String, chrono::DateTime<chrono::Utc>> = HashMap::new();
+    // 2026-11-14 operator 决定：定向监控每票每日推送上限 4 条（L1 实际推送）。
+    // 状态变化仍即时推；同状态 30 分钟窗之外的重复由每日上限兜底。
+    const DIRECTIONAL_DAILY_CAP: usize = 4;
+    let mut daily_count: HashMap<String, usize> = HashMap::new();
+    let mut daily_count_date = String::new();
     // 批 1.4/1.5（2026-10-23）：入场判据缓存。每日 09:26 / 13:01 各预热一次，
     // 扫描只比价不查库（buy_zone 含日线聚合，30 秒一轮重算会把主库读爆）。
     let mut trigger_cache: Option<stock_analysis::monitor::ticket_entry_trigger::TriggerCache> =
@@ -15696,6 +15701,10 @@ async fn watch_pool_monitor_loop() {
         // 预热槽位：上午（09:26 起）/ 下午（13:01 起）。换槽重算一次，
         // 因为当日涨停/分型在中午可能变化（情绪型票封板）。
         let date_text = now.format("%Y-%m-%d").to_string();
+        if daily_count_date != date_text {
+            daily_count.clear();
+            daily_count_date = date_text.clone();
+        }
         let slot: u8 = if time >= chrono::NaiveTime::from_hms_opt(13, 1, 0).unwrap() {
             1
         } else {
@@ -15742,6 +15751,16 @@ async fn watch_pool_monitor_loop() {
             // 批 2.9（拓 2.1）事件分级：价格 ±3% 与新闻命中是 L1，即时推；
             // 「较上次急变」「同板块关联票」是 L2，只进日志（现行为）。
             let level1 = alert.reason.contains("新闻") || alert.reason.contains("日内");
+            if level1
+                && daily_count.get(&alert.code).copied().unwrap_or(0) >= DIRECTIONAL_DAILY_CAP
+            {
+                log::debug!(
+                    "[定向监控] {} 达到每日上限 {} 条，跳过",
+                    alert.code,
+                    DIRECTIONAL_DAILY_CAP
+                );
+                continue;
+            }
             // 去重键用 (票, 级别, 状态)：同状态 30 分钟一次；进入区间/跌破放弃等
             // 状态变化换 key，立即推——这比「价格每变一次就推」有信息量。
             let key = format!(
@@ -15759,6 +15778,7 @@ async fn watch_pool_monitor_loop() {
             log::info!("[定向监控] state={} {}", alert.state_key, alert.render());
             if level1 {
                 let text = format!("【{} 定向监控】{}", date_text, alert.render());
+                *daily_count.entry(alert.code.clone()).or_insert(0) += 1;
                 if !crate::notify::push_wechat(&text).await {
                     log::warn!("[定向监控] {} L1 推送失败（日志已记）", alert.code);
                 }
