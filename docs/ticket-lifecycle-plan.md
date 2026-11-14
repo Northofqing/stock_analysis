@@ -4160,7 +4160,7 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
 | 技术指标 | 计算模块齐全：MACD/KDJ/SKDJ/RSI/背离/多周期；但只进 pipeline 评分与 offline sell_reminder，**未进任何 ticket/盘中推送** | `src/indicators/{macd,kdj,skdj,rsi,cross,divergence}.rs`、`src/strategy/boll_macd.rs`；`grep ticket_card` 之前为 0 |
 | 量能/量比 | 日线 `stock_daily.volume_ratio` 有值；实时 `TopStock.volume_ratio`（f10）有值；但没有把量比与进出场放在同一张卡上 | `stock_daily` 11-12 每票有 volume_ratio；`market_data::TopStock` |
 | 进出场 | 提案有回踩区间/突破确认/放弃价；持仓有止损参考线与动作倾向；但三处分散，没有“进/出/状态”统一视图 | `ticket_decision::DecisionContext`、`buy_zone`、`holding_plan::position_intent` |
-| 分钟级指标 | 无分钟 K 表；ExternalV1 合同有 `MinuteData`，2026-11-14 `GetCapabilities` 实测 `ADMITTED/runtimeAvailable=true`（Tencent/Sina/Tdx）；但主仓 `MarketCapabilitiesGateway::minute_data` 走本地桥 `MinuteData`（`market_capabilities.rs:160`），本地桥分钟源是 TDX（当前不可用），ticket 路径未接 ExternalV1 | `market.proto:322`；`src/data_gateway/market_capabilities.rs:146-168`；capability 非端到端验证 |
+| 分钟级指标 | 无分钟 K 表；ExternalV1 合同有 `MinuteData`，2026-11-14 `GetCapabilities` 实测 `ADMITTED/runtimeAvailable=true`（Tencent/Sina/Tdx）；端到端实测 Sina 可返回 complete=true，Tencent 网络 reset，Tdx 仅交易时段；主仓 `MarketCapabilitiesGateway::minute_data` 仍只走本地桥 `MinuteData`（`market_capabilities.rs:160`），ticket 路径未接 ExternalV1 | `market.proto:322`；`src/data_gateway/market_capabilities.rs:146-168`；端到端 16:29 后端点 dial timeout，稳定性待查 |
 
 **P7 实施项**：
 
@@ -4180,11 +4180,14 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
   日线指标明确标注日期。
 - **7.4 分钟级指标（未做，缺 ExternalV1 路由而非换源）**：ExternalV1 合同已有
   `MinuteData`（`market.proto:322`），2026-11-14 `GetCapabilities` 实测
-  `ADMITTED/runtimeAvailable=true`（Tencent/Sina/Tdx）；但主仓
-  `MarketCapabilitiesGateway::minute_data` 只走本地桥 `MinuteData`
-  （`market_capabilities.rs:160`），本地桥分钟源是 TDX（当前不可用）。
-  下一步评估给 minute 增加 ExternalV1 路由（复用 quotes/books 的
-  `DATA_GATEWAY_QUOTE_BOOK_ROUTE` 模式），并先用一次真实请求做端到端验证；
+  `ADMITTED/runtimeAvailable=true`（Tencent/Sina/Tdx）；同日 16:29 用 mTLS
+  grpcurl 端到端实测：Sina 返回 `complete=true`、`sourceAt=2026-11-13T15:00+08:00`；
+  Tencent 报 `Network Error ... os error 10054`；Tdx 报非交易时段不可用。
+  但主仓 `MarketCapabilitiesGateway::minute_data` 只走本地桥 `MinuteData`
+  （`market_capabilities.rs:160`），本地桥分钟源是 TDX。下一步评估给 minute
+  增加 ExternalV1 路由（复用 quotes/books 的 `DATA_GATEWAY_QUOTE_BOOK_ROUTE` 模式），
+  并在路由里保留健康检查/失败显式降级——16:31 起同一端点 dial timeout（TCP
+  50052 仍 open、Windows VM 在运行），说明对端 gRPC 服务会挂起，不能假设常驻；
   没有可用源就不做盘中 MACD，不用日线值冒充。T0Evidence 恢复另见 A2。
 - **7.5 验收（部分已落）**：决策卡 CLI 实跑（600703）已能回答“现在什么状态、
   进价在哪、放弃/止损在哪、指标和量能什么状态”，缺数据进 `missing`；09:25 已带
