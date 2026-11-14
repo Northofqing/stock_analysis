@@ -245,6 +245,39 @@ impl PriceLine {
     }
 }
 
+/// 2026-11-14：趋势型票 09:25 只读复核（operator 已批准）。
+/// 不给参考价、不写 evidence_facts、不参与触发；趋势型仍按明日计划 ma 回踩。
+#[derive(Debug, Clone)]
+pub struct TrendReviewLine {
+    pub code: String,
+    pub name: String,
+    pub auction_price: f64,
+    pub auction_pct: f64,
+    pub position_note: String,
+    pub auction_volume_ratio: Option<f64>,
+    pub tech_note: Option<String>,
+    pub plan_note: Option<String>,
+}
+
+impl TrendReviewLine {
+    pub fn render(&self) -> String {
+        let mut out = format!(
+            "· {} {} 竞价 {:.2}（{:+.2}%）｜趋势型只读复核，不自动买入",
+            self.code, self.name, self.auction_price, self.auction_pct
+        );
+        if !self.position_note.is_empty() {
+            out.push_str(&format!("\n  {}", self.position_note));
+        }
+        if let Some(note) = &self.tech_note {
+            out.push_str(&format!("\n  {note}"));
+        }
+        if let Some(note) = &self.plan_note {
+            out.push_str(&format!("\n  {note}"));
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BoardHeat {
     pub board_name: String,
@@ -298,6 +331,9 @@ pub struct AuctionPriceReport {
     pub quoted: Vec<PriceLine>,
     pub skipped_high: Vec<PriceLine>,
     pub no_price: usize,
+    /// 趋势型票只读复核（2026-11-14）；不计入情绪型给价。
+    pub trend: usize,
+    pub trend_lines: Vec<TrendReviewLine>,
     /// 涨停池/市场阶段快照缺失的票数（高位状态未核实）。
     pub high_state_unknown: usize,
     /// 情绪高潮期被压掉的连板票（2026-10-24）
@@ -318,9 +354,10 @@ impl AuctionPriceReport {
             "竞价买价"
         };
         format!(
-            "[{}] emotion={} quoted={} skipped_high={} skipped_phase={} no_price={} high_state_unknown={} skipped_stale={} errors={}",
+            "[{}] emotion={} trend={} quoted={} skipped_high={} skipped_phase={} no_price={} high_state_unknown={} skipped_stale={} errors={}",
             label,
             self.emotion,
+            self.trend,
             self.quoted.len(),
             self.skipped_high.len(),
             self.skipped_phase.len(),
@@ -339,21 +376,34 @@ impl AuctionPriceReport {
     /// 6.10：同一份正文可按参考/legacy 语义渲染，便于四态单测，
     /// 避免测试修改进程级环境变量。
     pub fn render_with(&self, as_of: &str, reference: bool) -> Option<String> {
-        if self.emotion == 0 {
+        if self.emotion == 0 && self.trend_lines.is_empty() {
             return None;
         }
         let mut out = String::new();
-        if reference {
+        if self.emotion == 0 {
+            out.push_str(&format!("【{as_of} 09:25 趋势复核（只读）】\n"));
+        } else if reference {
             out.push_str(&format!("【{as_of} 09:25 竞价参考价】\n"));
         } else {
             out.push_str(&format!("【{as_of} 09:25 竞价买价】\n"));
         }
-        out.push_str(&format!(
-            "情绪型 {} 只（趋势型走 ma 回踩，见明日计划）\n",
-            self.emotion
-        ));
+        if self.emotion > 0 {
+            out.push_str(&format!(
+                "情绪型 {} 只（趋势型走 ma 回踩，见明日计划）\n",
+                self.emotion
+            ));
+        }
         for line in &self.quoted {
             out.push_str(&format!("\n{}\n", line.render()));
+        }
+        if !self.trend_lines.is_empty() {
+            out.push_str(&format!(
+                "\n趋势型 {} 只（只读复核，不自动买入；仍按明日计划 ma 回踩）\n",
+                self.trend_lines.len()
+            ));
+            for line in &self.trend_lines {
+                out.push_str(&format!("\n{}\n", line.render()));
+            }
         }
         for line in &self.skipped_high {
             out.push_str(&format!("\n{}\n", line.render()));
@@ -388,7 +438,9 @@ impl AuctionPriceReport {
                 out.push_str(&format!("· {}\n", heat.render()));
             }
         }
-        if reference {
+        if self.emotion == 0 {
+            out.push_str("\n⚠ 只读复核，不是买入信号；T+1 不可卖。");
+        } else if reference {
             out.push_str("\n⚠ 参考价，不是下单指令；未核验成交，T+1 不可卖。");
         } else {
             out.push_str("\n⚠ 竞价买入当日 T+1 不可卖。给的是参考价，不是成交承诺。");
@@ -772,6 +824,52 @@ pub fn build(
                 }
             };
         if decision.regime != Regime::Emotion {
+            // 2026-11-14 operator 批准：趋势型 09:25 只读复核，不给价、不进
+            // evidence_facts、不参与触发；趋势型仍按明日计划 ma 回踩。
+            report.trend += 1;
+            let (Some(auction_price), Some(auction_pct)) = (row.auction_price, row.auction_pct)
+            else {
+                report.no_price += 1;
+                continue;
+            };
+            let (daily_tech, volume_price) = ticket_card::daily_tech_before(
+                &mut conn,
+                &row.code,
+                as_of,
+            )
+            .unwrap_or_else(|error| {
+                report
+                    .errors
+                    .push(format!("{} 日线指标失败: {error}", row.code));
+                (
+                    ticket_card::TechView::default(),
+                    ticket_card::VolumePriceView::default(),
+                )
+            });
+            let position_note = match &positions_error {
+                Some(error) => format!("持仓：读取失败（{error}）"),
+                None => match positions.get(&row.code) {
+                    Some((shares, cost)) if *shares > 0 => {
+                        format!("持仓：已有 {shares} 股，成本 {cost:.2}")
+                    }
+                    _ => "持仓：无".to_string(),
+                },
+            };
+            let plan_note = plan_note_on(&mut conn, ticket.id, auction_price);
+            report.trend_lines.push(TrendReviewLine {
+                code: row.code.clone(),
+                name: row.name.clone(),
+                auction_price,
+                auction_pct,
+                position_note,
+                auction_volume_ratio: row.auction_volume_ratio,
+                tech_note: Some(daily_note(
+                    row.auction_volume_ratio,
+                    &daily_tech,
+                    &volume_price,
+                )),
+                plan_note,
+            });
             continue;
         }
         report.emotion += 1;
@@ -1012,6 +1110,34 @@ mod tests {
         assert!(text.contains("竞价低于下沿"));
         assert!(!text.contains("建议买入"));
         assert!(!text.contains("保证成交"));
+    }
+
+    #[test]
+    fn trend_only_report_is_readonly_and_has_no_buy_price() {
+        let report = AuctionPriceReport {
+            trend: 1,
+            trend_lines: vec![TrendReviewLine {
+                code: "600703".to_string(),
+                name: "测试趋势".to_string(),
+                auction_price: 9.81,
+                auction_pct: 0.51,
+                position_note: "持仓：无".to_string(),
+                auction_volume_ratio: Some(1.1),
+                tech_note: Some("日线(11-13)：MACD 金叉".to_string()),
+                plan_note: Some("提案：区间 10.25~10.85".to_string()),
+            }],
+            ..Default::default()
+        };
+        let text = report
+            .render_with("2026-11-14", true)
+            .expect("trend-only report");
+        assert!(text.contains("趋势复核（只读）"));
+        assert!(text.contains("只读复核，不自动买入"));
+        assert!(text.contains("日线(11-13)"));
+        assert!(!text.contains("→ 竞价参考价"));
+        assert!(!text.contains("→ 买价"));
+        assert!(text.contains("T+1 不可卖"));
+        assert!(!report.summary_line().contains("emotion=0 trend=0"));
     }
 
     #[test]
