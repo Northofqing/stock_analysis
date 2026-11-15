@@ -4617,3 +4617,28 @@ OrderBook 口径、T0 选项。
 - WP5/WP8：`TICKET_OUTPUT_CONTRACT=1` 已启用；`TICKET_ENTRY_POLICY=shadow`
   仍未切 `new`，`ticket_decision` 只作影子上下文。
 - P4：09:25 持仓动作已完成；观察票的“进/出”统一卡本次补（7.1）。
+
+**2026-11-15 17:14 已部署（持仓建议只读技术退出参考）**：
+
+- 源码 `2019ca825`；release `monitor` 55,691,680 bytes；pid 66847；
+  回滚二进制 `monitor.bak-20261115-2320`（55,418,616 bytes，即 15:32 版本）。
+- 17:17:25 `startup_health_check=degraded`（`perf_recent=false`，惯例）；
+  17:17:26 `[财务预取] 启动`；17:14:47 `NewsAggregator 已初始化 (4 feeds …
+  selection_v2_enabled=false)`。
+- 新行为：`ticket_card::holding_tech_note` 生成
+  “技术退出参考（只读，日线MM-DD）：MA20 x（现价±x%，上方/下方）｜ATR14 x（1.5× x）”，
+  由 `holding_plan::prepare_fresh_subset` 在每轮开始时复用一个连接、按
+  `daily_tech_before(code, 业务日)` 读取并塞进 `HoldingPlanParams.tech_note`，
+  模板渲染在“无效条件”之后、理由之前。读不到（无库/无连接/无日线）整轮省略，
+  不影响推送。
+- 边界：`tech_note` 不参与 `position_intent`、不改进场/止损线，也不进
+  `HOLDING_PLAN_SOURCE_BINDING_V1` 的 canonical（只影响 `rendered_content_sha256`）。
+  只是把 MA20 距离与 ATR14 1.5× 摆出来，**不是**止损/减仓规则；硬规则仍需单独评审。
+- 证据支撑：最新持仓快照 6 只（001216/002131/002421/600396/600667/600703）
+  在 `stock_daily` 各有 ≥1231 根日线、最后 2026-11-13，因此该行今天起必然出现。
+- 验证：`cargo test --bin monitor t03_holding_plan` 3/3（含新增
+  `t03_holding_plan_renders_tech_note_readonly`）；`holding_plan::tests` 29/29
+  （首轮一条 `durable_delivery_runtime` 用例因残留临时命名空间 AlreadyExists 失败，
+  复跑通过）。
+- 未覆盖：真实推送文本要等 11-16 首次持仓建议（T-03）落地后才能核对，今天周日
+  不产出 T-03。
