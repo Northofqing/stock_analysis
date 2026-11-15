@@ -4270,7 +4270,7 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
 | P2 | 09:25 持仓动作未判 T+1 | 决策卡 `build_card` 已读 `bought_quantities_on` 算 `fully_locked`（`ticket_card.rs:216-238`）；09:25 仍传 `false`（`ticket_auction_price.rs:817-823`） | 09:25 时点通常没有当日买入，实际影响小；口径不一致 | 低优先：09:25 改同口径，避免重跑/竞价成交场景误发“减仓” |
 | P2 | 无跟踪止盈/技术止损 | 只有 `cost*0.92` 与浮盈阈值；无移动止盈、MA20/ATR/结构位 | 盈利回撤与趋势破坏没有退出规则 | 单独立规则，先在文档评审，不擅自加 |
 | P2 | ST 5% 涨停未识别 | `ticket_regime::limit_up_pct` 只分 20cm/10cm；BSE 30% 已补（2026-11-14，43/83/87/88/920→29.5），ST 5% 仍不会被标涨停 | 卡对 ST 票的“昨日涨停”判断可能漏；BSE +10% 不再误判为涨停 | ST 需要名称/`is_st` 输入后再补，不能靠 code 猜 |
-| P2 | P-02 竞价量能有量比但无价位 | `render_auction_volume` 有逐票高开%/量比，无入场/放弃价（`push_templates.rs:2168-2212`） | 量能榜和 09:25 参考价是两条消息，没合成一张卡 | 7.3 合并或交叉引用 |
+| P2 | P-02 竞价量能价位（只读展示已落 2026-11-15） | `render_auction_volume` 逐票高开%/量比；观察池票现在追加 `└ 观察池参考区间 …（未核验成交，非自动买入）`，来源 `ticket_card::watch_pool_plan_line` | 只覆盖 `proposal_status='open'` 且 `valid_until` 未过的最新提案；不在观察池/已触发/已失效的票仍只有量比 | 若 09:25 竞价异动票不在观察池，量能榜仍无价位（按口径如此，不硬塞） |
 | P2 | 文档未完成项 | 6.10 逐模板矩阵、6.8 时间门、WP8 | 见下方清单 | 6.9/6.5/12.4.7 已完成；6.6 调度已落；7.3/7.4 部分；按剩余清单推进 |
 
 **7.7 量价形态识别（2026-11-13 补）**
@@ -4365,7 +4365,7 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
 部分完成：6.6（external 预取 + CLI + monitor 16:30 调度已落，09:25 读缓存已接；第二来源未做）、
 6.10（candidate_triggered/明日计划已修，P01/R-07/持仓/竞价量能四态未补）。
 已落：7.3（09:25/定向监控/突破确认/R-07 均带指标或量价状态）。
-未做：持仓技术退出硬规则、P-02 价位、ST 5%、OrderBook 口径、
+未做：持仓技术退出硬规则、ST 5%、OrderBook 口径、
 MACD 参数确认、实时账户/成交回执、6.8 时间门、WP8 切 new、per-push 数据依赖。
 
 决策点：量比（首版台账无优势，维持 B）、MACD 参数（6/13/5 vs 12/26/9）、技术退出是否硬规则、
@@ -4642,3 +4642,25 @@ OrderBook 口径、T0 选项。
   复跑通过）。
 - 未覆盖：真实推送文本要等 11-16 首次持仓建议（T-03）落地后才能核对，今天周日
   不产出 T-03。
+
+**2026-11-15 17:51 已部署（P-02 观察池票价只读）**：
+
+- 源码 `6a5cbe3e7`；release `monitor` 55,686,016 bytes；pid 73371；
+  回滚二进制 `monitor.bak-20261115-1800`（55,691,680 bytes，17:14 版本）。
+- 17:54:38 `startup_health_check=degraded`（`perf_recent=false`）；17:54:39
+  `[财务预取] 启动`。
+- 新行为：`ticket_card::watch_pool_plan_line` 为竞价量能榜里**在观察池**的票
+  追加一行 `└ 观察池参考区间 low–high（触发 x／放弃 y；未核验成交，非自动买入）`；
+  首位与其他条目都渲染，不在池/无可展示提案的票不出现该行。
+- 取数口径（逐条过滤，缺一不出）：`close_date IS NULL`、`stage ∈ observing/entry_proposed`、
+  `proposal_status='open'`、`valid_until IS NULL OR >= date('now','+8 hours')`，
+  取 `as_of DESC, created_at DESC` 第一条。已触发/失效/过期的提案不再展示区间，
+  防止把“已经走过的价位”当今天可买。
+- 现库证据（`mode=ro`，2026-11-15 17:4x）：符合口径 25 条/25 只；其中 20 只
+  `valid_until >= 2026-11-16`（如 600519 1406.55–1426.36、002124 1.97–2.01、
+  002419 4.83–4.83），因此 11-16 若这些票进竞价 Top，会看到区间行。
+- 边界：只读展示，不参与 P-02 排序/去重/`notified_codes`/counted binding；
+  正文多一行只改 `rendered_content_sha256`，不改选票与推送条件。
+- 验证：`cargo test --bin monitor auction_volume` 11/11（含新增
+  `auction_volume_renders_watch_pool_plan_note_only_when_present`）；
+  `cargo test --lib monitor::ticket_card` 4/4。
