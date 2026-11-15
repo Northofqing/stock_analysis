@@ -4565,6 +4565,21 @@ OrderBook 口径、T0 选项。
 - 该二进制含 ExternalV1 腾讯五档标 OrderBook 的库侧代码，但 monitor 未调用
   `order_books`，**运行行为与 21:43 版本相同**；不把这次重启当 OrderBook 已解决。
 
+**2026-11-15 11:20 已部署（6.6 盘后预取调度 + 7.4 盘中多周期只读）**：
+
+- 源码 `0d31aa024`；release `monitor` 55,699,728 bytes；pid 29145；
+  旧二进制保留 `monitor.bak-20261115-1120`（55,166,448 bytes）。
+- 11:23:47 `startup_health_check=degraded`（`perf_recent=false`，按惯例）。
+- 6.6：11:23:48 日志 `[财务预取] 启动 (30 min tick, 触发条件: 交易日 >= 16:30)`；
+  CLI 实测（带 runtime `.env`）`600703 kinds=3 missing=0` 写入
+  `data/fundamentals/2026-11-14/600703.json`。注意：直接裸跑 CLI 会报
+  `external_bundle_unconfigured`，调度子进程继承 monitor 的 `.env` 才有 bundle。
+- 7.4：10:30/14:00 各一次，活跃票最多 10；只推命中/信号/风险/共振，不给入场价；
+  marker `data/minute_review/<date>-<slot>.done`，推送失败不写 marker。
+- 验收边界：今天是周日，两个时间门都不会触发；以 11-16 10:30/14:00 是否出现
+  `[多周期]` 日志和一条“多周期只读”推送为准，16:30 后看 `[财务预取]` 是否补齐
+  当日活跃票缓存。
+
 **当前状态**：7.1 已实跑（2026-11-13，生产库副本只读，6 持仓 + 002205 共 7 张卡）：
 
 ```
