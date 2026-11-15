@@ -12,6 +12,27 @@ use crate::strategy::MinuteBar;
 const HISTORY_TRADING_DAYS: usize = 10;
 
 pub(super) async fn fetch_multi_timeframe_section(code: &str) -> Result<Option<String>, String> {
+    let (h1, m15) = fetch_multi_timeframe_bars(code).await?;
+    resolve_multi_timeframe_results(code, Ok(h1), Ok(m15))
+}
+
+/// 7.4：monitor 只读消费用。返回结构化评估，由调用方按参考语义渲染，
+/// 不直接把 `to_prompt_section()`（含“建议入场参考价/可按建议执行”）推给用户。
+pub(super) async fn fetch_multi_timeframe_assessment(
+    code: &str,
+) -> Result<Option<crate::strategy::EntryAssessment>, String> {
+    let (h1, m15) = fetch_multi_timeframe_bars(code).await?;
+    let assessment = crate::strategy::assess_multi_timeframe_entry(&h1, &m15);
+    Ok(if assessment.present {
+        Some(assessment)
+    } else {
+        None
+    })
+}
+
+async fn fetch_multi_timeframe_bars(
+    code: &str,
+) -> Result<(Vec<MinuteBar>, Vec<MinuteBar>), String> {
     let storage_code = code.to_owned();
     let daily = tokio::task::spawn_blocking(move || {
         HistoricalBarsGateway::new().required_daily_bars(&storage_code, HISTORY_TRADING_DAYS)
@@ -62,7 +83,7 @@ pub(super) async fn fetch_multi_timeframe_section(code: &str) -> Result<Option<S
 
     let h1 = aggregate_completed_bars(code, &points, 60)?;
     let m15 = aggregate_completed_bars(code, &points, 15)?;
-    resolve_multi_timeframe_results(code, Ok(h1), Ok(m15))
+    Ok((h1, m15))
 }
 
 fn resolve_multi_timeframe_results(

@@ -7088,8 +7088,12 @@ async fn main() {
         // 抓取持仓股近 30 天事实。
 
         let post_close_news = tokio::spawn(post_close_news_scheduler());
+        // 6.6：交易日 16:30 后为活跃票预取财报缓存（ticket_fundamentals CLI）。
+        let post_close_fundamentals = tokio::spawn(post_close_fundamentals_scheduler());
         // 观察池定向监控（2026-10-18）：盘中每 30 秒扫异动，只落日志不推送。
         let watch_pool_monitor = tokio::spawn(watch_pool_monitor_loop());
+        // 7.4：10:30/14:00 各一次多周期只读评估（ExternalV1 minute）。
+        let intraday_multi_timeframe = tokio::spawn(intraday_multi_timeframe_loop());
         // 观察池竞价观测（2026-10-18）：09:25 拉竞价终态，比实时扫描早 5 分钟。
         let auction_watch = tokio::spawn(auction_watch_loop());
         let post_session_review = spawn_post_session_review_scheduler(selection_v2_enabled);
@@ -15872,6 +15876,256 @@ async fn post_close_news_scheduler() {
             log::info!("[盘后调度] tick @ {} → 触发回溯", now_local.format("%H:%M"));
 
             post_close_news_review().await;
+        }
+    }
+}
+
+/// 6.6：交易日 16:30 后为活跃票预取财报缓存。`ticket_fundamentals` 是独立
+/// CLI（ExternalV1 单请求最多 10 只），这里只负责调度与缺缓存补齐；读缓存在
+/// P01/09:25/持仓计划侧已经接好。缓存文件存在即视为该票当日已完成，避免每
+/// 30 分钟重复拉取。
+async fn post_close_fundamentals_scheduler() {
+    use std::time::Duration;
+
+    let threshold = chrono::NaiveTime::from_hms_opt(16, 30, 0)
+        .unwrap_or_else(|| chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+    let mut interval = tokio::time::interval(Duration::from_secs(1800));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    log::info!(
+        "[财务预取] 启动 (30 min tick, 触发条件: 交易日 >= {})",
+        threshold.format("%H:%M")
+    );
+
+    loop {
+        interval.tick().await;
+        let now = chrono::Local::now();
+        if now.time() < threshold
+            || !stock_analysis::calendar::is_trading_day(now.date_naive())
+        {
+            continue;
+        }
+        let date_text = now.format("%Y-%m-%d").to_string();
+        let Some(db) = stock_analysis::database::DatabaseManager::try_get() else {
+            continue;
+        };
+        let codes = match db.get_conn() {
+            Ok(mut conn) => match stock_analysis::database::ticket_lifecycle::active_ticket_states(
+                &mut conn,
+            ) {
+                Ok(states) => {
+                    let mut seen = std::collections::HashSet::new();
+                    states
+                        .into_iter()
+                        .filter_map(|state| {
+                            if seen.insert(state.code.clone()) {
+                                Some(state.code)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                }
+                Err(error) => {
+                    log::warn!("[财务预取] 活跃票查询失败: {error}");
+                    continue;
+                }
+            },
+            Err(error) => {
+                log::warn!("[财务预取] 数据库连接失败: {error}");
+                continue;
+            }
+        };
+        let active_count = codes.len();
+        let missing = codes
+            .into_iter()
+            .filter(|code| !fundamentals_cache_exists(&date_text, code))
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            log::debug!("[财务预取] date={date_text} 活跃票缓存已齐");
+            continue;
+        }
+        let Some(exe) = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|dir| dir.join("ticket_fundamentals")))
+            .filter(|path| path.exists())
+        else {
+            log::warn!("[财务预取] 未找到 ticket_fundamentals 二进制，跳过 date={date_text}");
+            continue;
+        };
+
+        log::info!(
+            "[财务预取] date={} 活跃票={} 缺缓存={}",
+            date_text,
+            active_count,
+            missing.len()
+        );
+        for chunk in missing.chunks(10) {
+            let codes_arg = chunk.join(",");
+            let exe = exe.clone();
+            let date = date_text.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                std::process::Command::new(exe)
+                    .arg("--codes")
+                    .arg(codes_arg)
+                    .arg("--date")
+                    .arg(date)
+                    .output()
+            })
+            .await;
+            match output {
+                Ok(Ok(out)) if out.status.success() => {
+                    log::info!(
+                        "[财务预取] date={} codes={} ok",
+                        date_text,
+                        chunk.len()
+                    );
+                }
+                Ok(Ok(out)) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    log::warn!(
+                        "[财务预取] date={} codes={} 失败 status={:?} stderr={}",
+                        date_text,
+                        chunk.len(),
+                        out.status.code(),
+                        stderr.chars().take(300).collect::<String>()
+                    );
+                }
+                Ok(Err(error)) => log::warn!("[财务预取] 启动 ticket_fundamentals 失败: {error}"),
+                Err(error) => log::warn!("[财务预取] 任务 join 失败: {error}"),
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+fn fundamentals_cache_exists(date: &str, code: &str) -> bool {
+    std::path::Path::new("data")
+        .join("fundamentals")
+        .join(date)
+        .join(format!("{code}.json"))
+        .exists()
+}
+
+/// 7.4：交易日 10:30/14:00 各一次，给活跃票拉 60min/15min 多周期评估。
+/// 只推“命中数/信号/风险/是否共振”，不推建议入场价，也不参与触发。
+/// 每槽位写 marker，进程重启不重复推。
+async fn intraday_multi_timeframe_loop() {
+    use std::time::Duration;
+
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let now = chrono::Local::now();
+        if !stock_analysis::calendar::is_trading_day(now.date_naive()) {
+            continue;
+        }
+        let time = now.time();
+        let slot = if time >= chrono::NaiveTime::from_hms_opt(10, 30, 0).unwrap()
+            && time < chrono::NaiveTime::from_hms_opt(10, 35, 0).unwrap()
+        {
+            "10:30"
+        } else if time >= chrono::NaiveTime::from_hms_opt(14, 0, 0).unwrap()
+            && time < chrono::NaiveTime::from_hms_opt(14, 5, 0).unwrap()
+        {
+            "14:00"
+        } else {
+            continue;
+        };
+        let date_text = now.format("%Y-%m-%d").to_string();
+        let marker_dir = std::path::Path::new("data").join("minute_review");
+        let marker = marker_dir.join(format!("{date_text}-{}.done", slot.replace(':', "")));
+        if marker.exists() {
+            continue;
+        }
+        let Some(db) = stock_analysis::database::DatabaseManager::try_get() else {
+            continue;
+        };
+        let codes = match db.get_conn() {
+            Ok(mut conn) => match stock_analysis::database::ticket_lifecycle::active_ticket_states(
+                &mut conn,
+            ) {
+                Ok(states) => {
+                    let mut seen = std::collections::HashSet::new();
+                    states
+                        .into_iter()
+                        .filter_map(|state| {
+                            if seen.insert(state.code.clone()) {
+                                Some(state.code)
+                            } else {
+                                None
+                            }
+                        })
+                        .take(10)
+                        .collect::<Vec<_>>()
+                }
+                Err(error) => {
+                    log::warn!("[多周期] 活跃票查询失败: {error}");
+                    continue;
+                }
+            },
+            Err(error) => {
+                log::warn!("[多周期] 数据库连接失败: {error}");
+                continue;
+            }
+        };
+        if codes.is_empty() {
+            continue;
+        }
+        log::info!(
+            "[多周期] date={date_text} slot={slot} 标的={}",
+            codes.len()
+        );
+        let mut lines = Vec::new();
+        for code in &codes {
+            match stock_analysis::pipeline::multi_timeframe_assessment(code).await {
+                Ok(Some(assessment)) => {
+                    let signals = assessment
+                        .signals
+                        .iter()
+                        .take(2)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    let risk = assessment
+                        .risks
+                        .iter()
+                        .take(1)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    lines.push(format!(
+                        "· {code} 命中{}/5｜{}｜{}｜{}",
+                        assessment.hit_count,
+                        if signals.is_empty() { "—" } else { &signals },
+                        if risk.is_empty() { "—" } else { &risk },
+                        if assessment.ready() {
+                            "信号共振"
+                        } else {
+                            "未共振"
+                        }
+                    ));
+                }
+                Ok(None) => {}
+                Err(error) => log::warn!("[多周期] {code} {error}"),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let mut slot_completed = true;
+        if !lines.is_empty() {
+            let text = format!(
+                "【{date_text} {slot} 多周期只读】\n{}\n⚠ 只读，不是买入信号；不构成下单指令。",
+                lines.join("\n")
+            );
+            if !crate::notify::push_wechat(&text).await {
+                log::warn!("[多周期] 推送失败 slot={slot}，保留槽位供本轮重试");
+                slot_completed = false;
+            }
+        }
+        if slot_completed {
+            if let Err(error) = std::fs::create_dir_all(&marker_dir)
+                .and_then(|_| std::fs::write(&marker, b""))
+            {
+                log::warn!("[多周期] marker 写入失败 {}: {error}", marker.display());
+            }
         }
     }
 }

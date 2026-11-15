@@ -4050,8 +4050,9 @@ announced_on / currency / lines[] / evidence{provider,source_at,observed_at,batc
 **已落**：`grpc_source::financial_statements_external_*`
 （`grpc_source.rs:4498-4537`）+ CLI `ticket_fundamentals --codes ...` 可预取
 （`ticket_fundamentals.rs:294`）。
-**未做**：monitor 侧盘后预取调度与 09:25 读缓存；`fiscal_period` 仍 null；
-第二来源未做。下一步按盘后预取 + 09:25 读缓存实现，单票 3 个 kind、约 1.2 秒。
+**未做**：`fiscal_period` 仍 null；第二来源未做。monitor 侧盘后预取调度已于
+2026-11-14 落（交易日 16:30 后按活跃票缺缓存补跑 `ticket_fundamentals`），
+09:25 读缓存在 `main.rs` 已接；单票 3 个 kind、约 1.2 秒。
 
 **2026-11-10 根因与修复（已实测通过）**：先前把 `Unimplemented` 归因为
 “proto 快照缺 RPC”是错的，proto 里有 `FinancialStatements`。真实缺口在
@@ -4210,10 +4211,11 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
   `MarketCapabilitiesGateway::minute_data` 默认走 ExternalV1，
   `DATA_GATEWAY_MINUTE_ROUTE=local` 可回退本地桥。单测：request 2/2、
   `minute_at` 1/1；e2e grpcurl 600703 返回 238 条、`complete=true`。
-  **边界**：路由已落到 `MarketCapabilitiesGateway`，但 monitor 目前没有调用
-  `minute_data` 的盘中指标消费者（`pipeline/analyze`/bridge 才有）；所以
-  “盘中 MACD/KDJ”仍未完成，不能把本条当 7.4 全量验收。下一步把
-  `multi_timeframe` 接进盘中卡片/定向监控，再验首根/最新分钟与 `source_at`。
+  **边界**：路由已落到 `MarketCapabilitiesGateway`；2026-11-14 又接了 monitor
+  只读消费者：交易日 10:30/14:00 各一次，对活跃票（最多 10）拉 60min/15min
+  评估，只推“命中数/信号/风险/是否共振”，不推建议入场价、不参与触发；
+  每槽位写 `data/minute_review/<date>-<slot>.done`，重启不重复。
+  仍待盘中验收数据完整性/耗时，不能把本条当 7.4 全量验收。
 - **7.5 验收（部分已落）**：决策卡 CLI 实跑（600703）已能回答“现在什么状态、
   进价在哪、放弃/止损在哪、指标和量能什么状态”，缺数据进 `missing`；09:25 已带
   竞价量比/日线指标/提案状态；P01 已带价格事实＋上一交易日计划价位＋日线指标摘要。
@@ -4269,7 +4271,7 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
 | P2 | 无跟踪止盈/技术止损 | 只有 `cost*0.92` 与浮盈阈值；无移动止盈、MA20/ATR/结构位 | 盈利回撤与趋势破坏没有退出规则 | 单独立规则，先在文档评审，不擅自加 |
 | P2 | ST 5% 涨停未识别 | `ticket_regime::limit_up_pct` 只分 20cm/10cm；BSE 30% 已补（2026-11-14，43/83/87/88/920→29.5），ST 5% 仍不会被标涨停 | 卡对 ST 票的“昨日涨停”判断可能漏；BSE +10% 不再误判为涨停 | ST 需要名称/`is_st` 输入后再补，不能靠 code 猜 |
 | P2 | P-02 竞价量能有量比但无价位 | `render_auction_volume` 有逐票高开%/量比，无入场/放弃价（`push_templates.rs:2168-2212`） | 量能榜和 09:25 参考价是两条消息，没合成一张卡 | 7.3 合并或交叉引用 |
-| P2 | 文档未完成项 | 6.10 逐模板矩阵、6.6 盘后调度/09:25 读缓存、6.8 时间门、WP8 | 见下方清单 | 6.9/6.5/12.4.7 已完成；7.3 部分；按剩余清单推进 |
+| P2 | 文档未完成项 | 6.10 逐模板矩阵、6.8 时间门、WP8 | 见下方清单 | 6.9/6.5/12.4.7 已完成；6.6 调度已落；7.3/7.4 部分；按剩余清单推进 |
 
 **7.7 量价形态识别（2026-11-13 补）**
 
@@ -4348,7 +4350,8 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
    - 6.5：P01/09:25/盘中公告事件与证据包已接线（`p01.rs:1707`、`main.rs:15548/15783`），
      剩全市场分页 Gate A（非 ticket 主线）。
    - 6.6：data_gateway/CLI external prefetch 已落（`grpc_source.rs:4498`、
-     `ticket_fundamentals.rs:294`）；monitor 侧缺盘后调度 + 09:25 读缓存，第二来源未做。
+     `ticket_fundamentals.rs:294`）；monitor 盘后调度已落（16:30 后补缺缓存），
+    09:25 读缓存已接；第二来源未做。
    - 6.10：candidate_triggered 参考语义已落（`81a4ee4be`）；逐模板矩阵未做。
    - 6.8：时间门；WP8：`TICKET_ENTRY_POLICY=shadow` 未切 `new`；WP5 已激活
      （runtime `TICKET_OUTPUT_CONTRACT=1`）。
@@ -4359,7 +4362,7 @@ limit 50，单票 3s 超时）；只有运行时已初始化数据库且配置
 **2026-11-14 状态校正（按代码/日志复核，不改行为）**：
 已完成：6.9 统一入口（11-12 65 PASS）、6.5 P01/09:25/盘中公告接线、12.4.7 读路径切读、
 券商导入防呆（待 dry-run 确认 7475）、BSE 30% 涨停阈值。
-部分完成：6.6（external 预取 + CLI 已落，monitor 盘后调度/09:25 读缓存未做）、
+部分完成：6.6（external 预取 + CLI + monitor 16:30 调度已落，09:25 读缓存已接；第二来源未做）、
 6.10（candidate_triggered/明日计划已修，P01/R-07/持仓/竞价量能四态未补）。
 已落：7.3（09:25/定向监控/突破确认/R-07 均带指标或量价状态）。
 未做：持仓技术退出硬规则、P-02 价位、ST 5%、OrderBook 口径、

@@ -38,6 +38,14 @@ pub use position_tracker::RiskContext;
 pub use score_breakdown::ScoreBreakdown;
 pub use veto_rules::VetoOutcome;
 
+/// 7.4：给 monitor 等 bin target 的只读多周期评估入口。返回结构化评估，
+/// 不返回面向 AI prompt 的“建议入场价”文案。
+pub async fn multi_timeframe_assessment(
+    code: &str,
+) -> Result<Option<crate::strategy::EntryAssessment>, String> {
+    multi_timeframe::fetch_multi_timeframe_assessment(code).await
+}
+
 use anyhow::Result;
 use futures::stream::{self, StreamExt};
 use log::{error, info, warn};
