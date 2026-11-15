@@ -4580,6 +4580,19 @@ OrderBook 口径、T0 选项。
   `[多周期]` 日志和一条“多周期只读”推送为准，16:30 后看 `[财务预取]` 是否补齐
   当日活跃票缓存。
 
+**2026-11-15 15:32 已部署（OrderBook 09:25 实际验证）**：
+
+- 源码 `61086423e`；release `monitor` 55,418,616 bytes；pid 55088；
+  回滚二进制保留 `monitor.bak-20261115-1530`（55,699,728 bytes，11:20 版本）。
+- 15:38:42 `startup_health_check=degraded`（`perf_recent=false`）；15:38:43
+  `[财务预取] 启动` 已在。
+- 09:25 `auction_watch_loop` 现在会先对观察池 codes 调一次 `order_books`：
+  成功日志 `[盘口] 09:25 验证 provider=... records=...`，失败只 warn，不阻塞
+  竞价参考价/推送。
+- 验收：11-16 09:25 看 provider 是否 Tencent；若 provider=Tencent 且响应完整，
+  库侧会 mark OrderBook，DataMode 才可能转 Complete。provider 非 Tencent 则
+  本条仍不成立。
+
 **当前状态**：7.1 已实跑（2026-11-13，生产库副本只读，6 持仓 + 002205 共 7 张卡）：
 
 ```
