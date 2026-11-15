@@ -2194,6 +2194,9 @@ fn render_auction_volume_from_captured(
             "\n首位观察: {}({}) 高开{:+.1}% 量比{:.1} [{}]",
             first.name, first.code, first.gap_pct, first.vol_ratio, first.tag
         ));
+        if let Some(note) = first.plan_note {
+            out.push_str(&format!("\n    └ {note}"));
+        }
     } else {
         out.push_str("\n重点: 无有效竞价条目");
     }
@@ -2209,6 +2212,9 @@ fn render_auction_volume_from_captured(
             "\n  {}({}) 高开{:+.1}% 量比{:.1} [{}]",
             it.name, it.code, it.gap_pct, it.vol_ratio, it.tag,
         ));
+        if let Some(note) = it.plan_note {
+            out.push_str(&format!("\n      └ {note}"));
+        }
     }
     out.push_str(&format!(
         "\n情绪判读: {}, 观察池今日{}\n辅助建议, 非下单指令",
@@ -2224,6 +2230,8 @@ pub struct AuctionItem<'a> {
     pub gap_pct: f64,
     pub vol_ratio: f64,
     pub tag: &'a str,
+    /// 2026-11-15：观察池票才有的只读参考区间；不参与排序/选票/计数绑定。
+    pub plan_note: Option<&'a str>,
 }
 
 /// T-12 尾盘决策
@@ -8817,10 +8825,33 @@ impl PartialEq for PreparedAuctionVolumeDispatch {
     }
 }
 
+/// P-02 观察池票价：为快照里已在观察池的票取一行只读参考区间。
+/// 数据库未初始化/取连接失败/单票无有效提案都只跳过该票，不影响推送与排序。
+fn load_watch_pool_plan_notes(
+    snapshot: &AuctionVolumeSnapshot,
+) -> std::collections::HashMap<String, String> {
+    let mut notes = std::collections::HashMap::new();
+    let Some(db) = stock_analysis::database::DatabaseManager::try_get() else {
+        return notes;
+    };
+    let Ok(mut conn) = db.get_conn() else {
+        return notes;
+    };
+    for (_, code, _, _, _) in &snapshot.items {
+        if let Some(line) =
+            stock_analysis::monitor::ticket_card::watch_pool_plan_line(&mut conn, code)
+        {
+            notes.insert(code.clone(), line);
+        }
+    }
+    notes
+}
+
 fn prepare_auction_volume_dispatch(
     snapshot: &AuctionVolumeSnapshot,
     banner: &CapturedBanner,
 ) -> PreparedAuctionVolumeDispatch {
+    let plan_notes = load_watch_pool_plan_notes(snapshot);
     let auction_items: Vec<AuctionItem<'_>> = snapshot
         .items
         .iter()
@@ -8830,6 +8861,7 @@ fn prepare_auction_volume_dispatch(
             gap_pct: *gap_pct,
             vol_ratio: *volume_ratio,
             tag: "",
+            plan_note: plan_notes.get(code.as_str()).map(String::as_str),
         })
         .collect();
     let message = render_auction_volume_from_captured(
@@ -19388,6 +19420,7 @@ pub fn build_test_template_catalog(
                 gap_pct: 2.0,
                 vol_ratio: 3.2,
                 tag: "TEST_CODE 强承接",
+                plan_note: None,
             }],
             "TEST_CODE 情绪回暖",
             "TEST_CODE 已复核",
@@ -22957,6 +22990,7 @@ mod tests {
                 gap_pct: 5.2,
                 vol_ratio: 8.5,
                 tag: "昨日涨停",
+                plan_note: None,
             },
             AuctionItem {
                 name: "B",
@@ -22964,6 +22998,7 @@ mod tests {
                 gap_pct: 2.1,
                 vol_ratio: 3.2,
                 tag: "观察池",
+                plan_note: None,
             },
         ];
         let s = render_auction_volume(&banner_normal(), "09:25", &items, "强承接", "可操作");
@@ -22978,6 +23013,34 @@ mod tests {
     }
 
     #[test]
+    fn auction_volume_renders_watch_pool_plan_note_only_when_present() {
+        let items = [
+            AuctionItem {
+                name: "A",
+                code: "TEST_CODE_000001",
+                gap_pct: 5.2,
+                vol_ratio: 8.5,
+                tag: "观察池",
+                plan_note: Some(
+                    "观察池参考区间 10.20–10.45（触发 10.50；未核验成交，非自动买入）",
+                ),
+            },
+            AuctionItem {
+                name: "B",
+                code: "TEST_CODE_600000",
+                gap_pct: 2.1,
+                vol_ratio: 3.2,
+                tag: "观察池",
+                plan_note: None,
+            },
+        ];
+        let s = render_auction_volume(&banner_normal(), "09:25", &items, "强承接", "可操作");
+        assert!(s.contains("└ 观察池参考区间 10.20–10.45"));
+        // 不在观察池/无有效提案的票不出现价位行。
+        assert_eq!(s.matches('└').count(), 1);
+    }
+
+    #[test]
     fn t11_public_renderer_matches_frozen_banner_pure_renderer() {
         let banner = banner_normal();
         let captured = banner.capture();
@@ -22987,6 +23050,7 @@ mod tests {
             gap_pct: 3.4,
             vol_ratio: 5.6,
             tag: "TEST_TAG",
+            plan_note: None,
         }];
 
         let public = render_auction_volume(&banner, "09:25", &items, "强承接", "可操作");

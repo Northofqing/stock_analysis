@@ -738,6 +738,82 @@ fn empty_dash(value: &str) -> &str {
     }
 }
 
+/// P-02 观察池票价：只给已在观察池（`observing`/`entry_proposed` 且未关闭）
+/// 且当日仍有有效提案的票一行参考区间。返回 `None` 表示这只票不在观察池
+/// 或没有有效提案——不补价位。
+///
+/// 边界：只读展示；不参与 P-02 排序、去重、counted binding 的选票逻辑，
+/// 也不把区间说成可成交价。
+pub fn watch_pool_plan_line(conn: &mut SqliteConnection, code: &str) -> Option<String> {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Nullable<Double>)]
+        price_low: Option<f64>,
+        #[diesel(sql_type = Nullable<Double>)]
+        price_high: Option<f64>,
+        #[diesel(sql_type = Nullable<Double>)]
+        trigger_level: Option<f64>,
+        #[diesel(sql_type = Nullable<Double>)]
+        abandon: Option<f64>,
+    }
+    // valid_until 存日期文本；`date('now','+8 hours')` 保证按交易所本地日比较。
+    // 只认 `proposal_status='open'`：已触发/失效/过期的提案不再给区间，
+    // 避免把“已经走过的价位”当成今天还能买的参考。
+    let row: Option<Row> = diesel::sql_query(
+        "SELECT d.price_low, d.price_high, d.trigger_level, d.abandon \
+         FROM ticket_decision d \
+         JOIN ticket_lifecycle t ON t.id = d.ticket_id \
+         WHERE t.code = ? AND t.close_date IS NULL \
+           AND t.stage IN ('observing','entry_proposed') \
+           AND d.proposal_status = 'open' \
+           AND (d.valid_until IS NULL OR d.valid_until >= date('now','+8 hours')) \
+         ORDER BY d.as_of DESC, d.created_at DESC LIMIT 1",
+    )
+    .bind::<Text, _>(code)
+    .get_result(conn)
+    .optional()
+    .ok()?;
+    let row = row?;
+    format_watch_pool_plan(row.price_low, row.price_high, row.trigger_level, row.abandon)
+}
+
+/// 纯函数：观察池票价文案。缺区间（low/high 任一为空或上沿 <= 0）返回 `None`，
+/// 避免把“只有触发位”说成参考区间。
+fn format_watch_pool_plan(
+    price_low: Option<f64>,
+    price_high: Option<f64>,
+    trigger_level: Option<f64>,
+    abandon: Option<f64>,
+) -> Option<String> {
+    let (low, high) = (price_low?, price_high?);
+    if high <= 0.0 || low <= 0.0 || high < low {
+        return None;
+    }
+    let mut detail = Vec::new();
+    if let Some(trigger) = trigger_level.filter(|value| *value > 0.0) {
+        detail.push(format!("触发 {trigger:.2}"));
+    }
+    if let Some(abandon) = abandon.filter(|value| *value > 0.0) {
+        detail.push(format!("放弃 {abandon:.2}"));
+    }
+    let zone = if crate::monitor::output_contract::reference_language_enabled() {
+        let tail = if detail.is_empty() {
+            "未核验成交，非自动买入".to_owned()
+        } else {
+            format!("{}；未核验成交，非自动买入", detail.join("／"))
+        };
+        format!("观察池参考区间 {low:.2}–{high:.2}（{tail}）")
+    } else if detail.is_empty() {
+        format!("观察池买点 {low:.2}–{high:.2}")
+    } else {
+        format!(
+            "观察池买点 {low:.2}–{high:.2}（{}）",
+            detail.join("／")
+        )
+    };
+    Some(zone)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
