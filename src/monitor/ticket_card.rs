@@ -425,7 +425,7 @@ fn load_bars_at(
 
 /// 09:25 用：截至 `before`（不含）最后一个交易日的日线指标与量价形态。
 /// 只提供事实，不参与给价；`as_of` 为空表示日线不足 7 根。
-pub(crate) fn daily_tech_before(
+pub fn daily_tech_before(
     conn: &mut SqliteConnection,
     code: &str,
     before: &str,
@@ -453,6 +453,32 @@ pub fn daily_note_before(
 ) -> Result<Option<String>, String> {
     let (tech, volume_price) = daily_tech_before(conn, code, before)?;
     Ok(format_daily_note(&tech, &volume_price))
+}
+
+pub fn holding_tech_note(tech: &TechView, price: f64) -> Option<String> {
+    if tech.ma20.is_none() && tech.atr14.is_none() {
+        return None;
+    }
+    let date = tech.as_of.get(5..).unwrap_or(tech.as_of.as_str());
+    let mut parts = Vec::new();
+    if let Some(ma20) = tech.ma20 {
+        let gap = if ma20.abs() > f64::EPSILON {
+            (price - ma20) / ma20 * 100.0
+        } else {
+            0.0
+        };
+        parts.push(format!(
+            "MA20 {ma20:.2}（现价{gap:+.1}%，{}）",
+            if price >= ma20 { "上方" } else { "下方" }
+        ));
+    }
+    if let Some(atr) = tech.atr14 {
+        parts.push(format!("ATR14 {atr:.2}（1.5× {:.2}）", atr * 1.5));
+    }
+    Some(format!(
+        "技术退出参考（只读，日线{date}）：{}",
+        parts.join("｜")
+    ))
 }
 
 fn format_daily_note(tech: &TechView, volume_price: &VolumePriceView) -> Option<String> {

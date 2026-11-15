@@ -504,7 +504,11 @@ fn prepare_fresh_subset(
             .collect();
 
     let business_date = observed_at.date_naive();
+    let business_text = business_date.to_string();
     let hhmm = observed_at.format("%H:%M").to_string();
+    // 持仓技术退出只读参考：整轮复用一个连接；拿不到就整轮不显示，不影响推送。
+    let mut tech_conn = stock_analysis::database::DatabaseManager::try_get()
+        .and_then(|db| db.get_conn().ok());
     let mut out = Vec::new();
     for item in snapshot
         .items
@@ -559,6 +563,21 @@ fn prepare_fresh_subset(
             _ => unreachable!("T-03 只产出 StopLossReview/Reduce/Add/Hold"),
         };
         let reasons = vec![reason];
+        let tech_note = tech_conn.as_mut().and_then(|conn| {
+            match stock_analysis::monitor::ticket_card::daily_tech_before(
+                conn,
+                &item.code,
+                &business_text,
+            ) {
+                Ok((tech, _)) => {
+                    stock_analysis::monitor::ticket_card::holding_tech_note(&tech, quote.price)
+                }
+                Err(error) => {
+                    log::debug!("[T-03] {} 日线技术参考跳过: {error}", item.code);
+                    None
+                }
+            }
+        });
         let text = push_templates::render_holding_plan(
             banner,
             push_templates::HoldingPlanParams {
@@ -576,6 +595,7 @@ fn prepare_fresh_subset(
                 stop,
                 invalidations: &[],
                 reasons: &reasons,
+                tech_note: tech_note.as_deref(),
             },
         );
         // 6.3/6.9：HoldingPlan 决策证据包（只对已有活跃 ticket 的持仓）。
@@ -587,7 +607,6 @@ fn prepare_fresh_subset(
                         &item.code,
                     ) {
                         Ok(Some(ticket)) => {
-                            let business_text = business_date.to_string();
                             let mut missing = vec![
                                 "official_filing".to_owned(),
                                 "independent_financial_source".to_owned(),
