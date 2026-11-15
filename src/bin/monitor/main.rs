@@ -15492,6 +15492,22 @@ async fn auction_watch_loop() {
                     done_for = Some(today);
                     continue;
                 }
+                // 2026-11-15：09:25 顺带验证一次五档盘口，成功即让
+                // OrderBook capability 刷新（腾讯五档也可，不再只靠 T0）。
+                let book_codes = rows.iter().map(|row| row.code.clone()).collect::<Vec<_>>();
+                if !book_codes.is_empty() {
+                    match stock_analysis::data_gateway::MarketCapabilitiesGateway::new()
+                        .order_books(&book_codes)
+                        .await
+                    {
+                        Ok(batch) => log::info!(
+                            "[盘口] 09:25 验证 provider={:?} records={}",
+                            batch.evidence().provider,
+                            batch.records().len()
+                        ),
+                        Err(error) => log::warn!("[盘口] 09:25 验证失败: {error}"),
+                    }
+                }
                 // 批 1.3（2026-10-23）：情绪型票给竞价买价，趋势型仍走 ma 回踩。
                 // 与竞价观察共用同一批 rows，不额外拉一次 op 61。
                 let price_marker = std::path::Path::new("data/auction_price").join(&date_text);
