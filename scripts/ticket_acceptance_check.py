@@ -215,7 +215,7 @@ def main() -> int:
         counts = bundle_counts(args.date)
         total = sum(counts.values())
         evidence_ok: bool | None = (
-            None if (future or pending_before("1500")) else (total > 0)
+            True if total > 0 else (None if (future or pending_before("1500")) else False)
         )
         statuses.append(
             check(
@@ -279,6 +279,7 @@ def main() -> int:
         # 7) 11-16 新增验收点：push_log 正文（带日期，最可靠）+ 日志 + marker
         bodies = push_bodies(args.date)
         log = log_tail()
+        log_is_current = args.date == today
 
         def report(name: str, texts: list[str], predicate, detail_ok: str, detail_bad: str) -> None:
             if not texts:
@@ -295,13 +296,17 @@ def main() -> int:
             "缺参考价或 T+1 提示",
         )
         trend = bodies.get("auction_trend", [])
-        statuses.append(
-            check(
-                "09:25 趋势型只读复核",
-                True if trend else None,
-                f"{len(trend)} 条（无趋势型票属正常）",
+        auction_text = "\n".join(bodies.get("auction_0925", []))
+        if "趋势型" in auction_text and "只读复核" in auction_text:
+            statuses.append(check("09:25 趋势型只读复核", True, "竞价正文含趋势型只读复核段"))
+        else:
+            statuses.append(
+                check(
+                    "09:25 趋势型只读复核",
+                    True if trend else None,
+                    f"独立段 {len(trend)} 条；竞价正文含只读复核={'只读复核' in auction_text}",
+                )
             )
-        )
         if bodies.get("holding_plan"):
             report(
                 "持仓技术退出参考",
@@ -331,15 +336,22 @@ def main() -> int:
                 )
             )
         else:
+            failed = re.findall(r"\[竞价\]\[P-02\].*未投递.*", log)
             delivered = max(analytics_presence("auction_volume", args.date),
                             delivery_presence("AuctionVolume", args.date))
-            statuses.append(
-                check(
-                    "P-02 观察池参考区间",
-                    None,
-                    f"无 push_log 正文；auction_volume 模板当日投递 {delivered} 条，区间行需看飞书",
+            if failed and log_is_current:
+                statuses.append(
+                    check("P-02 观察池参考区间", False, f"今日 P-02 未投递：{failed[-1][:120]}")
                 )
-            )
+            else:
+                statuses.append(
+                    check(
+                        "P-02 观察池参考区间",
+                        None,
+                        f"无 push_log 正文；auction_volume 模板当日渲染 {delivered} 条，"
+                        + ("区间行需看飞书" if log_is_current else "日志无日期，历史日不判"),
+                    )
+                )
         report(
             "明日计划参考语义",
             bodies.get("tomorrow_plan", []),
@@ -431,16 +443,30 @@ def main() -> int:
         )
 
         dual = len(re.findall(r"\[票状态\]\[dual\]", log))
-        statuses.append(check("12.4.7 双读日志已移除", dual == 0, f"出现 {dual} 次"))
+        statuses.append(
+            check(
+                "12.4.7 双读日志已移除",
+                (dual == 0) if log_is_current else None,
+                f"出现 {dual} 次" if log_is_current else "日志无日期，历史日不判",
+            )
+        )
 
         providers = re.findall(r"\[盘口\] 09:25 验证 provider=(\S+)", log)
+        book_fail = re.findall(r"\[盘口\] 09:25 验证失败: (.{0,80})", log)
+        if not log_is_current or pending_before("0926"):
+            book_ok: bool | None = None
+        elif providers:
+            book_ok = providers[-1].lower().startswith("tencent")
+        elif book_fail:
+            book_ok = False
+        else:
+            book_ok = False
         statuses.append(
             check(
                 "09:25 OrderBook 五档验证",
-                None
-                if pending_before("0926")
-                else bool(providers) and providers[-1].lower().startswith("tencent"),
-                f"provider={providers[-1] if providers else '无该日志'}",
+                book_ok,
+                f"provider={providers[-1] if providers else '无成功行'}"
+                + (f"；失败={book_fail[-1]}" if book_fail else ""),
             )
         )
 
