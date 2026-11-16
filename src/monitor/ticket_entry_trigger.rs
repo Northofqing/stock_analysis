@@ -492,6 +492,7 @@ pub fn warm(db: &DatabaseManager, as_of: &str) -> Result<TriggerCache, String> {
     };
     let mut seen_codes = HashSet::new();
     let policy_mode = trigger_policy_mode();
+    let mut missing_context = 0_usize;
     log::info!("[触发确认] policy_mode={policy_mode:?}");
 
     for ticket in tickets {
@@ -569,10 +570,10 @@ pub fn warm(db: &DatabaseManager, as_of: &str) -> Result<TriggerCache, String> {
             None => None,
         };
         if context.is_none() && policy_mode == TriggerPolicyMode::New {
-            cache
-                .skipped
-                .push(format!("{code} legacy_context_missing（new 模式不猜触发）"));
-            continue;
+            // 2026-11-16: 存量 58/74 只没有 decision context，直接跳过会让它们
+            // 整体停止触发确认。new 模式对无 context 的票回退旧判据（evaluate 内
+            // 显式记录），这里只统计，不剔除目标。
+            missing_context += 1;
         }
         let (target_entry_low, target_entry_high, target_abandon) = match &context {
             Some(context) => (
@@ -595,6 +596,11 @@ pub fn warm(db: &DatabaseManager, as_of: &str) -> Result<TriggerCache, String> {
         });
     }
 
+    if missing_context > 0 {
+        log::info!(
+            "[触发确认][new-fallback] {missing_context} 只无 decision context，回退旧判据（覆盖不降）"
+        );
+    }
     Ok(cache)
 }
 
@@ -702,7 +708,17 @@ pub async fn evaluate(cache: &TriggerCache) -> Result<Vec<TriggerHit>, String> {
                 }
                 legacy
             }
-            TriggerPolicyMode::New => policy_action,
+            TriggerPolicyMode::New => {
+                if target.context.is_some() {
+                    policy_action
+                } else {
+                    log::debug!(
+                        "[触发确认][new-fallback] code={} legacy_context_missing, 用旧判据",
+                        target.code
+                    );
+                    legacy
+                }
+            }
         };
         let Some(action) = action else {
             continue;
