@@ -4678,3 +4678,35 @@ OrderBook 口径、T0 选项。
 - 验证：`cargo test --bin monitor auction_volume` 11/11（含新增
   `auction_volume_renders_watch_pool_plan_note_only_when_present`）；
   `cargo test --lib monitor::ticket_card` 4/4。
+
+**2026-11-16 11:31 已部署（P-02 量比缺失按高开%降级出榜）**：
+
+- 背景：当日 09:25 `[竞价][P-02] 本批次不发送: source_rows=37 valid_rows=0
+  missing_volume_ratio_rows=36`，量能榜整条没推；09:27–09:29 兜底 6 次均 1 秒内
+  “未投递”，即 Final 阶段量比仍为空，不是发送失败。op61 的
+  `auction_volume_ratio` 在 09:25 基本为 null；实时行情量比在 09:25 又因时间戳停在
+  09:25:00 被 5 秒新鲜度门判 `quote_stale`。
+- 用户口径（2026-11-16）：量比只取源数据、不自算；量比缺失时**照推**，量比写 N/A，
+  榜单按高开%排序（“只要 1”）。
+- 实现：新增 `prepare_auction_volume_snapshot_with_gap_fallback`。严格选择成功时
+  行为不变（按量比排序）；仅当严格路径返回 `NoEligibleUnnotifiedRows` 时降级：
+  取价格/涨幅有效且未通知的行，按 `change_pct` 降序 Top10，量比写 `NaN`。
+  三处 tick 构造（loader / 观测源 / 直接构造）都改走该入口；其它拒绝原因原样返回。
+- 文案：量比渲染 `—`（`format_auction_ratio`）、情绪判读 `量比暂缺`、尾注
+  `量比源数据未返回（n/N），按高开%排序`。标题仍是“竞价热点量能”，量比缺失时
+  “Top10 量能”实为“高开 Top10”，尾注已注明，不伪装成量比排序。
+- 源码 `77d66ad15`；release `monitor` 55,709,408 bytes；pid 89407（11:31:41 启动，
+  选在午休窗口避开盘中推送）；回滚 `monitor.bak-20261116-1048`（55,686,016 bytes，
+  11-15 17:51 版本）。11:31:45 `NewsAggregator 已初始化 (4 feeds)`；
+  11:36:18 `startup_health_check=degraded`（`perf_recent=false`，惯例）；
+  11:36:20 `[财务预取] 启动`。
+- 二进制字节校验：含“量比源数据未返回”“按高开%排序”。
+- 单测：`cargo test --bin monitor p02_` 17/17（新增
+  `p02_gap_fallback_keeps_rows_without_volume_ratio_and_sorts_by_gap`；
+  原 `p02_selection_loader_retains_typed_failure_raw_batch_and_provider_contract`
+  按新口径改为断言降级快照，而非拒绝）。
+- 边界：不改价位、不改 `notified_codes` 去重与 counted binding；只在“量比为唯一
+  缺项”时生效。若某天量比齐全，排序仍是量比降序。
+- 未验证：明早 09:25 真实推送（须出榜、量比显示 `—`、尾注齐全）；同批未做报价
+  分片/坏票隔离（用户仅要 1），P-02 仍受“候选集合过大→批次被拒”的间接影响，
+  但因为不再依赖实时行情批次，09:25 出榜不再受该路径阻塞。
