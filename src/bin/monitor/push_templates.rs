@@ -2181,6 +2181,14 @@ pub fn render_auction_volume(
     render_auction_volume_from_captured(&captured_banner, hhmm, items, sentiment, watch_status)
 }
 
+fn format_auction_ratio(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value:.1}")
+    } else {
+        "—".to_string()
+    }
+}
+
 fn render_auction_volume_from_captured(
     banner: &CapturedBanner,
     hhmm: &str,
@@ -2191,8 +2199,12 @@ fn render_auction_volume_from_captured(
     let mut out = format!("🌅 竞价热点量能 Top{}（{}）", items.len(), hhmm);
     if let Some(first) = items.first() {
         out.push_str(&format!(
-            "\n首位观察: {}({}) 高开{:+.1}% 量比{:.1} [{}]",
-            first.name, first.code, first.gap_pct, first.vol_ratio, first.tag
+            "\n首位观察: {}({}) 高开{:+.1}% 量比{} [{}]",
+            first.name,
+            first.code,
+            first.gap_pct,
+            format_auction_ratio(first.vol_ratio),
+            first.tag
         ));
         if let Some(note) = first.plan_note {
             out.push_str(&format!("\n    └ {note}"));
@@ -2209,8 +2221,12 @@ fn render_auction_volume_from_captured(
     }
     for it in items.iter().skip(1) {
         out.push_str(&format!(
-            "\n  {}({}) 高开{:+.1}% 量比{:.1} [{}]",
-            it.name, it.code, it.gap_pct, it.vol_ratio, it.tag,
+            "\n  {}({}) 高开{:+.1}% 量比{} [{}]",
+            it.name,
+            it.code,
+            it.gap_pct,
+            format_auction_ratio(it.vol_ratio),
+            it.tag,
         ));
         if let Some(note) = it.plan_note {
             out.push_str(&format!("\n      └ {note}"));
@@ -8640,6 +8656,76 @@ pub fn prepare_auction_volume_snapshot(
     })
 }
 
+/// 2026-11-16（用户口径：量比只取源数据、不自算）：严格选择因“量比缺失”整批失败时，
+/// 用同一批涨停池按高开%降级成榜；量比写 NaN，由渲染层显示“—”，并注明量比源未返回。
+///
+/// 只在“价格/涨幅有效且未通知的行存在”时成立；其它拒绝原因原样返回，不掩盖。
+pub fn prepare_auction_volume_snapshot_with_gap_fallback(
+    hhmm: &str,
+    limit_stocks: &[stock_analysis::market_data::TopStock],
+    notified: &std::collections::HashSet<String>,
+) -> Result<AuctionVolumeSnapshot, AuctionVolumeSelectionError> {
+    match prepare_auction_volume_snapshot(hhmm, limit_stocks, notified) {
+        Ok(snapshot) => Ok(snapshot),
+        Err(error @ AuctionVolumeSelectionError::NoEligibleUnnotifiedRows(_)) => {
+            let mut rows: Vec<&stock_analysis::market_data::TopStock> = limit_stocks
+                .iter()
+                .filter(|stock| stock.price.is_finite() && stock.price > 0.0)
+                .filter(|stock| stock.change_pct.is_finite())
+                .filter(|stock| !notified.contains(&stock.code))
+                .collect();
+            if rows.is_empty() {
+                return Err(error);
+            }
+            rows.sort_by(|left, right| right.change_pct.total_cmp(&left.change_pct));
+            let items: Vec<(String, String, f64, f64, f64)> = rows
+                .into_iter()
+                .take(10)
+                .map(|stock| {
+                    (
+                        stock.name.clone(),
+                        stock.code.clone(),
+                        stock.change_pct,
+                        stock
+                            .volume_ratio
+                            .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+                            .unwrap_or(f64::NAN),
+                        stock.price,
+                    )
+                })
+                .collect();
+            let present: Vec<f64> = items
+                .iter()
+                .map(|item| item.3)
+                .filter(|ratio| ratio.is_finite())
+                .collect();
+            let sentiment = if present.is_empty() {
+                "量比暂缺".to_string()
+            } else {
+                let average = present.iter().sum::<f64>() / present.len() as f64;
+                if average >= 3.0 {
+                    "强承接"
+                } else if average >= 1.0 {
+                    "一般"
+                } else {
+                    "弱承接"
+                }
+                .to_string()
+            };
+            let missing = items.iter().filter(|item| !item.3.is_finite()).count();
+            let watch_status =
+                format!("量比源数据未返回（{missing}/{}），按高开%排序", items.len());
+            Ok(AuctionVolumeSnapshot {
+                hhmm: hhmm.to_string(),
+                items,
+                sentiment,
+                watch_status,
+            })
+        }
+        Err(other) => Err(other),
+    }
+}
+
 #[derive(Debug)]
 pub struct AuctionVolumeTickData {
     pub limit_stocks: Vec<stock_analysis::market_data::TopStock>,
@@ -8667,7 +8753,7 @@ where
     Loader: FnMut(chrono::NaiveDate) -> Result<Vec<stock_analysis::market_data::TopStock>, String>,
 {
     let limit_stocks = loader(trading_date)?;
-    let snapshot = prepare_auction_volume_snapshot(hhmm, &limit_stocks, notified);
+    let snapshot = prepare_auction_volume_snapshot_with_gap_fallback(hhmm, &limit_stocks, notified);
     Ok(AuctionVolumeTickData {
         limit_stocks,
         snapshot,
@@ -8690,7 +8776,7 @@ pub fn load_auction_volume_tick_real(
         .get_limit_up_observation(trading_date)
         .map_err(|error| format!("竞价量能涨停列表获取失败: {error}"))?;
     let limit_stocks = source_observation.stocks().to_vec();
-    let snapshot = prepare_auction_volume_snapshot(hhmm, &limit_stocks, notified);
+    let snapshot = prepare_auction_volume_snapshot_with_gap_fallback(hhmm, &limit_stocks, notified);
     Ok(AuctionVolumeTickData {
         limit_stocks,
         snapshot,
@@ -8766,7 +8852,7 @@ pub async fn load_auction_volume_tick_from_auction_observations(
         })
         .collect();
 
-    let snapshot = prepare_auction_volume_snapshot(hhmm, &limit_stocks, notified);
+    let snapshot = prepare_auction_volume_snapshot_with_gap_fallback(hhmm, &limit_stocks, notified);
     Ok(AuctionVolumeTickData {
         limit_stocks,
         snapshot,
@@ -22204,6 +22290,42 @@ mod tests {
     }
 
     #[test]
+    fn p02_gap_fallback_keeps_rows_without_volume_ratio_and_sorts_by_gap() {
+        let notified = std::collections::HashSet::new();
+        let stocks = vec![
+            p02_stock("LOW_GAP", 1.0, 10.0, None),
+            p02_stock("HIGH_GAP", 6.5, 20.0, None),
+            p02_stock("NO_PRICE", 3.0, 0.0, None),
+        ];
+        let snapshot =
+            prepare_auction_volume_snapshot_with_gap_fallback("09:25:00", &stocks, &notified)
+                .expect("量比缺失不应导致整条不推");
+        assert_eq!(snapshot.items.len(), 2);
+        assert_eq!(snapshot.items[0].1, "HIGH_GAP");
+        assert!(snapshot.items[0].3.is_nan());
+        assert_eq!(snapshot.sentiment, "量比暂缺");
+        assert!(snapshot.watch_status.contains("量比源数据未返回"));
+
+        let items = vec![AuctionItem {
+            name: "HIGH_GAP",
+            code: "HIGH_GAP",
+            gap_pct: 6.5,
+            vol_ratio: f64::NAN,
+            tag: "",
+            plan_note: None,
+        }];
+        let rendered = render_auction_volume(
+            &banner_normal(),
+            "09:25",
+            &items,
+            "量比暂缺",
+            "量比源数据未返回（1/1），按高开%排序",
+        );
+        assert!(rendered.contains("量比—"), "{rendered}");
+        assert!(rendered.contains("按高开%排序"), "{rendered}");
+    }
+
+    #[test]
     fn p02_selection_counts_duplicate_valid_notified_rows_and_preserves_inputs() {
         let stocks = vec![
             p02_stock("DUPLICATE", 1.0, 10.0, Some(2.0)),
@@ -22445,19 +22567,15 @@ mod tests {
         assert_eq!(tick.limit_stocks.len(), 1);
         assert_eq!(tick.limit_stocks[0].code, "RAW_MISSING");
         assert!(tick.source_observation().is_none());
-        let AuctionVolumeSelectionError::NoEligibleUnnotifiedRows(counts) = tick
+        // 2026-11-16 口径：量比缺失不再整条不推，降级为按高开%排序并标 N/A。
+        let snapshot = tick
             .snapshot
-            .expect_err("typed selection failure crosses tick")
-        else {
-            panic!("non-empty tick rejection must retain counts");
-        };
-        assert_eq!(counts.source_rows(), 1);
-        assert_eq!(counts.valid_rows(), 0);
-        assert_eq!(counts.notified_valid_rows(), 0);
-        assert_eq!(counts.missing_volume_ratio_rows(), 1);
-        assert_eq!(counts.invalid_volume_ratio_rows(), 0);
-        assert_eq!(counts.invalid_price_rows(), 0);
-        assert_eq!(counts.invalid_change_pct_rows(), 0);
+            .expect("量比缺失时仍应产出降级快照，而不是整条丢弃");
+        assert_eq!(snapshot.items.len(), 1);
+        assert_eq!(snapshot.items[0].1, "RAW_MISSING");
+        assert!(snapshot.items[0].3.is_nan());
+        assert_eq!(snapshot.sentiment, "量比暂缺");
+        assert!(snapshot.watch_status.contains("量比源数据未返回"));
         assert_eq!(notified, original_notified);
 
         let provider_error = load_auction_volume_tick_with("09:22:30", date, &notified, |_| {
