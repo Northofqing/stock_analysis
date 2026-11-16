@@ -16166,9 +16166,12 @@ async fn intraday_multi_timeframe_loop() {
             codes.len()
         );
         let mut lines = Vec::new();
+        let mut evaluated = 0_usize;
+        let mut failed = 0_usize;
         for code in &codes {
             match stock_analysis::pipeline::multi_timeframe_assessment(code).await {
                 Ok(Some(assessment)) => {
+                    evaluated += 1;
                     let signals = assessment
                         .signals
                         .iter()
@@ -16195,12 +16198,25 @@ async fn intraday_multi_timeframe_loop() {
                         }
                     ));
                 }
-                Ok(None) => {}
-                Err(error) => log::warn!("[多周期] {code} {error}"),
+                Ok(None) => {
+                    evaluated += 1;
+                }
+                Err(error) => {
+                    failed += 1;
+                    log::warn!("[多周期] {code} {error}");
+                }
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         let mut slot_completed = true;
+        // 2026-11-16：全部标的因数据不可用而失败时，不能写 marker 冒充“已完成”。
+        // 今日两槽就是 10/10 MinuteData 失败 + 空正文 + marker 存在。
+        if evaluated == 0 && failed > 0 {
+            log::warn!(
+                "[多周期] slot={slot} 全部 {failed} 只评估失败，本槽不写 marker（下一分钟重试）"
+            );
+            continue;
+        }
         if !lines.is_empty() {
             let text = format!(
                 "【{date_text} {slot} 多周期只读】\n{}\n⚠ 只读，不是买入信号；不构成下单指令。",

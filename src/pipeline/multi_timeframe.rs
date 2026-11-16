@@ -10,6 +10,10 @@ use crate::data_gateway::{HistoricalBarsGateway, MarketCapabilitiesGateway, Mark
 use crate::strategy::MinuteBar;
 
 const HISTORY_TRADING_DAYS: usize = 10;
+/// 2026-11-16：Sina/Tencent 的 1min 只保留近几个交易日；对 10 天前的日期请求会
+/// 直接 rejected，导致整只票评估失败（今日 10:30/14:00 两槽 10/10 全失败）。
+/// 只取最近 5 个交易日，并对单日失败降级跳过，历史不足不再拖垮当日信号。
+const MINUTE_HISTORY_TRADING_DAYS: usize = 5;
 
 pub(super) async fn fetch_multi_timeframe_section(code: &str) -> Result<Option<String>, String> {
     let (h1, m15) = fetch_multi_timeframe_bars(code).await?;
@@ -53,13 +57,28 @@ async fn fetch_multi_timeframe_bars(
     }
 
     let gateway = MarketCapabilitiesGateway::new();
-    let mut points = Vec::with_capacity(HISTORY_TRADING_DAYS * 240 + 240);
-    for date in dates {
-        let batch = gateway
-            .minute_data(code, Some(date))
-            .await
-            .map_err(|error| format!("[{code}] {date} 1min K线不可用: {error}"))?;
-        points.extend_from_slice(batch.records());
+    let mut points = Vec::with_capacity(MINUTE_HISTORY_TRADING_DAYS * 240 + 240);
+    let mut loaded_days = 0_usize;
+    for date in dates
+        .iter()
+        .rev()
+        .take(MINUTE_HISTORY_TRADING_DAYS)
+        .collect::<Vec<_>>()
+    {
+        match gateway.minute_data(code, Some(*date)).await {
+            Ok(batch) => {
+                points.extend_from_slice(batch.records());
+                loaded_days += 1;
+            }
+            Err(error) => {
+                log::warn!("[{code}] {date} 1min 不可用（跳过该日）: {error}");
+            }
+        }
+    }
+    if loaded_days == 0 {
+        return Err(format!(
+            "[{code}] 近 {MINUTE_HISTORY_TRADING_DAYS} 个交易日 1min K线全部不可用"
+        ));
     }
 
     // Current-session points are required for an intraday entry decision. The
