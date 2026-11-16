@@ -61,10 +61,8 @@ def main() -> int:
         print(f"读取失败: {error}", file=sys.stderr)
         return 2
     finally:
-        try:
+        if conn is not None:
             conn.close()
-        except Exception:
-            pass
 
     print(f"真实成交 {total} 笔｜快照 id={snap[0] if snap else '-'} effective_at={snap[1] if snap else '-'}")
     print(f"{'代码':<8}{'快照':>7}{'台账净额':>9}{'差额':>7}{'期初应为':>9}{'最早成交':>12}{'笔数':>5}")
