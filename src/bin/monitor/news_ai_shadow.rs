@@ -482,6 +482,20 @@ async fn run_same_tick_batches(
         analyzer.as_ref().expect("qualified analyzer profile"),
         scope,
     );
+    // 2026-11-16: 每日核对“权益候选到底有没有”需要一行实证，避免只看
+    // global-critical 的 retained 日志误判权益线恢复。
+    let equity_candidates = candidates
+        .iter()
+        .filter(|candidate| matches!(candidate, MixedCandidate::Equity(_)))
+        .count();
+    log::info!(
+        "[NewsAI][BR-172] candidates scope={:?} batches={} total={} equity={} global={}",
+        scope,
+        batches.len(),
+        candidates.len(),
+        equity_candidates,
+        candidates.len() - equity_candidates
+    );
     if candidates.is_empty() {
         log::debug!(
             "[NewsAI][BR-172] no exact source-bound equity or empty-instrument global candidate"
