@@ -21,7 +21,8 @@ WITH ledger AS (
          MIN(date(traded_at)) AS first_day,
          COUNT(*) AS n
   FROM trades
-  WHERE source IN ('manual','manual_broker')
+  WHERE source = 'manual_broker'
+     OR (source = 'manual' AND COALESCE(reason, '') <> 'virtual')
   GROUP BY code
 ),
 held AS (

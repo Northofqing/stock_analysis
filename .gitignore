@@ -28,6 +28,7 @@
 !/docs/ticket-lifecycle-plan.md
 !/docs/paper-ledger-execution-gap.md
 !/docs/ticket-data-gap-plan.md
+!/docs/broker-ledger-status.md
 !/docs/t0-book-validation-convergence.md
 !/docs/push-system/
 /docs/push-system/*
