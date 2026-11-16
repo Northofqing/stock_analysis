@@ -144,7 +144,7 @@ pub fn advise(code: &str, zone: &BuyZone) -> SizingAdvice {
         return SizingAdvice {
             raw_stop_distance_pct: Some(raw_stop),
             basis: format!(
-                "止损距离 {:.1}% 过宽（上限 {:.0}%），买点与放弃价脱节，建议等价格结构清晰",
+                "止损距离 {:.1}% 过宽（上限 {:.0}%），参考区间与放弃价脱节，建议等价格结构清晰",
                 raw_stop * 100.0,
                 MAX_STOP_DISTANCE * 100.0
             ),
