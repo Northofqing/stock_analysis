@@ -406,13 +406,18 @@ def main() -> int:
         minute_dir = RUNTIME / "data" / "minute_review"
         markers = sorted(minute_dir.glob(f"{args.date}-*.done")) if minute_dir.is_dir() else []
         slot_logs = len(re.findall(r"\[多周期\]", log))
+        # 2026-11-16：marker 不能当投递证据——当天两槽 marker 齐全但零推送
+        # （10/10 MinuteData 失败，旧代码仍写 marker）。以实际正文为准。
+        multi_push = [
+            text for texts in bodies.values() for text in texts if "多周期只读" in text
+        ]
         statuses.append(
             check(
                 "7.4 盘中多周期槽位",
                 True
-                if (markers or slot_logs)
+                if multi_push
                 else (None if pending_before("1430") else False),
-                f"marker={[m.name for m in markers]} 日志={slot_logs} 条",
+                f"marker={[m.name for m in markers]} 日志={slot_logs} 条 投递={len(multi_push)} 条",
             )
         )
 
@@ -434,11 +439,20 @@ def main() -> int:
             "AND COALESCE(target_code,'')<>''",
             (args.date,),
         ).fetchone()[0]
+        cand = re.findall(
+            r"candidates scope=(\w+) batches=(\d+) total=(\d+) equity=(\d+) global=(\d+)",
+            log,
+        )
+        cand_note = (
+            f"；候选 {cand[-1][0]} equity={cand[-1][3]} global={cand[-1][4]}"
+            if cand
+            else ""
+        )
         statuses.append(
             check(
                 "B1 新闻股票级评估",
                 news > 0 if not pending_before("1500") else None,
-                f"target_code 非空 {news} 条",
+                f"target_code 非空 {news} 条{cand_note}",
             )
         )
 

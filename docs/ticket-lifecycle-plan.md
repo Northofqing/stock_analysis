@@ -4710,3 +4710,37 @@ OrderBook 口径、T0 选项。
 - 未验证：明早 09:25 真实推送（须出榜、量比显示 `—`、尾注齐全）；同批未做报价
   分片/坏票隔离（用户仅要 1），P-02 仍受“候选集合过大→批次被拒”的间接影响，
   但因为不再依赖实时行情批次，09:25 出榜不再受该路径阻塞。
+
+**2026-11-16 15:15 已部署（上限持久化 / 合并推送 / WP8 切 new / 7.4 分钟线修复）**：
+
+- 源码 `9bbe448ae`、`145ba6ea5`、`c07de4a20`、`8481439a2`、`d513fe86b` 同批；
+  release `monitor` 55,675,616 bytes；pid 21693（15:15:40 启动）；
+  回滚 `monitor.bak-20261116-1500`（55,686,016 bytes，11:31 版本）。
+- 启动：15:15:47 `NewsAggregator 已初始化 (4 feeds)`；15:19:09
+  `startup_health_check status=ok`（今日首次 ok，此前惯例 degraded/perf_recent）；
+  15:19:11 `[财务预取] 启动`。
+- 定向监控每日上限持久化：计数落 `data/directional_daily_count.json`。
+  今日重启前实测 600467 在 09:32/10:03/10:35/11:08 已 4 条，11:31 重启后又推
+  13:01/13:33/14:07/14:40 共 8 条——即“重启清零”是唯一原因；部署时用 push_log
+  反填 55 只、最高 8 条，重启后不再超发。
+- 定向监控同轮 L1 合并：一条消息头标条数，明细按涨跌幅绝对值排序；
+  单票上限、同状态 30 分钟窗、日志不变。
+- WP8：runtime `.env` `TICKET_ENTRY_POLICY=new`（备份 `.env.bak-20261116-1340`）。
+  活跃票 74 只中仅 16 只有 open 提案 decision context（13 只未过期），原 new 逻辑
+  会跳过其余 58 只；改为有 context 用 EntryPolicy、无 context 回退 judge_legacy，
+  warm 末尾输出 `[触发确认][new-fallback] N 只…`，逐票 debug 留痕。
+  单测 `monitor::ticket_entry_trigger` 14/14。`policy_mode=New` 需明早 09:26 预热
+  才可见（收盘后不跑预热）。
+- 7.4 分钟线：改为只取最近 5 个交易日并按日降级（单日失败 warn+跳过，全部失败才
+  报错）；`evaluated=0 && failed>0` 时不写槽位 marker。今日两槽 10/10 失败却写了
+  marker、零推送，旧验收脚本因此误判 PASS；脚本已改为以正文投递为准。
+  单测 `pipeline::multi_timeframe` 7/7。
+- 新闻候选构成：15:19:18 首次输出
+  `candidates scope=PublicGlobalOnly batches=4 total=70 equity=0 global=70`——
+  收盘后按设计只跑 global；权益候选是否存在必须在交易时段看同一行。
+- 验收脚本同步修正：7.4 要求实际投递；B1 附带最近一次候选 scope/equity/global。
+- 账户：今日两笔成交已入 `trades`（id 75 卖出 1000@8.62、id 76 买入 500@8.75，
+  `source=manual_broker`，费用按东财口径）；券商快照（600703 证券数量 1000 与
+  库存 500 不一致，按库存/市值/盈亏三者一致口径取 500）待导入二进制构建后落库。
+- 未验证：明早 09:25 P-02 降级出榜、09:26 `policy_mode=New` 与回退只数、
+  10:30 多周期是否真正出正文、交易时段权益候选数、合并推送的实际条数。
