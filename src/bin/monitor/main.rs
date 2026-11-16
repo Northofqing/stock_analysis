@@ -15809,6 +15809,7 @@ async fn watch_pool_monitor_loop() {
             };
 
         let now_utc = chrono::Utc::now();
+        let mut pending: Vec<&stock_analysis::monitor::watch_pool_monitor::WatchAlert> = Vec::new();
         for alert in &alerts {
             // 批 2.9（拓 2.1）事件分级：价格 ±3% 与新闻命中是 L1，即时推；
             // 「较上次急变」「同板块关联票」是 L2，只进日志（现行为）。
@@ -15839,12 +15840,39 @@ async fn watch_pool_monitor_loop() {
             alerted_at.insert(key, now_utc);
             log::info!("[定向监控] state={} {}", alert.state_key, alert.render());
             if level1 {
-                let text = format!("【{} 定向监控】{}", date_text, alert.render());
                 *daily_count.entry(alert.code.clone()).or_insert(0) += 1;
-                save_directional_caps(&date_text, &daily_count);
-                if !crate::notify::push_wechat(&text).await {
-                    log::warn!("[定向监控] {} L1 推送失败（日志已记）", alert.code);
+                pending.push(alert);
+            }
+        }
+
+        // 2026-11-16 操作者决定：同一轮扫描的多票 L1 合并成一条推送，
+        // 不再一票一条（今日 13:01-13:02 两分钟发了约 20 条）。
+        // 单票上限、状态窗、去重逻辑不变，只改投递形态。
+        if !pending.is_empty() {
+            pending.sort_by(|left, right| {
+                right
+                    .change_percent
+                    .abs()
+                    .total_cmp(&left.change_percent.abs())
+            });
+            let text = if pending.len() == 1 {
+                format!("【{} 定向监控】{}", date_text, pending[0].render())
+            } else {
+                let mut text = format!("【{} 定向监控】{} 条\n", date_text, pending.len());
+                for (index, alert) in pending.iter().enumerate() {
+                    if index > 0 {
+                        text.push('\n');
+                    }
+                    text.push_str(&alert.render());
                 }
+                text
+            };
+            save_directional_caps(&date_text, &daily_count);
+            if !crate::notify::push_wechat(&text).await {
+                log::warn!(
+                    "[定向监控] L1 合并推送失败（{} 条，日志已记）",
+                    pending.len()
+                );
             }
         }
 
