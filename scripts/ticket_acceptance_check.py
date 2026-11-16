@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -60,6 +61,101 @@ def bundle_counts(date: str) -> dict[str, int]:
     return counts
 
 
+def classify_push(first_line: str) -> str:
+    """按推送首行归类（push_log 的 .md 首行带日期，是唯一可靠的日期证据）。"""
+    if "09:25" in first_line and "竞价" in first_line:
+        return "auction_0925"
+    if "趋势复核" in first_line:
+        return "auction_trend"
+    if "突破确认" in first_line or "候选触发" in first_line:
+        return "candidate_triggered"
+    if "持仓建议" in first_line or "持仓风险" in first_line:
+        return "holding_plan"
+    if "明日观察池" in first_line:
+        return "tomorrow_watch"
+    if "明日计划" in first_line:
+        return "tomorrow_plan"
+    if "竞价热点量能" in first_line:
+        return "auction_volume"
+    if "定向监控" in first_line:
+        return "intraday_watch"
+    return "other"
+
+
+def push_bodies(date: str) -> dict[str, list[str]]:
+    """按推送正文归类。注意：push_log 目录名是**推送日期**，不是业务日——
+    明日计划/明日观察池这类收盘后才生成的消息可能落在次日目录，因此同时扫 T 和 T+1。
+    """
+    try:
+        next_day = (datetime.strptime(date, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    except ValueError:
+        next_day = date
+    grouped: dict[str, list[str]] = {}
+    for day in (date, next_day):
+        base = RUNTIME / "data" / "push_log" / day
+        if not base.is_dir():
+            continue
+        for path in sorted(base.glob("*.md")):
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            lines = text.splitlines()
+            if not lines:
+                continue
+            # 首行若写了日期，就必须是本次业务日：push_log 目录是推送日，
+            # 明日计划等跨日消息会落在次日目录，不能按目录日期归属。
+            first_line_dates = re.findall(r"\d{4}-\d{2}-\d{2}", lines[0])
+            if first_line_dates and date not in first_line_dates:
+                continue
+            grouped.setdefault(classify_push(lines[0]), []).append(text)
+    return grouped
+
+
+def delivery_presence(push_kind: str, date: str) -> int:
+    """durable_delivery 里某类推送当日的决策条数（正文不落库，只能证明投递发生过）。"""
+    path = RUNTIME / "data" / "durable_delivery.sqlite3"
+    if not path.exists():
+        return -1
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        row = conn.execute(
+            "SELECT COUNT(*) FROM delivery_decisions WHERE push_kind=? AND business_date=?",
+            (push_kind, date),
+        ).fetchone()
+        conn.close()
+        return int(row[0]) if row else 0
+    except sqlite3.Error:
+        return -1
+
+
+def analytics_presence(template_id: str, date: str) -> int:
+    """push_analytics 里某模板当日的渲染条数（含 rendered_len，可看正文长度是否变化）。"""
+    path = RUNTIME / "data" / "push_analytics.db"
+    if not path.exists():
+        return -1
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        row = conn.execute(
+            "SELECT COUNT(*) FROM push_analytics WHERE template_id=? AND substr(ts,1,10)=?",
+            (template_id, date),
+        ).fetchone()
+        conn.close()
+        return int(row[0]) if row else 0
+    except sqlite3.Error:
+        return -1
+
+
+def log_tail(limit_mb: int = 64) -> str:
+    path = RUNTIME / "logs" / "monitor-launchd.stderr.log"
+    if not path.exists():
+        return ""
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        handle.seek(max(0, size - limit_mb * 1024 * 1024))
+        return handle.read().decode("utf-8", "replace")
+
+
 def main() -> int:
     global RUNTIME, DB
     parser = argparse.ArgumentParser()
@@ -79,8 +175,29 @@ def main() -> int:
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     future = args.date > today
+    # 非交易日（周末，或过去某日没有日线）→ 所有按时间表检查一律 PENDING，
+    # 避免把“周末没有竞价/没有日线”报成 FAIL。
+    try:
+        weekday = datetime.strptime(args.date, "%Y-%m-%d").weekday()
+    except ValueError:
+        weekday = 0
+    if weekday >= 5:
+        non_trading = True
+    elif args.date < today:
+        probe = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+        try:
+            rows = probe.execute(
+                "SELECT COUNT(*) FROM stock_daily WHERE date=?", (args.date,)
+            ).fetchone()[0]
+        finally:
+            probe.close()
+        non_trading = rows == 0
+    else:
+        non_trading = False
 
     def pending_before(hhmm: str) -> bool:
+        if non_trading:
+            return True
         return future or (args.date == today and now.strftime("%H%M") < hhmm)
 
     conn = db_ro()
@@ -97,7 +214,9 @@ def main() -> int:
         # 2) 证据包（按 occurrence 分类）
         counts = bundle_counts(args.date)
         total = sum(counts.values())
-        evidence_ok: bool | None = (total > 0) if not future else None
+        evidence_ok: bool | None = (
+            None if (future or pending_before("1500")) else (total > 0)
+        )
         statuses.append(
             check(
                 "6.3 证据包",
@@ -157,7 +276,175 @@ def main() -> int:
             )
         )
 
-        # 7) 审计脚本（有包才跑）
+        # 7) 11-16 新增验收点：push_log 正文（带日期，最可靠）+ 日志 + marker
+        bodies = push_bodies(args.date)
+        log = log_tail()
+
+        def report(name: str, texts: list[str], predicate, detail_ok: str, detail_bad: str) -> None:
+            if not texts:
+                statuses.append(check(name, None, "当日无该类推送"))
+                return
+            ok = predicate("\n".join(texts))
+            statuses.append(check(name, ok, f"{len(texts)} 条：{detail_ok if ok else detail_bad}"))
+
+        report(
+            "09:25 竞价参考价正文",
+            bodies.get("auction_0925", []),
+            lambda t: "竞价参考价" in t and "T+1 不可卖" in t,
+            "含参考价与 T+1 提示",
+            "缺参考价或 T+1 提示",
+        )
+        trend = bodies.get("auction_trend", [])
+        statuses.append(
+            check(
+                "09:25 趋势型只读复核",
+                True if trend else None,
+                f"{len(trend)} 条（无趋势型票属正常）",
+            )
+        )
+        if bodies.get("holding_plan"):
+            report(
+                "持仓技术退出参考",
+                bodies["holding_plan"],
+                lambda t: "技术退出参考（只读" in t,
+                "含 MA20/ATR 只读行",
+                "缺技术退出参考行",
+            )
+        else:
+            delivered = max(analytics_presence("holding_plan", args.date),
+                            delivery_presence("HoldingPlan", args.date))
+            statuses.append(
+                check(
+                    "持仓技术退出参考（投递侧）",
+                    None,
+                    f"holding_plan 模板当日投递 {delivered} 条；正文不写 push_log，文案需看飞书",
+                )
+            )
+        volume = bodies.get("auction_volume", [])
+        if volume:
+            zone_lines = sum(t.count("└ 观察池参考区间") for t in volume)
+            statuses.append(
+                check(
+                    "P-02 观察池参考区间",
+                    True if zone_lines else None,
+                    f"{len(volume)} 条量能推送；区间行={zone_lines}（榜内无观察池票则为 0）",
+                )
+            )
+        else:
+            delivered = max(analytics_presence("auction_volume", args.date),
+                            delivery_presence("AuctionVolume", args.date))
+            statuses.append(
+                check(
+                    "P-02 观察池参考区间",
+                    None,
+                    f"无 push_log 正文；auction_volume 模板当日投递 {delivered} 条，区间行需看飞书",
+                )
+            )
+        report(
+            "明日计划参考语义",
+            bodies.get("tomorrow_plan", []),
+            lambda t: "参考区间" in t
+            and "非下单指令" in t
+            and not any(word in t for word in ("买点", "加仓价", "目标价")),
+            "参考区间+非下单指令，无买点/加仓价/目标价",
+            "仍含买点/加仓价/目标价或缺免责",
+        )
+        if bodies.get("tomorrow_watch"):
+            report(
+                "R-07 日线指标行",
+                bodies["tomorrow_watch"],
+                lambda t: "指标: 日线(" in t,
+                "逐票含指标行",
+                "缺指标行",
+            )
+        else:
+            delivered = delivery_presence("TomorrowWatch", args.date)
+            statuses.append(
+                check(
+                    "R-07 日线指标行（投递侧）",
+                    None,
+                    f"TomorrowWatch 当日决策 {delivered} 条；正文不写 push_log",
+                )
+            )
+        report(
+            "突破确认参考语义",
+            bodies.get("candidate_triggered", []),
+            lambda t: "参考区间" in t and "非自动买入" in t,
+            "含参考区间与非自动买入",
+            "缺参考语义",
+        )
+        intraday = bodies.get("intraday_watch", [])
+        if intraday:
+            per_code: dict[str, int] = {}
+            rx_code = re.compile(r"】\s*(\d{6})\s")
+            for text in intraday:
+                for code in set(rx_code.findall(text)):
+                    per_code[code] = per_code.get(code, 0) + 1
+            worst = max(per_code.items(), key=lambda kv: kv[1]) if per_code else ("-", 0)
+            statuses.append(
+                check(
+                    "定向监控每日上限",
+                    worst[1] <= 4,
+                    f"单票最多 {worst[0]}={worst[1]} 条（上限 4）",
+                )
+            )
+        else:
+            statuses.append(check("定向监控每日上限", None, "当日无定向监控推送"))
+
+        minute_dir = RUNTIME / "data" / "minute_review"
+        markers = sorted(minute_dir.glob(f"{args.date}-*.done")) if minute_dir.is_dir() else []
+        slot_logs = len(re.findall(r"\[多周期\]", log))
+        statuses.append(
+            check(
+                "7.4 盘中多周期槽位",
+                True
+                if (markers or slot_logs)
+                else (None if pending_before("1430") else False),
+                f"marker={[m.name for m in markers]} 日志={slot_logs} 条",
+            )
+        )
+
+        fundamental = RUNTIME / "data" / "fundamentals" / args.date
+        cached = len(list(fundamental.glob("*.json"))) if fundamental.is_dir() else 0
+        active = conn.execute(
+            "SELECT COUNT(*) FROM ticket_lifecycle WHERE close_date IS NULL"
+        ).fetchone()[0]
+        statuses.append(
+            check(
+                "6.6 财务预取缓存",
+                cached > 0 if not pending_before("1700") else None,
+                f"缓存 {cached} 只 / 活跃票 {active} 只",
+            )
+        )
+
+        news = conn.execute(
+            "SELECT COUNT(*) FROM news_ai_assessment WHERE date(created_at)=? "
+            "AND COALESCE(target_code,'')<>''",
+            (args.date,),
+        ).fetchone()[0]
+        statuses.append(
+            check(
+                "B1 新闻股票级评估",
+                news > 0 if not pending_before("1500") else None,
+                f"target_code 非空 {news} 条",
+            )
+        )
+
+        dual = len(re.findall(r"\[票状态\]\[dual\]", log))
+        statuses.append(check("12.4.7 双读日志已移除", dual == 0, f"出现 {dual} 次"))
+
+        providers = re.findall(r"\[盘口\] 09:25 验证 provider=(\S+)", log)
+        statuses.append(
+            check(
+                "09:25 OrderBook 五档验证",
+                None
+                if pending_before("0926")
+                else bool(providers) and providers[-1].lower().startswith("tencent"),
+                f"provider={providers[-1] if providers else '无该日志'}",
+            )
+        )
+
+        # 8) 审计脚本（有包才跑）
         audit = subprocess.run(
             [sys.executable, str(Path(__file__).resolve().parent / "ticket_decision_evidence_audit.py"),
              "--root", str(RUNTIME), "--date", args.date],
