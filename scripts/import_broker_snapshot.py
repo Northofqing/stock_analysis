@@ -39,52 +39,95 @@ ORDER_ROW = re.compile(
     r"^(\d{8})\s+(\d{2}:\d{2}:\d{2})\s+(\d{6})\s+(\S+)\s+(证券[买卖][入出])\s+"
     r"([0-9.]+)\s+(\d+)\s+(\d+)\s+(\d+)\s+([0-9.]+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d{8})"
 )
+# 委托表按空白分列时的单列校验（不依赖整行固定列数）。
+_DATE8 = re.compile(r"\d{8}")
+_CLOCK = re.compile(r"\d{2}:\d{2}:\d{2}")
+_CODE = re.compile(r"\d{6}")
+_SIDE = re.compile(r"证券[买卖][入出]")
 
 
 def parse_orders(text: str):
-    """解析当日委托表；只用于判断是否有未终结委托/冻结资金，不写库。"""
+    """解析当日委托表；只用于判断是否有未终结委托/冻结资金，不写库。
+
+    2026-11-16：改为按空白分列，不再依赖固定列数的整行正则——券商导出的
+    「状态说明/股东代码/操作日期」之间列数会随视图变化，原正则少一列就整表
+    解析为 0 条，导致「已报/冻结资金」防呆直接失效（实测 4 条真实委托 0 命中）。
+    """
     orders = []
     for line in text.splitlines():
-        m = ORDER_ROW.match(line.strip())
-        if not m:
+        parts = line.split()
+        if len(parts) < 14:
             continue
-        (
-            date,
-            time,
-            code,
-            name,
-            side,
-            price,
-            order_qty,
-            order_no,
-            filled_qty,
-            filled_amount,
-            cancel_qty,
-            status,
-            flag,
-            shareholder,
-            op_date,
-        ) = m.groups()
+        date, clock, code, name, side = parts[0], parts[1], parts[2], parts[3], parts[4]
+        if not _DATE8.fullmatch(date) or not _CLOCK.fullmatch(clock):
+            continue
+        if not _CODE.fullmatch(code) or not _SIDE.fullmatch(side):
+            continue
+        try:
+            price = float(parts[5])
+            order_qty = int(parts[6])
+            order_no = parts[7]
+            filled_qty = int(parts[8])
+            filled_amount = float(parts[9])
+            cancel_qty = int(parts[10])
+        except ValueError:
+            continue
+        status = parts[11]
+        op_date = parts[-1]
+        shareholder = parts[-2]
+        if not _DATE8.fullmatch(op_date):
+            continue
         orders.append(
             {
                 "date": date,
-                "time": time,
+                "time": clock,
                 "code": code,
                 "name": name,
                 "side": side,
-                "price": float(price),
-                "order_qty": int(order_qty),
+                "price": price,
+                "order_qty": order_qty,
                 "order_no": order_no,
-                "filled_qty": int(filled_qty),
-                "filled_amount": float(filled_amount),
-                "cancel_qty": int(cancel_qty),
+                "filled_qty": filled_qty,
+                "filled_amount": filled_amount,
+                "cancel_qty": cancel_qty,
                 "status": status,
-                "flag": flag,
+                "flag": shareholder,
                 "shareholder": shareholder,
                 "op_date": op_date,
             }
         )
     return orders
+
+
+def pending_orders(orders):
+    """未终结委托 + 买入冻结资金估算（正股口径，不含手续费）。"""
+    pending = [order for order in orders if order["status"] == "已报"]
+    frozen = sum(
+        max(0, order["order_qty"] - order["filled_qty"] - order["cancel_qty"]) * order["price"]
+        for order in pending
+        if order["side"].startswith("证券买")
+    )
+    return pending, frozen
+
+
+def report_pending(pending, frozen_cash, cash) -> None:
+    if not pending:
+        return
+    print("\n⚠ 未终结委托（页面可能未到收盘/结算）：")
+    for order in pending:
+        remaining = max(
+            0, order["order_qty"] - order["filled_qty"] - order["cancel_qty"]
+        )
+        print(
+            f"  {order['date']} {order['time']} {order['code']} {order['name']} "
+            f"{order['side']} {order['price']:.2f}×{order['order_qty']} "
+            f"成交{order['filled_qty']} 状态{order['status']}｜未成交 {remaining}"
+        )
+    if frozen_cash > 0:
+        print(f"  买入冻结估算 {frozen_cash:.2f}（不含手续费）；可用现金可能不是收盘可用")
+    if cash.get("余额") is not None and cash.get("可用") is not None:
+        print(f"  余额-可用 = {cash['余额'] - cash['可用']:.2f}")
+    print("  建议收盘结算后重导；确认已终结再加 --allow-pending")
 
 
 def parse(text: str):
@@ -142,14 +185,15 @@ def main() -> int:
     text = Path(args.text_file).read_text()
     cash, rows = parse(text)
     orders = parse_orders(text)
-    pending = [order for order in orders if order["status"] == "已报"]
-    frozen_cash = sum(
-        max(0, order["order_qty"] - order["filled_qty"] - order["cancel_qty"]) * order["price"]
-        for order in pending
-        if order["side"].startswith("证券买")
-    )
+    pending, frozen_cash = pending_orders(orders)
     if not rows:
         print("未解析到持仓行", file=sys.stderr)
+        if orders:
+            print(
+                f"委托表解析到 {len(orders)} 条（未终结 {len(pending)} 条），但持仓表缺失，不能写库",
+                file=sys.stderr,
+            )
+            report_pending(pending, frozen_cash, cash)
         return 2
     active_rows = [row for row in rows if row["quantity"] > 0]
     if not active_rows:
@@ -217,23 +261,7 @@ def main() -> int:
         print(f"  ⚠ {line}")
 
     if pending:
-        print("\n⚠ 未终结委托（页面可能未到收盘/结算）：")
-        for order in pending:
-            remaining = max(
-                0, order["order_qty"] - order["filled_qty"] - order["cancel_qty"]
-            )
-            print(
-                f"  {order['time']} {order['code']} {order['name']} {order['side']} "
-                f"{order['price']:.2f}×{order['order_qty']} 成交{order['filled_qty']} "
-                f"状态{order['status']}｜未成交 {remaining}"
-            )
-        if frozen_cash > 0:
-            print(
-                f"  买入冻结估算 {frozen_cash:.2f}；可用 {cash['可用']:.2f} 可能不是收盘可用"
-            )
-        if cash.get("余额") is not None:
-            print(f"  余额-可用 = {cash['余额'] - cash['可用']:.2f}")
-        print("  建议收盘结算后重导；确认已终结再加 --allow-pending")
+        report_pending(pending, frozen_cash, cash)
 
     if not args.apply:
         print("\ndry-run：未写库")
