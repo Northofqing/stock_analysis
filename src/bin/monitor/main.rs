@@ -15676,6 +15676,52 @@ async fn auction_watch_loop() {
     }
 }
 
+/// 2026-11-16: 定向监控每日上限必须跨进程重启生效。此前计数只在内存里，
+/// 11:31 重启后 300757 从 4 条清零又推到 6 条。状态极小，直接落 data/。
+fn directional_cap_path() -> std::path::PathBuf {
+    std::path::Path::new("data").join("directional_daily_count.json")
+}
+
+fn load_directional_caps(date: &str) -> std::collections::HashMap<String, usize> {
+    let text = match std::fs::read_to_string(directional_cap_path()) {
+        Ok(text) => text,
+        Err(_) => return std::collections::HashMap::new(),
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            log::warn!("[定向监控] 上限状态解析失败, 按 0 计: {error}");
+            return std::collections::HashMap::new();
+        }
+    };
+    if value.get("date").and_then(|v| v.as_str()) != Some(date) {
+        return std::collections::HashMap::new();
+    }
+    value
+        .get("counts")
+        .and_then(|v| v.as_object())
+        .map(|map| {
+            map.iter()
+                .filter_map(|(code, count)| count.as_u64().map(|n| (code.clone(), n as usize)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_directional_caps(date: &str, counts: &std::collections::HashMap<String, usize>) {
+    let path = directional_cap_path();
+    if let Some(parent) = path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            log::warn!("[定向监控] 上限状态目录创建失败: {error}");
+            return;
+        }
+    }
+    let value = serde_json::json!({ "date": date, "counts": counts });
+    if let Err(error) = std::fs::write(&path, value.to_string()) {
+        log::warn!("[定向监控] 上限状态写入失败: {error}");
+    }
+}
+
 async fn watch_pool_monitor_loop() {
     use std::collections::HashMap;
 
@@ -15718,7 +15764,7 @@ async fn watch_pool_monitor_loop() {
         // 因为当日涨停/分型在中午可能变化（情绪型票封板）。
         let date_text = now.format("%Y-%m-%d").to_string();
         if daily_count_date != date_text {
-            daily_count.clear();
+            daily_count = load_directional_caps(&date_text);
             daily_count_date = date_text.clone();
         }
         let slot: u8 = if time >= chrono::NaiveTime::from_hms_opt(13, 1, 0).unwrap() {
@@ -15795,6 +15841,7 @@ async fn watch_pool_monitor_loop() {
             if level1 {
                 let text = format!("【{} 定向监控】{}", date_text, alert.render());
                 *daily_count.entry(alert.code.clone()).or_insert(0) += 1;
+                save_directional_caps(&date_text, &daily_count);
                 if !crate::notify::push_wechat(&text).await {
                     log::warn!("[定向监控] {} L1 推送失败（日志已记）", alert.code);
                 }
