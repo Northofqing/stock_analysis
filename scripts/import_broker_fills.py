@@ -165,8 +165,8 @@ def main() -> int:
         )
         return 2
 
-    conn = sqlite3.connect(args.db)
-    conn.execute("PRAGMA busy_timeout = 5000")
+    conn = sqlite3.connect(args.db, timeout=30)
+    conn.execute("PRAGMA busy_timeout = 30000")
     inserted = 0
     already = 0
     try:
