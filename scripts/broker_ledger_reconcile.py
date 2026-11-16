@@ -53,7 +53,8 @@ def main() -> int:
         conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True, timeout=10)
         rows = conn.execute(QUERY).fetchall()
         total = conn.execute(
-            "SELECT COUNT(*) FROM trades WHERE source IN ('manual','manual_broker')"
+            "SELECT COUNT(*) FROM trades WHERE source='manual_broker' "
+            "OR (source='manual' AND COALESCE(reason,'')<>'virtual')"
         ).fetchone()[0]
         snap = conn.execute(
             "SELECT id, effective_at FROM user_position_snapshot ORDER BY id DESC LIMIT 1"
