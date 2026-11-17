@@ -391,7 +391,10 @@ impl PushKind {
                 | PushKind::ReviewProviderTopN
                 | PushKind::PositionReview
                 | PushKind::DailyReport
-                | PushKind::AuctionVolume
+                // 2026-11-17 审查修复：AuctionVolume 不再依赖 banner——
+                // 证据是 op61 竞价快照批次，data_mode_min=Down、
+                // frozen_mode_respect=false、无日限，banner 已无任何能改变决策
+                // 的值；继续 requires_banner 只是多一个失败面（重启/无 banner 时被拒）。
                 // v13 新增 (P-01 盘前无持仓语义, 不要 banner; I-01/I-02 盘中交易建议类, 要 banner)
                 | PushKind::IntradayMarket
                 | PushKind::NewsCatalyst

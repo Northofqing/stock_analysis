@@ -2896,7 +2896,7 @@ struct ExternalClientState {
     client: GrpcMarketClient,
     prepared: crate::grpc_client::client::PreparedExternalEndpoint,
     /// 上次 health+capability 复验成功的时刻；None = 从未复验（legacy 发布）。
-    verified_at: Option<std::time::Instant>,
+    verified_at: Option<std::time::SystemTime>,
     /// 最近一次复验通过的 capability 目录，供 TTL 内复用。
     capabilities: Vec<ExternalCapability>,
 }
@@ -3382,6 +3382,14 @@ impl GrpcSource {
         &self,
         method: ExternalMethod,
     ) -> Result<(GrpcMarketClient, Vec<ExternalCapability>), GatewayError> {
+        // 2026-11-17（审查修复）：TTL 快路径必须在 permit 之前。只把频率降到
+        // 每 30s 一次仍然会在复验慢时把 permit 占满 10s，并发消费者照样饿死；
+        // 只有不取 permit 才算把饥饿消掉。
+        if let Some((client, capabilities)) = self.cached_external_verification().await? {
+            require_external_capability(&capabilities, method)?;
+            return Ok((client, capabilities));
+        }
+
         // 与 ensure_connected 同样的防护（2026-10-17）：permit 与建连原本无超时。
         let _qualification = tokio::time::timeout(
             LOCAL_INIT_PERMIT_TIMEOUT,
@@ -3419,33 +3427,6 @@ impl GrpcSource {
             })?
             .take();
         if let Some(mut state) = cached {
-            // 2026-11-17：TTL 内复用上次 health+capability 结论，避免每次调用
-            // 都占着 permit 做两个 RPC 把并发消费者饿死。
-            if !self.external_verify_ttl.is_zero()
-                && state
-                    .verified_at
-                    .map(|at| at.elapsed() <= self.external_verify_ttl)
-                    .unwrap_or(false)
-            {
-                require_external_capability(&state.capabilities, method)?;
-                let client = state.client.clone();
-                let capabilities = state.capabilities.clone();
-                let mut guard =
-                    tokio::time::timeout(CLIENT_LOCK_TIMEOUT, self.external_client.lock())
-                        .await
-                        .map_err(|_| {
-                            GatewayError::unavailable(
-                                "GrpcExternalV1",
-                                None,
-                                true,
-                                format!(
-                                    "external_client mutex 回写等待超过 {CLIENT_LOCK_TIMEOUT:?}"
-                                ),
-                            )
-                        })?;
-                *guard = Some(state);
-                return Ok((client, capabilities));
-            }
             let health = state
                 .client
                 .get_external_health()
@@ -3458,25 +3439,10 @@ impl GrpcSource {
                 .await
                 .map_err(map_external_connection_error)?;
             require_external_capability(&capabilities, method)?;
-            state.verified_at = Some(std::time::Instant::now());
+            state.verified_at = Some(std::time::SystemTime::now());
             state.capabilities = capabilities.clone();
             let client = state.client.clone();
-            {
-                let mut guard =
-                    tokio::time::timeout(CLIENT_LOCK_TIMEOUT, self.external_client.lock())
-                        .await
-                        .map_err(|_| {
-                            GatewayError::unavailable(
-                                "GrpcExternalV1",
-                                None,
-                                true,
-                                format!(
-                                    "external_client mutex 回写等待超过 {CLIENT_LOCK_TIMEOUT:?}"
-                                ),
-                            )
-                        })?;
-                *guard = Some(state);
-            }
+            self.store_external_state(state).await?;
             return Ok((client, capabilities));
         }
         let bundle = self.external_bundle.as_ref().ok_or_else(|| {
@@ -3527,25 +3493,77 @@ impl GrpcSource {
             "[data_gateway] ExternalV1 已通过 health/capability gate: method={}",
             method.as_str_name()
         );
-        {
-            let mut guard = tokio::time::timeout(CLIENT_LOCK_TIMEOUT, self.external_client.lock())
-                .await
-                .map_err(|_| {
-                    GatewayError::unavailable(
-                        "GrpcExternalV1",
-                        None,
-                        true,
-                        format!("external_client mutex 缓存等待超过 {CLIENT_LOCK_TIMEOUT:?}"),
-                    )
-                })?;
-            *guard = Some(ExternalClientState {
-                client: client.clone(),
-                prepared,
-                verified_at: Some(std::time::Instant::now()),
-                capabilities: capabilities.clone(),
-            });
-        }
+        self.store_external_state(ExternalClientState {
+            client: client.clone(),
+            prepared,
+            verified_at: Some(std::time::SystemTime::now()),
+            capabilities: capabilities.clone(),
+        })
+        .await?;
         Ok((client, capabilities))
+    }
+
+    /// TTL 内已复验的客户端快照。不取 permit、不消费缓存；只读拷贝。
+    ///
+    /// 时钟用 `SystemTime`（墙钟）而不是 `Instant`：Darwin 的 Instant 是
+    /// mach_absolute_time，macOS 睡眠期间不递增，会让“30 秒陈旧上界”在睡眠后失效。
+    async fn cached_external_verification(
+        &self,
+    ) -> Result<Option<(GrpcMarketClient, Vec<ExternalCapability>)>, GatewayError> {
+        if self.external_verify_ttl.is_zero() {
+            return Ok(None);
+        }
+        let guard = tokio::time::timeout(CLIENT_LOCK_TIMEOUT, self.external_client.lock())
+            .await
+            .map_err(|_| {
+                GatewayError::unavailable(
+                    "GrpcExternalV1",
+                    None,
+                    true,
+                    format!("external_client mutex 等待超过 {CLIENT_LOCK_TIMEOUT:?}"),
+                )
+            })?;
+        let Some(state) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let fresh = state
+            .verified_at
+            .map(|at| match std::time::SystemTime::now().duration_since(at) {
+                Ok(age) => age <= self.external_verify_ttl,
+                Err(_) => false, // 墙钟回拨：按陈旧处理
+            })
+            .unwrap_or(false);
+        if !fresh {
+            return Ok(None);
+        }
+        Ok(Some((state.client.clone(), state.capabilities.clone())))
+    }
+
+    async fn store_external_state(&self, state: ExternalClientState) -> Result<(), GatewayError> {
+        let mut guard = tokio::time::timeout(CLIENT_LOCK_TIMEOUT, self.external_client.lock())
+            .await
+            .map_err(|_| {
+                GatewayError::unavailable(
+                    "GrpcExternalV1",
+                    None,
+                    true,
+                    format!("external_client mutex 回写等待超过 {CLIENT_LOCK_TIMEOUT:?}"),
+                )
+            })?;
+        *guard = Some(state);
+        Ok(())
+    }
+
+    /// 查询失败即作废已验证状态：死连接/失格 service 不再在 TTL 内被复用。
+    async fn invalidate_external_verification(&self) {
+        match tokio::time::timeout(CLIENT_LOCK_TIMEOUT, self.external_client.lock()).await {
+            Ok(mut guard) => {
+                *guard = None;
+            }
+            Err(_) => log::warn!(
+                "[data_gateway] ExternalV1 缓存作废超时（{CLIENT_LOCK_TIMEOUT:?}），下一次仍会重新复验"
+            ),
+        }
     }
 
     async fn query_external_op(
@@ -3570,10 +3588,13 @@ impl GrpcSource {
                 )
             })?;
         let (mut client, _) = self.ensure_external_connected(method).await?;
-        client
-            .query(operation, params)
-            .await
-            .map_err(|error| map_external_query_error(operation, &error))
+        match client.query(operation, params).await {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                self.invalidate_external_verification().await;
+                Err(map_external_query_error(operation, &error))
+            }
+        }
     }
 
     fn normalize_external_quote_book_records(
@@ -3687,10 +3708,16 @@ impl GrpcSource {
         let (mut client, _) = self
             .ensure_external_connected(known_external_method(operation))
             .await?;
-        let mut result = client
-            .query_external_native(operation, params)
-            .await
-            .map_err(|error| map_external_query_error_named(&format!("{operation:?}"), &error))?;
+        let mut result = match client.query_external_native(operation, params).await {
+            Ok(result) => result,
+            Err(error) => {
+                self.invalidate_external_verification().await;
+                return Err(map_external_query_error_named(
+                    &format!("{operation:?}"),
+                    &error,
+                ));
+            }
+        };
         Self::normalize_external_quote_book_records(&mut result, operation)?;
         Ok(result)
     }
@@ -5239,6 +5266,33 @@ mod tests {
             Ok(result) => result.expect("TEST_CODE identity refusal deadline"),
             Err(panic) => std::panic::resume_unwind(panic),
         }
+    }
+
+    /// 2026-11-17 审查修复回归：TTL 内的第二次 acquisition 不得再发
+    /// health/capability，也不得新建连接；且快路径发生在 permit 之前。
+    #[tokio::test(flavor = "current_thread")]
+    async fn external_verify_ttl_reuses_verification_without_extra_rpc() {
+        let fixture = ExternalQueryWireFixture::bind_generated_routes()
+            .await
+            .unwrap();
+        let mut source = GrpcSource::from_external_macro_bundle_for_test(
+            fixture.bundle_path().to_path_buf(),
+        );
+        source.external_verify_ttl = std::time::Duration::from_secs(30);
+        let method = known_external_method(ExternalOperation::GlobalNews);
+        fixture.release_capabilities();
+        source.ensure_external_connected(method).await.unwrap();
+        let first = fixture.snapshot();
+        assert_eq!(first.health_calls, 1);
+        assert_eq!(first.capabilities_calls, 1);
+        assert_eq!(first.tcp_accepts, 1);
+        source.ensure_external_connected(method).await.unwrap();
+        let second = fixture.snapshot();
+        assert_eq!(second.health_calls, first.health_calls);
+        assert_eq!(second.capabilities_calls, first.capabilities_calls);
+        assert_eq!(second.tcp_accepts, first.tcp_accepts);
+        fixture.release();
+        fixture.finish().await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

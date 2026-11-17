@@ -4767,7 +4767,33 @@ OrderBook 口径、T0 选项。
 - 验证边界：`cargo check --lib` 通过；`auction_input_operational_profile_keeps_data_down_policy`
   1/1；`grpc_source` external_ 组 6/7，`external_cached_identity_failure_never_authorizes_a_query`
   在 HEAD `38676a2ac` 上同样 30 秒超时（stash 基线对照），属既有失败，与本次改动无关。
-  真正的验收点仍是明早 09:25：`L5 deny PushKind=AuctionVolume` 应为 0 次。
+  验收判据（2026-11-17 审查后改写）：09:25–09:30 段 P-02 **实际投递 ≥1 条**
+  （`push_log` + dispatcher 成功日志），且同段 `external initialization permit
+  等待超过 10s` 为 **0 次**。只看「L5 deny=0」不成立——零产出时它也是 0，
+  可能连续第 7 天零投递仍被误判通过。
+
+**2026-11-17 代码审查后的最小修复（同批上线）**：
+
+- banner 解耦：`AuctionVolume` 移出 `requires_banner()`（`notify.rs:371`）。`data_mode_min=Down`、
+  `frozen_mode_respect=false`、无日限之后，banner 已无任何能改变决策的值，
+  继续要求 banner 只是多一个失败面（重启/无 banner 时被拒）。
+- TTL 检查前置：`cached_external_verification()` 在取 permit **之前**执行；
+  此前 TTL 只在拿到 permit 后判断，复验慢时照样占满 10s，饥饿仍可达。
+- 查询失败作废缓存：`query_external_op` / `query_external_native_op` 的 RPC 失败
+  一律 `invalidate_external_verification()`，死连接/失格 service 不再在 TTL 内被复用。
+- 时钟改用 `SystemTime`（墙钟）：Darwin 的 `Instant` 是 mach_absolute_time，
+  macOS 睡眠期间不递增，30s 陈旧上界会静默失效。
+- `grpc_source_macro_legacy` 的「Health/Capabilities 不可单独复用」不变量补注
+  30 秒有界例外（legacy macro 路径仍逐次复验）。
+- 三份逐字相同的回写块收成 `store_external_state()`。
+- 新增回归测试 `external_verify_ttl_reuses_verification_without_extra_rpc`（TTL 内
+  不重复 health/capability、不新建连接）。`grpc_source` external_ 组 8 项中 7 过，
+  `external_cached_identity_failure_never_authorizes_a_query` 在 HEAD `38676a2ac`
+  上同样 30 秒超时（已做 stash 基线对照），属既有失败。
+- 审查遗留（未处理，记为排查项）：11:29 上线未重发 selection activation
+  （运行根 `config/selection/selection_activation.v1.json` 仍 10-14，日志
+  `activation_not_effective`）；本次及前次缺 `--test --push-dry-run` 留痕与
+  dispatch 家族穷举核实。
 
 **2026-11-17 早盘验收（09:25–10:10）与 R-07 修复**：
 

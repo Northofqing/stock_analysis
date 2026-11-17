@@ -104,6 +104,11 @@ impl GrpcSource {
         // A cached Channel may have reconnected to a different service build.
         // Resume the control qualification even when an earlier operation was
         // admitted; neither Health nor Capabilities is reusable by itself.
+        //
+        // 2026-11-17 例外（有界）：`GrpcSource::ensure_external_connected` 的
+        // 普通 ExternalV1 查询允许在最近一次「health+capability 同时通过」后的
+        // 30 秒内复用该组合结论（EXTERNAL_VERIFY_TTL），以消除 permit 饥饿；
+        // 本 legacy macro 路径不受该例外影响，仍逐次复验。
         let (prepared, client) = if let Some((prepared, client)) = cached {
             (prepared, Some(client))
         } else {
