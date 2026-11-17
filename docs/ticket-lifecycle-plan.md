@@ -4761,6 +4761,13 @@ OrderBook 口径、T0 选项。
   （11-17 09:25:32 `external initialization permit 等待超过 10s` 即此）。
   测试夹具把 TTL 设 0，保留原有逐次复验的调用计数断言；legacy 发布路径
   `verified_at=None`，下次仍强制复验。
+- 源码 `c271f7923`；11:23 release 构建完成，11:29:01 重启：`monitor`
+  55,771,896 bytes、pid 80250、备份 `monitor.bak-20261117-1130`（55,693,712，
+  11-17 09:00 版本）；11:32:37 `startup_health_check status=ok`。
+- 验证边界：`cargo check --lib` 通过；`auction_input_operational_profile_keeps_data_down_policy`
+  1/1；`grpc_source` external_ 组 6/7，`external_cached_identity_failure_never_authorizes_a_query`
+  在 HEAD `38676a2ac` 上同样 30 秒超时（stash 基线对照），属既有失败，与本次改动无关。
+  真正的验收点仍是明早 09:25：`L5 deny PushKind=AuctionVolume` 应为 0 次。
 
 **2026-11-17 早盘验收（09:25–10:10）与 R-07 修复**：
 
