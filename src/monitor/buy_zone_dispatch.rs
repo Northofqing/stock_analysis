@@ -8,8 +8,10 @@
 //!
 //! ## 时间选择 16:00
 //!
-//! 收盘 15:00。等 15:50 价格带、15:55 均线都落库后，16:00 数据齐了再算。
-//! 算出来的东西是"明日计划"——今天收盘定的价位，明天开盘照着执行。
+//! 收盘 15:00 后生成。当日日线实际落库更晚（2026-11-17 实测 ~21:30），
+//! 16:00 算出的价位以最近一根已入库日线为准：不是计划日收盘时，计划级
+//! 明示截至日期、持仓行内标注日线日期，不用旧值冒充当日（BR-222）。
+//! 算出来的东西是"明日计划"——按最近收盘定的价位，明天开盘照着执行。
 //!
 //! ## 2026-10-19 重写：从"清单"改成"决策"
 //!
@@ -54,6 +56,38 @@ fn breakout_confirmation_line(prev_high: Option<f64>, reference: bool) -> String
         }
         Some(value) => format!("  突破确认：站上 {value:.2} 才追"),
         None => "  突破确认：缺失（无日线）".to_string(),
+    }
+}
+
+/// 止损行：现价已低于放弃价时明写「已跌破」，不让人等一个已经发生的跌破
+/// （2026-11-17 缺陷 2：002131 现价 4.00 < 止损线 4.07 仍写「跌破」）。
+fn stop_loss_line(close: f64, abandon: f64) -> String {
+    if close < abandon {
+        format!("  止损：已跌破 {abandon}（现价 {close:.2}，参考线已失效）")
+    } else {
+        format!("  止损：跌破 {abandon}")
+    }
+}
+
+/// 移动止盈行（批 2.10 / 拓 3.1）：成本与近 5 日低取高。线不低于现价时
+/// 「跌破提示」恒真、无保盈意义，明写不给（2026-11-17 缺陷 3：001216
+/// 亏损票 trail≈26.12 远高于现价 15.54）。
+fn trailing_take_profit_line(close: f64, cost_price: f64, low5: f64) -> String {
+    let trail = low5.max(cost_price);
+    if trail < close {
+        format!("  移动止盈：跌破 {trail:.2} 提示（成本与近 5 日低取高）")
+    } else {
+        format!("  移动止盈：不给（线 {trail:.2} 不低于现价 {close:.2}，无保盈意义）")
+    }
+}
+
+/// 价位所用日线不是计划日时，行内标注日线日期，不用旧值冒充当日
+/// （2026-11-17 缺陷 1；BR-222，R-07 日线摘要同款口径）。
+fn stale_price_suffix(bar_date: &str, plan_date: &str) -> String {
+    if bar_date == plan_date {
+        String::new()
+    } else {
+        format!("（{} 收盘）", bar_date.get(5..).unwrap_or(bar_date))
     }
 }
 
@@ -184,6 +218,13 @@ struct RiskRow {
 struct BoardNameRow {
     #[diesel(sql_type = Text)]
     board_name: String,
+}
+
+/// 全市场最近一根已入库日线日期（空表为 NULL）。
+#[derive(QueryableByName)]
+struct LatestDateRow {
+    #[diesel(sql_type = Nullable<Text>)]
+    date: Option<String>,
 }
 
 /// 最近 `bars` 根日线的最低价（移动止盈线用）。数据不足返回 None（不补值）。
@@ -450,6 +491,22 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
         holdings.len(),
         watching.len()
     ));
+    // 2026-11-17 缺陷 1：当日日线实测 ~21:30 才入库，16:00 生成时全文价位
+    // 只能按最近一根已入库日线计算。计划级明示截至日期，不用旧值冒充当日
+    // （BR-222）；持仓段另按各票自己的日线日期行内标注。
+    let latest_daily: Option<String> =
+        diesel::sql_query("SELECT MAX(date) AS date FROM stock_daily WHERE date <= ?1")
+            .bind::<Text, _>(as_of)
+            .get_result::<LatestDateRow>(&mut conn)
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|row| row.date);
+    if let Some(date) = latest_daily {
+        if date != as_of {
+            parts.push(format!("⚠ 当日日线未入库，全文价位按 {date} 收盘计算"));
+        }
+    }
     parts.push(String::new());
     parts.push(render_board_header(&mut conn, as_of));
 
@@ -484,21 +541,27 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
                 .flatten();
 
             parts.push(String::new());
-            let close_text = zone
+            let (close_text, price_suffix) = zone
                 .as_ref()
-                .map(|z| format!("{:.2}", z.close))
-                .unwrap_or_else(|| "—".to_string());
+                .map(|z| {
+                    (
+                        format!("{:.2}", z.close),
+                        stale_price_suffix(&z.as_of, as_of),
+                    )
+                })
+                .unwrap_or_else(|| ("—".to_string(), String::new()));
             let pnl_text = zone
                 .as_ref()
                 .map(|z| format!("{:+.1}%", (z.close / position.cost_price - 1.0) * 100.0))
                 .unwrap_or_else(|| "—".to_string());
             parts.push(format!(
-                "{} {}  {} 股  成本 {:.3}  现价 {}  浮盈亏 {}",
+                "{} {}  {} 股  成本 {:.3}  现价 {}{}  浮盈亏 {}",
                 position.code,
                 position.name,
                 position.shares,
                 position.cost_price,
                 close_text,
+                price_suffix,
                 pnl_text
             ));
 
@@ -534,16 +597,17 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
                     add_low, zone.close
                 ));
                 if let Some(abandon) = zone.abandon {
-                    parts.push(format!("  止损：跌破 {abandon}"));
+                    parts.push(stop_loss_line(zone.close, abandon));
                 }
                 // 批 2.10（拓 3.1）：止盈侧只给参考线，不做自动卖。
                 if let Some(high) = zone.high_20d {
                     parts.push(format!("  目标参考：{high:.2}（20 日最高）"));
                 }
                 if let Some(low5) = recent_low(&mut conn, &position.code, as_of, 5) {
-                    let trail = low5.max(position.cost_price);
-                    parts.push(format!(
-                        "  移动止盈：跌破 {trail:.2} 提示（成本与近 5 日低取高）"
+                    parts.push(trailing_take_profit_line(
+                        zone.close,
+                        position.cost_price,
+                        low5,
                     ));
                 }
             } else {
@@ -837,6 +901,35 @@ mod tests {
         assert!(reference.contains("突破参考"));
         assert!(reference.contains("未核验成交"));
         assert!(reference.contains("非自动买入"));
+    }
+
+    #[test]
+    fn stop_loss_line_marks_already_broken_below() {
+        // 2026-11-17 实测：002131 现价 4.00 已低于止损线 4.07，仍写「跌破」失真。
+        let broken = stop_loss_line(4.00, 4.07);
+        assert!(broken.contains("已跌破"), "现价低于放弃价应明写已跌破: {broken}");
+        let intact = stop_loss_line(4.20, 4.07);
+        assert!(intact.contains("跌破 4.07"), "未跌破保持原措辞: {intact}");
+        assert!(!intact.contains("已跌破"));
+    }
+
+    #[test]
+    fn trailing_take_profit_not_given_when_line_not_below_close() {
+        // 2026-11-17 实测：001216 亏损票 trail=max(近5日低,成本)≈26.12
+        // 远高于现价 15.54，「跌破提示」恒真，语义失效。
+        let losing = trailing_take_profit_line(15.54, 26.251, 15.0);
+        assert!(losing.contains("不给"), "线不低于现价时不应给移动止盈: {losing}");
+        let valid = trailing_take_profit_line(30.0, 26.0, 28.0);
+        assert!(valid.contains("跌破 28.00 提示"), "线在现价下方保持原措辞: {valid}");
+    }
+
+    #[test]
+    fn stale_price_suffix_labels_bar_date_only_when_stale() {
+        assert_eq!(
+            stale_price_suffix("2026-11-16", "2026-11-17"),
+            "（11-16 收盘）"
+        );
+        assert_eq!(stale_price_suffix("2026-11-17", "2026-11-17"), "");
     }
 
     #[test]

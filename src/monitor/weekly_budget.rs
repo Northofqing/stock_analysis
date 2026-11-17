@@ -47,14 +47,20 @@ impl WeeklyBudget {
         self.per_board.get(board).copied().unwrap_or(0.0)
     }
 
-    /// 正文头部一行。
+    /// 正文头部一行。超支时明示超支金额，不写「剩余 0」掩盖
+    /// （2026-11-17 缺陷 4：已用 16575 > 预算 13233 仍显示剩余 0）。
     pub fn summary_line(&self) -> String {
+        let balance = if self.used > self.budget {
+            format!("超支 {:.0}", self.used - self.budget)
+        } else {
+            format!("剩余 {:.0}", self.remaining())
+        };
         format!(
-            "💰 本周预算：已用 {:.0} / 预算 {:.0}（{}）｜剩余 {:.0}；单板块上限 {:.0}",
+            "💰 本周预算：已用 {:.0} / 预算 {:.0}（{}）｜{}；单板块上限 {:.0}",
             self.used,
             self.budget,
             self.used_source,
-            self.remaining(),
+            balance,
             self.board_cap()
         )
     }
@@ -296,6 +302,25 @@ mod tests {
         assert_eq!(monday_of("2026-10-25").unwrap(), "2026-10-19");
         // 跨周：10-26 是下周一。
         assert_eq!(monday_of("2026-10-26").unwrap(), "2026-10-26");
+    }
+
+    #[test]
+    fn summary_line_shows_overrun_instead_of_zero_remaining() {
+        // 2026-11-17 实测：已用 16575 > 预算 13233，正文写「剩余 0」掩盖超支。
+        let budget = WeeklyBudget {
+            as_of: "2026-11-17".into(),
+            week_start: "2026-11-16".into(),
+            total_assets: 44_110.5,
+            budget: 13_233.15,
+            used: 16_575.0,
+            used_source: "台账".into(),
+            snapshot_used: 0.0,
+            ledger_used: 16_575.0,
+            per_board: HashMap::new(),
+        };
+        let line = budget.summary_line();
+        assert!(line.contains("超支 3342"), "应明示超支金额: {line}");
+        assert!(!line.contains("剩余"), "超支时不应再写剩余: {line}");
     }
 
     #[test]
