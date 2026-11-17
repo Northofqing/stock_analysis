@@ -4880,3 +4880,48 @@ OrderBook 口径、T0 选项。
   600667 -600、600703 -500（快照多出），以及 600584/603031/603052 各 +1000
   （2026-07-13 买入、卖出不在导出区间）。说明导出起点 10-08 仍晚于建仓日，
   需要账户开户以来的完整成交区间才能闭合，不能用快照倒推。
+
+## 2026-11-17 下午：全项目审计抽出的真因与回收（14:00 槽）
+
+**7.4 分钟线 14:00 槽 10/10 失败的真因（已修，`171306d22`）**
+
+- 11-17 13:08 版二进制仍在每次请求时打印
+  `[DEBUG query_external_native] from_external_operation(MinuteData) 返回 None`，
+  随后映射成 `external_query_rejected provider=None retryable=false`。
+  请求根本没发出去——不是 Sina/Tdx 选源问题，也不是日期格式问题。
+- 根因：`src/grpc_client/external_query_transport.rs` 的
+  `ExternalQueryMethod::from_external_operation` 漏了 `Operation::MinuteData`。
+  合同适配器（`instrument={code,exchange,asset_class}`）、Tdx 选源、
+  `client.minute_data` 都已具备，只差路由表项；与此前 BoardMemberships/
+  BoardConstituents/FinancialStatements 漏表是同一类事故。
+- 修复：补枚举变体/serde 名/generated_method/path/分发臂；新增回归测试
+  `minute_data_route_is_mapped_and_method_bound`（1/1 通过）。
+- 真实验证（`src/bin/minute_data_probe.rs`，同生产路径
+  `MarketCapabilitiesGateway::minute_data`）：
+  `600703 2026-11-16 -> records=240 provider=Tdx batch=tdx:…:minute
+  source_at=2026-11-16T15:00:00+08:00`。
+- 部署：15:02 重启 pid 55882，`monitor` 55,408,056 bytes；
+  15:03:59 数据库初始化完成，15:04:00 `startup_health_check status=ok`。
+  下一交易日 10:30/14:00 两槽应以真实 240 条/日为准复核。
+
+**内存“泄漏”结论纠正**
+
+- 14:31–14:35 连采 6 次：RSS 1273–1329MB 波动，physical footprint 210–311MB，
+  无单向增长；此前“10MB/min、14h 到 7.4GB”是启动/全量校验窗口或短窗噪声。
+- 15:02 重启启动期实测：RSS 109MB → 946MB（3 分钟）→ 1185MB（5 分钟），
+  120 秒完成 startup_health_check。仍按“启动期高、稳态有界”记录，不再当泄漏处理。
+
+**当日实时数据线断点（对端，未修）**
+
+- 13:10–14:38 monitor 侧 121 次
+  `[盘中监控] 资金流 overlay 获取失败 … MoneyFlows 查询失败: 服务端内部错误`。
+- 桥接日志同时出现 `[grpc][RealtimeQuotes] … no_verified_batch` 连续、
+  `smart health check failed: [E2103] response length mismatch: security bar row 0 is truncated`、
+  `MoneyFlows outcome=unsupported provider=Eastmoney`。属桥接侧，需对端处理。
+
+**磁盘回收（已执行，约 26.5GB）**
+
+- `data/private_evidence` 删 2026-07-18..09-24 共 19.75GB，保留 10-09..11-02 六个小目录。
+- 删 `data/backups/20261027-pre-ticket-decision` 5.1GB；保留 11-02 pre-rebind 库作最近全量备份。
+- `monitor.bak-*` 35 → 3（保留 11-17 11:30/12:00/13:10），释放约 1.7GB。
+- 4.1GB stderr + 882MB 桥日志已轮转并在后台 gzip。
