@@ -22,6 +22,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     println!("[MinuteProbe] code={code} date={date:?}");
+    let db_path = std::env::var("STOCK_DB").ok().map(std::path::PathBuf::from);
+    stock_analysis::database::DatabaseManager::init_retained_monitor(db_path)?;
     let gateway = MarketCapabilitiesGateway::new();
     match gateway.minute_data(&code, date).await {
         Ok(batch) => {
@@ -33,12 +35,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(last) = records.last() {
                 println!("[MinuteProbe] last={:?}", last.minute_at);
             }
-            if let Some(evidence) = batch.evidence() {
-                println!(
-                    "[MinuteProbe] provider={:?} batch={} source_at={:?}",
-                    evidence.provider, evidence.batch_id, evidence.source_at
-                );
-            }
+            let evidence = batch.evidence();
+            println!(
+                "[MinuteProbe] provider={:?} batch={} source_at={:?}",
+                evidence.provider, evidence.batch_id, evidence.source_at
+            );
         }
         Err(error) => {
             eprintln!("[MinuteProbe] 失败: {error}");
