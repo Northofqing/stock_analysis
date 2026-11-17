@@ -154,8 +154,8 @@ struct RotationRow {
     status: String,
     #[diesel(sql_type = Text)]
     board_name: String,
-    #[diesel(sql_type = BigInt)]
-    rank_today: i64,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    rank_today: Option<i64>,
     #[diesel(sql_type = Nullable<BigInt>)]
     rank_prev: Option<i64>,
     #[diesel(sql_type = Nullable<Double>)]
@@ -236,6 +236,11 @@ fn render_board_header(conn: &mut SqliteConnection, as_of: &str) -> String {
 
     let mut lines: Vec<String> = vec!["📊 板块".to_string()];
 
+    let rank_label = |value: Option<i64>| match value {
+        Some(rank) => format!("第{}", rank + 1),
+        None => "第—".to_string(),
+    };
+
     let mainline: Vec<&RotationRow> = rows.iter().filter(|r| r.status == "mainline").collect();
     if mainline.is_empty() {
         lines.push("  主线：无（没有板块连续两天留在前 10）".to_string());
@@ -244,10 +249,10 @@ fn render_board_header(conn: &mut SqliteConnection, as_of: &str) -> String {
             .iter()
             .map(|r| {
                 format!(
-                    "{} {}（第{}）",
+                    "{} {}（{}）",
                     r.board_name,
                     fmt_pct(r.pct_today),
-                    r.rank_today + 1
+                    rank_label(r.rank_today)
                 )
             })
             .collect::<Vec<_>>()
@@ -278,8 +283,13 @@ fn render_board_header(conn: &mut SqliteConnection, as_of: &str) -> String {
         let text = fading
             .iter()
             .map(|r| match r.rank_prev {
-                Some(prev) => format!("{}（第{}→第{}）", r.board_name, prev + 1, r.rank_today + 1),
-                None => format!("{}（第{}）", r.board_name, r.rank_today + 1),
+                Some(prev) => format!(
+                    "{}（第{}→{}）",
+                    r.board_name,
+                    prev + 1,
+                    rank_label(r.rank_today)
+                ),
+                None => format!("{}（{}）", r.board_name, rank_label(r.rank_today)),
             })
             .collect::<Vec<_>>()
             .join("、");
