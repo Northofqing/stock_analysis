@@ -87,6 +87,12 @@ pub(crate) enum ExternalQueryMethod {
     /// 查询路由表，客户端在本地就返回 Unimplemented（请求没发出去）。
     #[serde(rename = "OPERATION_FINANCIAL_STATEMENTS")]
     FinancialStatements,
+    /// 7.4：MinuteData 合同适配器和 `build_external_native_query_request` 都已支持，
+    /// 但漏了这张路由表 —— `from_external_operation` 返回 None，客户端本地
+    /// Unimplemented，日志只剩 `external_query_rejected provider=None`，请求根本没发出。
+    /// 2026-11-17 14:00 槽 10 只×5 日全部失败即此。
+    #[serde(rename = "OPERATION_MINUTE_DATA")]
+    MinuteData,
 }
 
 impl ExternalQueryMethod {
@@ -112,6 +118,7 @@ impl ExternalQueryMethod {
             Self::BoardMemberships => "BoardMemberships",
             Self::BoardConstituents => "BoardConstituents",
             Self::FinancialStatements => "FinancialStatements",
+            Self::MinuteData => "MinuteData",
         }
     }
 
@@ -143,6 +150,7 @@ impl ExternalQueryMethod {
             Self::BoardMemberships => "/magic.market.v1.MarketDataService/BoardMemberships",
             Self::BoardConstituents => "/magic.market.v1.MarketDataService/BoardConstituents",
             Self::FinancialStatements => "/magic.market.v1.MarketDataService/FinancialStatements",
+            Self::MinuteData => "/magic.market.v1.MarketDataService/MinuteData",
         }
     }
 
@@ -188,6 +196,7 @@ impl ExternalQueryMethod {
             Operation::BoardMemberships => Some(Self::BoardMemberships),
             Operation::FinancialStatements => Some(Self::FinancialStatements),
             Operation::Announcements => Some(Self::Announcements),
+            Operation::MinuteData => Some(Self::MinuteData),
             _ => None,
         }
     }
@@ -489,6 +498,7 @@ impl ExternalQueryTransport {
                 ExternalQueryMethod::FinancialStatements => {
                     client.financial_statements(request).await
                 }
+                ExternalQueryMethod::MinuteData => client.minute_data(request).await,
             }
         };
         let bind = |mut evidence: ExternalWireEvidenceV1| {

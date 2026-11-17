@@ -9,6 +9,28 @@ use std::time::Duration;
 use tonic::transport::{Certificate, ClientTlsConfig, Identity};
 
 #[test]
+fn minute_data_route_is_mapped_and_method_bound() {
+    let route = ExternalQueryMethod::from_external_operation(
+        crate::grpc_client::external_pb::magic::market::v1::Operation::MinuteData,
+    )
+    .expect("TEST_CODE MinuteData External route");
+    assert_eq!(route, ExternalQueryMethod::MinuteData);
+    assert!(route.matches_binding(
+        "/magic.market.v1.MarketDataService/MinuteData",
+        Some(&tonic::GrpcMethod::new(
+            "magic.market.v1.MarketDataService",
+            "MinuteData"
+        )),
+    ));
+    assert_eq!(
+        ExternalQueryMethod::from_local_operation(
+            crate::grpc_client::pb::magic::market::v1::Operation::MinuteData,
+        ),
+        None
+    );
+}
+
+#[test]
 fn wg06_exact_window_historical_route_is_external_only_and_method_bound() {
     let method = ExternalQueryMethod::from_external_operation(
         crate::grpc_client::external_pb::magic::market::v1::Operation::HistoricalBars,
