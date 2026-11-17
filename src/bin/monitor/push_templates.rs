@@ -11465,6 +11465,36 @@ where
         );
     }
     if items.is_empty() {
+        // 2026-11-17（R-07 漏推根因）：21:00 门开时当日收盘估值常常还没生成
+        // （11-13 23:06、11-16 23:55 才齐），旧逻辑直接判 no_data 终态，
+        // 当晚不再重试 —— 11-14、11-16 的明日观察池就是这么丢的。
+        // 只在「当日收盘估值缺失」时转成 expected_wait 让复盘批次按 retry_at
+        // 重试；收盘估值有货但仍无候选，才是真的 no_data。
+        let now = chrono::Local::now();
+        if closes.is_empty() && trading_date == now.date_naive() {
+            let cap = chrono::NaiveTime::from_hms_opt(23, 59, 0).expect("valid retry cap");
+            if now.time() < cap {
+                let remaining = (cap - now.time()).num_minutes();
+                let retry_at = if remaining <= 20 {
+                    cap
+                } else {
+                    now.time() + chrono::Duration::minutes(20)
+                };
+                log_dispatcher_attempt(
+                    "R-07",
+                    false,
+                    0,
+                    "same-day closing valuation not ready; waiting",
+                );
+                log::warn!(
+                    "[R-07][BR-233] 当日收盘估值未就绪，改为 {retry_at} 重试（不再判 no_data）"
+                );
+                return crate::review_batch::ReviewTaskOutcome::expected_wait(
+                    retry_at,
+                    "same-day closing valuation not ingested yet",
+                );
+            }
+        }
         log_dispatcher_attempt("R-07", false, 0, "tomorrow watchlist empty");
         return crate::review_batch::ReviewTaskOutcome::no_data(
             "tomorrow watchlist empty: no candidate source available",
