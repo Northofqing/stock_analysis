@@ -4794,8 +4794,10 @@ OrderBook 口径、T0 选项。
   一律 `Unimplemented: Sina current-minute derivation has no verified historical
   date selector`；不带 `date` 返回当日 1min、`complete=true`（600703，
   sourceAt 2026-11-17T09:55）。`multi_timeframe` 按 5 个历史交易日逐日取数，
-  在该 provider 上不可能成立。待决策：改走本地桥 TDX 历史分钟 / 降级为
-  “当日分钟 + 日线” / 向对端要 date selector。
+  在该 provider 上不可能成立。已按“向对端要 date selector”（C）外发：
+  `grpc_handoffs/2026-11-17-minute-data-historical-date.md`（GD-MD-01 P0，
+  含现状实测、最小合同增量、回溯 ≥10 交易日、验收命令与失败原因码要求）。
+  等 Windows 回复：支持则等 ETA/N；不支持则把 7.4 降级为“当日分钟 + 日线”。
 - **B1 权益新闻**：交易时段候选 `scope=EquityAndPublic batches=4 total=109
   equity=48 global=61`（解耦生效）；仍有 10/11 条 `candidate failed` 为
   `daily bars are stale: latest 2026-08-17 vs expected 2026-11-16`；
