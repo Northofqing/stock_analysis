@@ -4804,6 +4804,11 @@ OrderBook 口径、T0 选项。
   修复：`external_v1.rs` 的 MinuteData 带 date 时改钉 Tdx（不带 date 仍用 Sina
   当日分钟）。非交易日按 Windows 口径预期 `FAILED_PRECONDITION`，客户端只用
   交易日历里的日期，不会命中。
+  部署：源码 `60cbf9821`；`monitor` 55,771,896 bytes（与上一版同尺寸，sha256
+  `18b1caa2…` ≠ 备份 `ccf2a29d…`）；pid 95903（12:11:55）；回滚
+  `monitor.bak-20261117-1200`；12:14:09 `startup_health_check status=ok`。
+  单测 `minute_data_uses_sina_schema_and_optional_date` 1/1。
+  验收点：14:00 / 明早 10:30 两槽应出现 Tdx 历史分钟、并真正投递多周期正文。
 - **B1 权益新闻**：交易时段候选 `scope=EquityAndPublic batches=4 total=109
   equity=48 global=61`（解耦生效）；仍有 10/11 条 `candidate failed` 为
   `daily bars are stale: latest 2026-08-17 vs expected 2026-11-16`；
