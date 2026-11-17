@@ -1512,6 +1512,12 @@ fn is_source_fact_signal(kind: PushKind, event: &SignalEvent) -> bool {
 /// - data_mode_min = Degraded: 行情不可信 (Unsafe/Down) 时 fail-closed
 /// 其余 kind (复盘/新闻/公告/归因/竞价/运维/状态卡) 保持出声 (C 方案 +
 /// 分流规则「每日必达」), Frozen 不拦、data_mode_min 维持 Down.
+///
+/// 2026-11-17 用户决策（P-02 实证）：AuctionVolume 移出本类。它消费的是
+/// op61 Final 竞价快照证据（逐票 auction_price/auction_pct/auction_volume_ratio，
+/// 自带批次与 provider 证据），不是实时盘口；用全局实时 Quote 的 DataMode
+/// 否决它，会让整段 09:15-09:30 发射窗口恒被拒（11-10..11-17 连续零投递，
+/// 日志 `L5 deny PushKind=AuctionVolume reason=data_quality`）。
 fn is_live_trading_kind(kind: PushKind) -> bool {
     matches!(
         kind,
@@ -1529,7 +1535,6 @@ fn is_live_trading_kind(kind: PushKind) -> bool {
             | PushKind::BlockTradeIntradayConfirm
             | PushKind::CandidateBoard
             | PushKind::AuctionRepush
-            | PushKind::AuctionVolume
             | PushKind::CandidateInvalidated
     )
 }
@@ -2200,11 +2205,13 @@ mod tests {
         assert!(operational.always_send_on_data_source_down);
         assert!(!operational.frozen_mode_respect);
         assert_eq!(operational.cooldown_secs, 0);
-        // 2026-10-15 决策: Frozen 不拦截 AuctionVolume（交易动作类也放行）。
+        // 2026-10-15 决策: Frozen 不拦截 AuctionVolume（非交易动作类也放行）。
         assert!(!default_profile_for_kind(PushKind::AuctionVolume).frozen_mode_respect);
+        // 2026-11-17 用户决策: P-02 的证据是 op61 Final 竞价快照批次，
+        // 不应被全局实时 Quote 的 DataMode 否决 → data_mode_min 回到 Down。
         assert_eq!(
             default_profile_for_kind(PushKind::AuctionVolume).data_mode_min,
-            DataMode::Degraded
+            DataMode::Down
         );
     }
 

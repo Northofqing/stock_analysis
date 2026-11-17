@@ -4750,6 +4750,51 @@ OrderBook 口径、T0 选项。
 - 未验证：明早 09:25 P-02 降级出榜、09:26 `policy_mode=New` 与回退只数、
   10:30 多周期是否真正出正文、交易时段权益候选数、合并推送的实际条数。
 
+**2026-11-17 P-02 门禁修复（用户决策 1+2）**：
+
+- 决策：把 `AuctionVolume` 移出 `is_live_trading_kind`（`v14_adapter.rs:1515`），
+  `data_mode_min` 由 `Degraded` 回到 `Down` —— P-02 的证据是 op61 Final 竞价快照，
+  不该被全局实时 Quote 的 DataMode 否决（对照 R-04 的 counted-source-only 先例）。
+  同时给 ExternalV1 的 health/capability 复验加 30 秒有效期
+  （`grpc_source.rs` `EXTERNAL_VERIFY_TTL`）：TTL 内复用上次复验结论，
+  不再每次调用都占着 permit 做两个 RPC，消掉 VM 慢时的 permit 饥饿
+  （11-17 09:25:32 `external initialization permit 等待超过 10s` 即此）。
+  测试夹具把 TTL 设 0，保留原有逐次复验的调用计数断言；legacy 发布路径
+  `verified_at=None`，下次仍强制复验。
+
+**2026-11-17 早盘验收（09:25–10:10）与 R-07 修复**：
+
+- PASS：09:25 竞价参考价（`emotion=12 trend=35 quoted=11 skipped_stale=20`）；
+  趋势型只读复核；突破确认 8 条含参考区间/非自动买入；定向监控单票 1 条
+  （`data/directional_daily_count.json` 跨重启计数生效，今日最高 2 条）；
+  12.4.7 双读日志 0 次；6.9 证据审计 PASS；09:30:02 `[触发确认] policy_mode=New`
+  （WP8 切 new 已生效）。
+- **P-02 仍未投递**，根因不是量比：09:25–09:30 窗口内 Sina 行情批次不完整
+  （`RealtimeMarketQuotes ... no_verified_batch`），DataMode 一直 Unsafe，
+  L5 以 `data_quality` 拒 `PushKind=AuctionVolume`（今日 8 次 `L5 deny`）。
+  09:34:11 Sina 恢复完整批次（source_at 09:34:09），09:34:55 DataMode→`Full`，
+  但兜底窗口 09:30 已关。今日 op61 Final 67 行全部带 `auction_volume_ratio`
+  （0.63 等），量比不是缺项。待决策：只对该 PushKind 放宽 data_quality /
+  兜底窗口延到 09:40 / 维持现状。
+- **OrderBook 09:25 连续第二天失败**：`provider=Some(Tencent)`、`gRPC OrderBooks
+  查询失败: 服务端内部错误`，本地侧调用与审计正常，属对端。
+- **R-07 明日观察池 11-14、11-16 未推的根因**：21:00 门开当日收盘估值未生成
+  （11-13 23:06、11-16 23:55 才齐），空候选被旧逻辑判成
+  `complete_source_no_data` 终态。已改（`38676a2ac`）：`items` 空且 `closes`
+  空且为当日 → 返回 `expected_wait`，20 分钟一次重试、上限 23:59；
+  收盘估值有货但仍无候选才保持 no_data。待今晚 21:00 验证。
+- **7.4 多周期：providers 合同限制（实测）**：ExternalV1 `MinuteData` 带 `date`
+  一律 `Unimplemented: Sina current-minute derivation has no verified historical
+  date selector`；不带 `date` 返回当日 1min、`complete=true`（600703，
+  sourceAt 2026-11-17T09:55）。`multi_timeframe` 按 5 个历史交易日逐日取数，
+  在该 provider 上不可能成立。待决策：改走本地桥 TDX 历史分钟 / 降级为
+  “当日分钟 + 日线” / 向对端要 date selector。
+- **B1 权益新闻**：交易时段候选 `scope=EquityAndPublic batches=4 total=109
+  equity=48 global=61`（解耦生效）；仍有 10/11 条 `candidate failed` 为
+  `daily bars are stale: latest 2026-08-17 vs expected 2026-11-16`；
+  `news_ai_assessment` 今日 0 行，`completed ... deferred_delivery=4~7`，
+  评分在跑但不落库/不投递，是下一层问题。
+
 **2026-11-16 17:36 / 18:12 已部署（明日计划改独立调度）**：
 
 - 现象（实据）：`data/buy_zone_pushed/` 只有 5 个日期——11-09 18:50、11-10 16:06、

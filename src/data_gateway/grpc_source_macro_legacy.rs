@@ -49,6 +49,9 @@ impl LegacyQualification {
             *cache = Some(ExternalClientState {
                 client,
                 prepared: self.prepared.clone(),
+                // legacy 发布未做 health/capability 复验 → 下一次 acquisition 必须复验。
+                verified_at: None,
+                capabilities: Vec::new(),
             });
         }
         Ok(())

@@ -48,6 +48,7 @@ impl GrpcSource {
             external_client: AsyncMutex::new(None),
             local_initialization: Arc::new(tokio::sync::Semaphore::new(1)),
             external_initialization: Arc::new(tokio::sync::Semaphore::new(1)),
+            external_verify_ttl: std::time::Duration::ZERO,
         }
     }
 

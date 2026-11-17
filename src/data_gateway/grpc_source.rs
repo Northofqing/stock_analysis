@@ -80,6 +80,19 @@ const LOCAL_INIT_PERMIT_TIMEOUT: std::time::Duration = std::time::Duration::from
 const CLIENT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// ExternalV1 health/capability 复验有效期（2026-11-17 用户决策 2）。
+///
+/// 背景：`ensure_external_connected` 每次调用都持 permit 做 health + capability
+/// 两个 RPC。VM 慢时（竞价/开盘边界）单次复验就把 permit 占满 10s 以上，
+/// 后面所有 ExternalV1 消费者在 `acquire_owned()` 排队超时，
+/// `external initialization permit 等待超过 10s` 会误伤 op61/公告/财务等
+/// 与行情无关的取数（11-17 09:25:32 的整批拒绝即此）。
+///
+/// 折中：上次复验成功后的 30 秒内直接复用该客户端的 capability 结论，
+/// 不再重复两个 RPC；超过 30 秒仍会重新 health+capability 复验，失败照旧
+/// 清缓存、下次重新建连（fail-closed 语义不变）。
+const EXTERNAL_VERIFY_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BenchmarkGrpcOwnership {
     ServerHandled,
@@ -1315,6 +1328,7 @@ pub fn bridge_for(_op: &str) -> Result<Arc<GrpcSource>, GatewayError> {
         external_client: AsyncMutex::new(None),
         local_initialization: Arc::new(tokio::sync::Semaphore::new(1)),
         external_initialization: Arc::new(tokio::sync::Semaphore::new(1)),
+        external_verify_ttl: EXTERNAL_VERIFY_TTL,
     });
     *cell
         .lock()
@@ -2633,6 +2647,9 @@ pub struct GrpcSource {
     external_client: AsyncMutex<Option<ExternalClientState>>,
     local_initialization: Arc<tokio::sync::Semaphore>,
     external_initialization: Arc<tokio::sync::Semaphore>,
+    /// 2026-11-17：ExternalV1 health/capability 复验有效期。生产为
+    /// `EXTERNAL_VERIFY_TTL`（30s）；测试夹具设 0 以保留逐次复验的调用计数断言。
+    external_verify_ttl: std::time::Duration,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -2878,6 +2895,10 @@ impl ConnectedBoardQueries {
 struct ExternalClientState {
     client: GrpcMarketClient,
     prepared: crate::grpc_client::client::PreparedExternalEndpoint,
+    /// 上次 health+capability 复验成功的时刻；None = 从未复验（legacy 发布）。
+    verified_at: Option<std::time::Instant>,
+    /// 最近一次复验通过的 capability 目录，供 TTL 内复用。
+    capabilities: Vec<ExternalCapability>,
 }
 
 fn market_announcements_request(trading_date: NaiveDate, limit: u32) -> (Operation, Value) {
@@ -2899,6 +2920,7 @@ impl GrpcSource {
             external_client: AsyncMutex::new(None),
             local_initialization: Arc::new(tokio::sync::Semaphore::new(1)),
             external_initialization: Arc::new(tokio::sync::Semaphore::new(1)),
+            external_verify_ttl: std::time::Duration::ZERO,
         }
     }
 
@@ -2912,6 +2934,7 @@ impl GrpcSource {
             external_client: AsyncMutex::new(None),
             local_initialization: Arc::new(tokio::sync::Semaphore::new(1)),
             external_initialization: Arc::new(tokio::sync::Semaphore::new(1)),
+            external_verify_ttl: std::time::Duration::ZERO,
         }
     }
 
@@ -3396,6 +3419,33 @@ impl GrpcSource {
             })?
             .take();
         if let Some(mut state) = cached {
+            // 2026-11-17：TTL 内复用上次 health+capability 结论，避免每次调用
+            // 都占着 permit 做两个 RPC 把并发消费者饿死。
+            if !self.external_verify_ttl.is_zero()
+                && state
+                    .verified_at
+                    .map(|at| at.elapsed() <= self.external_verify_ttl)
+                    .unwrap_or(false)
+            {
+                require_external_capability(&state.capabilities, method)?;
+                let client = state.client.clone();
+                let capabilities = state.capabilities.clone();
+                let mut guard =
+                    tokio::time::timeout(CLIENT_LOCK_TIMEOUT, self.external_client.lock())
+                        .await
+                        .map_err(|_| {
+                            GatewayError::unavailable(
+                                "GrpcExternalV1",
+                                None,
+                                true,
+                                format!(
+                                    "external_client mutex 回写等待超过 {CLIENT_LOCK_TIMEOUT:?}"
+                                ),
+                            )
+                        })?;
+                *guard = Some(state);
+                return Ok((client, capabilities));
+            }
             let health = state
                 .client
                 .get_external_health()
@@ -3408,6 +3458,8 @@ impl GrpcSource {
                 .await
                 .map_err(map_external_connection_error)?;
             require_external_capability(&capabilities, method)?;
+            state.verified_at = Some(std::time::Instant::now());
+            state.capabilities = capabilities.clone();
             let client = state.client.clone();
             {
                 let mut guard =
@@ -3489,6 +3541,8 @@ impl GrpcSource {
             *guard = Some(ExternalClientState {
                 client: client.clone(),
                 prepared,
+                verified_at: Some(std::time::Instant::now()),
+                capabilities: capabilities.clone(),
             });
         }
         Ok((client, capabilities))
@@ -5048,6 +5102,7 @@ mod tests {
             external_client: AsyncMutex::new(None),
             local_initialization: Arc::new(tokio::sync::Semaphore::new(1)),
             external_initialization: Arc::new(tokio::sync::Semaphore::new(1)),
+            external_verify_ttl: std::time::Duration::ZERO,
         };
         let error = source.economic_calendar_async().await.unwrap_err();
         assert_eq!(error.reason_code(), "operation_retired");
