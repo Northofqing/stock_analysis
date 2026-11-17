@@ -522,18 +522,23 @@ pub fn build_external_native_query_request(
             )
         }
         ExternalOperation::MinuteData => {
-            // 7.4：分钟线走 ExternalV1；Sina 是唯一本轮实测 complete=true 的源，
-            // Tencent 返回 10054，Tdx 仅交易时段。日期可选，服务端默认最近交易日。
+            // 7.4：分钟线走 ExternalV1。选源按有没有历史日期分叉（2026-11-17
+            // Windows 实测回复）：
+            // - 不带 date：Sina 当日分钟（盘中滚动，complete=true）；
+            // - 带 date：Sina 明确不支持历史（UNIMPLEMENTED），Tdx 回溯 ≥5 个月、
+            //   Tencent 只保留最近 5 个交易日 —— 历史一律钉 Tdx。
             ensure_only_keys(&params, &["instrument", "date"])?;
             let instrument = required_instrument(&params)?;
             let mut data = serde_json::json!({ "instrument": instrument });
+            let mut provider = "Sina";
             if let Some(date) = params.get("date") {
                 data["date"] = Value::String(parse_iso_date(date)?.to_string());
+                provider = "Tdx";
             }
             (
                 "magic.market.minute_data.request",
                 1,
-                "Sina".to_owned(),
+                provider.to_owned(),
                 data,
             )
         }
@@ -748,6 +753,9 @@ mod tests {
             json!({"instrument": instrument, "date": "2026-11-13"}),
         )
         .expect("dated MinuteData contract");
+        // 2026-11-17：历史日期必须钉 Tdx（Sina 对任何 date 返回 UNIMPLEMENTED；
+        // Tencent 只保留最近 5 个交易日）。
+        assert_eq!(dated.preferred_provider, "Tdx");
         let (_, data, _) = payload_json(dated);
         assert_eq!(data["date"], "2026-11-13");
         assert!(build_external_native_query_request(

@@ -4785,7 +4785,8 @@ OrderBook 口径、T0 选项。
   兜底窗口延到 09:40 / 维持现状。
 - **OrderBook 09:25 连续第二天失败**：`provider=Some(Tencent)`、`gRPC OrderBooks
   查询失败: 服务端内部错误`，本地侧调用与审计正常，属对端。
-- **R-07 明日观察池 11-14、11-16 未推的根因**：21:00 门开当日收盘估值未生成
+- **R-07 明日观察池 11-16 未推的根因**（11-14 是周六，不构成漏推；早前把
+  11-14 当交易日是错的）：21:00 门开当日收盘估值未生成
   （11-13 23:06、11-16 23:55 才齐），空候选被旧逻辑判成
   `complete_source_no_data` 终态。已改（`38676a2ac`）：`items` 空且 `closes`
   空且为当日 → 返回 `expected_wait`，20 分钟一次重试、上限 23:59；
@@ -4794,10 +4795,15 @@ OrderBook 口径、T0 选项。
   一律 `Unimplemented: Sina current-minute derivation has no verified historical
   date selector`；不带 `date` 返回当日 1min、`complete=true`（600703，
   sourceAt 2026-11-17T09:55）。`multi_timeframe` 按 5 个历史交易日逐日取数，
-  在该 provider 上不可能成立。已按“向对端要 date selector”（C）外发：
-  `grpc_handoffs/2026-11-17-minute-data-historical-date.md`（GD-MD-01 P0，
-  含现状实测、最小合同增量、回溯 ≥10 交易日、验收命令与失败原因码要求）。
-  等 Windows 回复：支持则等 ETA/N；不支持则把 7.4 降级为“当日分钟 + 日线”。
+  在该 provider 上不可能成立 —— **根因是我们把 provider 钉在 Sina**。
+  Windows 2026-11-17 回复（`grpc_handoffs/2026-11-17-minute-data-historical-date-response.md`）：
+  Sina 对任何 date 返回 UNIMPLEMENTED；Tencent 支持但只保留最近 5 个交易日；
+  Tdx 支持且回溯 ≥5 个月。Mac 侧复测确认：`date=2026-11-13`/`2026-10-16`
+  + `preferred_provider=Tdx` 均 240 条、`complete=true`、`sourceAt` 当日 15:00；
+  Tencent 对 2026-10-16 报 `FailedPrecondition: minute history omitted requested date`。
+  修复：`external_v1.rs` 的 MinuteData 带 date 时改钉 Tdx（不带 date 仍用 Sina
+  当日分钟）。非交易日按 Windows 口径预期 `FAILED_PRECONDITION`，客户端只用
+  交易日历里的日期，不会命中。
 - **B1 权益新闻**：交易时段候选 `scope=EquityAndPublic batches=4 total=109
   equity=48 global=61`（解耦生效）；仍有 10/11 条 `candidate failed` 为
   `daily bars are stale: latest 2026-08-17 vs expected 2026-11-16`；
@@ -4807,8 +4813,8 @@ OrderBook 口径、T0 选项。
 **2026-11-16 17:36 / 18:12 已部署（明日计划改独立调度）**：
 
 - 现象（实据）：`data/buy_zone_pushed/` 只有 5 个日期——11-09 18:50、11-10 16:06、
-  11-11 16:01、11-12 16:19、11-13 04:58，时间全部落在进程重启时刻；11-14（周五）
-  与 11-16 完全缺失。今日 8MB 日志（15:00–17:31 区间）里 `[可买价]` 出现 **0** 次，
+  11-11 16:01、11-12 16:19、11-13 04:58，时间全部落在进程重启时刻；11-16（周一）
+  完全缺失（11-14 是周六，本来就不该有）。今日 8MB 日志（15:00–17:31 区间）里 `[可买价]` 出现 **0** 次，
   同段 `[排雷]`、`[日线均线]`、`[观察池存档]` 也是 **0** 次。
 - 原实现：写在 `market_loop` 内层循环的盘后段（`main.rs:13411` 起，marker
   `data/buy_zone_pushed/<date>`），只有循环执行到该处才会评估 16:00 条件；
