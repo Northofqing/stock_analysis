@@ -428,3 +428,23 @@ fn paper_runtime_both_phase_call_sites_use_shared_owned_session() {
     assert!(!source.contains("paper_sell::scan_and_sell("));
     assert!(!source.contains("paper_sell::scan_and_sell_post_close("));
 }
+
+/// 回归：盘后卖出评估不得再挂在 15:30 单分钟窗口——那时当日收盘 Mark 还没写，
+/// BR-134 风险上下文必然缺失，扫描永远拿不到运行资格。
+#[test]
+fn post_close_scan_waits_for_closing_marks_not_1530_window() {
+    let raw = include_str!("main.rs");
+    assert!(raw.contains("POST_CLOSE_SELL_LAST"));
+    assert!(raw.contains("盘后卖出评估必须晚于当日收盘 Mark"));
+    let start = raw
+        .find("now.hour() == 15 && now.minute() == 30")
+        .expect("15:30 evening_review block present");
+    let end = raw[start..]
+        .find("// BR-234: 盘后卖出评估必须晚于当日收盘 Mark")
+        .expect("post-close block marker present")
+        + start;
+    assert!(
+        !raw[start..end].contains("PostClose"),
+        "15:30 窗口不得再触发盘后卖出扫描"
+    );
+}

@@ -159,6 +159,42 @@ fn execution_band(
     Ok((down, up))
 }
 
+/// 收盘价执行口径（盘后卖出评估专用）：用当日收盘 Mark 作为成交价，
+/// 不做 5s 实时新鲜度门（收盘后本就没有新报价），只校验价带。
+pub fn closing_execution_quote(
+    code: &str,
+    trade_date: chrono::NaiveDate,
+    close: f64,
+) -> Result<ExecutionQuote, String> {
+    let price = validate_quote_price(code, close)?;
+    let limits = execution_limits_batch(&[code.to_owned()], trade_date)?;
+    let (limit_down_price, limit_up_price) = limits
+        .get(code)
+        .cloned()
+        .ok_or_else(|| format!("closing quote for {code} missing band"))?;
+    if !(price >= limit_down_price && price <= limit_up_price) {
+        return Err(format!(
+            "closing quote {code}: price {price} outside observed band {limit_down_price}..{limit_up_price}"
+        ));
+    }
+    use chrono::TimeZone as _;
+    let shanghai = chrono::FixedOffset::east_opt(8 * 60 * 60).expect("Shanghai UTC offset is fixed");
+    let close_time = shanghai
+        .from_local_datetime(
+            &trade_date
+                .and_hms_opt(15, 0, 0)
+                .ok_or_else(|| format!("invalid close time for {trade_date}"))?,
+        )
+        .single()
+        .ok_or_else(|| format!("ambiguous close time for {trade_date}"))?;
+    Ok(ExecutionQuote {
+        price,
+        limit_down_price,
+        limit_up_price,
+        observed_at: close_time.with_timezone(&chrono::Utc),
+    })
+}
+
 /// 批量取执行价：先取价带（op67 有缓存），再一次性取全部报价，
 /// 避免逐票拉取时后面的票超过 5s 新鲜度门。
 pub fn execution_quotes(

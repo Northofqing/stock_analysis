@@ -10843,29 +10843,65 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                         if let Err(e) = evening_review(today, risk_context) {
                             log::warn!("[evening_review] 失败: {}", e);
                         }
-                        // BR-234: 收盘后卖出评估 — 无交易时段守卫，收盘 K 线完整评估
-                        // (盘后卖出: FIFO 账本已重建 2026-08-23, gate 已解除 2026-09-01, 见 paper_sell_paused)
-                        if !paper_sell_paused("盘后") {
+                    }
+                    None => log::error!(
+                        "[evening_review][BR-134] 缺少最新真实风险上下文，保留当日重试资格"
+                    ),
+                }
+            }
+            // BR-234: 盘后卖出评估必须晚于当日收盘 Mark。原实现挂在 15:30 单分钟，
+            // 早于自身依赖的 15:35 收盘估值（实际还依赖日线落库，常在 21:30 之后），
+            // 每天必然错过（2026-11-18 15:30:16 实据）。改为 15:35 起轮询：
+            // 收盘 Mark 与 BR-134 指标都就绪才扫，扫成功（含零触发）才记当日完成。
+            if std::env::var_os(stock_analysis::trading::paper_ledger_runtime::BINDING_ENV)
+                .is_some()
+                && calendar::is_trading_day(now.date_naive())
+                && now.time() >= chrono::NaiveTime::from_hms_opt(15, 35, 0).unwrap()
+            {
+                static POST_CLOSE_SELL_LAST: std::sync::Mutex<Option<chrono::NaiveDate>> =
+                    std::sync::Mutex::new(None);
+                let today = now.date_naive();
+                let already = *POST_CLOSE_SELL_LAST
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    == Some(today);
+                if !already && !paper_sell_paused("盘后") {
+                    let context =
+                        current_banner_for("paper post-close sell").and_then(|banner| {
+                            push_templates::paper_risk_context_from_banner(&banner).ok()
+                        });
+                    match context {
+                        Some(risk_context) => {
                             match paper_scans
                                 .scan(PaperScanPhase::PostClose, risk_context)
                                 .await
                             {
-                                Ok(sold) if !sold.is_empty() => {
+                                Ok(sold) => {
+                                    *POST_CLOSE_SELL_LAST
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner()) =
+                                        Some(today);
+                                    if sold.is_empty() {
+                                        log::info!(
+                                            "[paper_sell] 盘后扫描完成 date={today} 无触发"
+                                        );
+                                    }
                                     for result in &sold {
                                         if paper_scans.is_cancelled() {
                                             log_completed_paper_sales(&sold);
                                             break;
                                         }
-                                        let outcome = push_templates::dispatch_paper_sell_counted(
-                                            chrono::Local::now().date_naive(),
-                                            &result.name,
-                                            &result.code,
-                                            result.quantity,
-                                            result.price,
-                                            result.return_rate_pct,
-                                            &result.reason,
-                                        )
-                                        .await;
+                                        let outcome =
+                                            push_templates::dispatch_paper_sell_counted(
+                                                chrono::Local::now().date_naive(),
+                                                &result.name,
+                                                &result.code,
+                                                result.quantity,
+                                                result.price,
+                                                result.return_rate_pct,
+                                                &result.reason,
+                                            )
+                                            .await;
                                         if !outcome.is_pushed() {
                                             log::warn!(
                                                 "[paper_sell] {} 推送未投递: {:?}",
@@ -10875,17 +10911,29 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                                         }
                                     }
                                 }
-                                Ok(_) => {}
                                 Err(e) => {
                                     log_completed_paper_sales(&e.sold);
-                                    log::warn!("[paper_sell] 收盘后扫描失败: {}", e);
+                                    let not_ready = e.detail.contains("lacks exact price_date")
+                                        || e.detail.contains("missing mark")
+                                        || e.detail.contains("missing in closing quotes");
+                                    if not_ready {
+                                        log::debug!(
+                                            "[paper_sell] 盘后等待收盘 Mark 就绪 date={today}: {}",
+                                            e
+                                        );
+                                    } else {
+                                        log::warn!(
+                                            "[paper_sell] 盘后扫描失败 date={today}: {}",
+                                            e
+                                        );
+                                    }
                                 }
                             }
                         }
+                        None => log::debug!(
+                            "[paper_sell] 盘后等待 BR-134 完整指标 date={today}"
+                        ),
                     }
-                    None => log::error!(
-                        "[evening_review][BR-134] 缺少最新真实风险上下文，保留当日重试资格"
-                    ),
                 }
             }
             // 2026-08-07 用户决策: 新闻收集 + AI 链分析每日推送 (盘后)。

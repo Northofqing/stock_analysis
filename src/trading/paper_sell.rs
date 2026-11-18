@@ -383,9 +383,17 @@ impl PaperScanSession {
         if matches!(phase, PaperScanPhase::Intraday) && !in_trading_session() {
             return Ok(Vec::new());
         }
+        let today = chrono::Local::now().date_naive();
+        if matches!(phase, PaperScanPhase::PostClose) {
+            let io = ClosePaperSellReadIo::new(today).map_err(|detail| PaperScanFailure {
+                sold: Vec::new(),
+                detail,
+            })?;
+            return self.scan_with_io(risk_context, today, Arc::new(io)).await;
+        }
         self.scan_with_io(
             risk_context,
-            chrono::Local::now().date_naive(),
+            today,
             Arc::new(ProductionPaperSellReadIo),
         )
         .await
@@ -537,6 +545,58 @@ impl PaperSellReadIo for ProductionPaperSellReadIo {
 
     fn execution_quote(&self, code: &str) -> Result<crate::broker::ExecutionQuote, String> {
         crate::broker::execution_quote(code)
+    }
+}
+
+/// 盘后卖出评估的读取口：成交价取当日收盘 Mark。
+/// 收盘后没有新的实时报价，BR-218 的 5s 新鲜度门在这里不适用；
+/// 价带仍按当日校验（authority 优先，未交付时用 op67 观察价带）。
+struct ClosePaperSellReadIo {
+    quotes: HashMap<String, crate::broker::ExecutionQuote>,
+}
+
+impl ClosePaperSellReadIo {
+    fn new(today: chrono::NaiveDate) -> Result<Self, String> {
+        let db = DatabaseManager::try_get().ok_or("DB not initialized")?;
+        let binding = crate::trading::paper_ledger_runtime::active_binding()?;
+        let view = crate::trading::paper_ledger::PaperLedger::open(db, &chrono::Utc::now)
+            .read(&binding)
+            .map_err(|error| error.to_string())?;
+        let shanghai =
+            chrono::FixedOffset::east_opt(8 * 60 * 60).expect("Shanghai UTC offset is fixed");
+        let mut quotes = HashMap::new();
+        for lot in &view.lots {
+            let code = lot.code.as_str();
+            let mark = view
+                .marks
+                .get(code)
+                .ok_or_else(|| format!("paper close {code} missing mark"))?;
+            let price_date = mark.observed_at.with_timezone(&shanghai).date_naive();
+            if price_date != today {
+                return Err(format!(
+                    "paper close {code} lacks exact price_date={today} (mark {price_date})"
+                ));
+            }
+            let close = mark.price.micros() as f64 / 1_000_000.0;
+            quotes.insert(
+                code.to_owned(),
+                crate::broker::closing_execution_quote(code, today, close)?,
+            );
+        }
+        Ok(Self { quotes })
+    }
+}
+
+impl PaperSellReadIo for ClosePaperSellReadIo {
+    fn positions(&self, today: chrono::NaiveDate) -> Result<Vec<PaperPosition>, String> {
+        crate::trading::paper_ledger_runtime::sellable_positions(today)
+    }
+
+    fn execution_quote(&self, code: &str) -> Result<crate::broker::ExecutionQuote, String> {
+        self.quotes
+            .get(code)
+            .cloned()
+            .ok_or_else(|| format!("paper close {code} missing in closing quotes"))
     }
 }
 
