@@ -4988,3 +4988,32 @@ archive 2967 bytes。调度本身已自然触发，不依赖重启。
 
 **未部署**：按 AGENTS.md 日常源码编辑不触发部署；上线需随下一批部署走
 src 改动激活纪律（重发 activation）。验收点：下一份 16:00 明日计划正文。
+
+## 2026-11-18 早盘：P-02 09:25 仍零投递的真因（09:20 兜底占冷却）
+
+**现象**：09:20:24 投递一条 `竞价热点量能 Top10（09:20:23）`（量比—、按高开%排序）；
+09:22–09:24 四次 `RejectedDurable`；09:24:31 之后无任何 AuctionVolume 尝试。
+09:25–09:30 无投递，按现判据不合格。
+
+**实证根因**：
+- `cooldown_heads` 中 `AuctionVolume/Global` 的 `blocked_until = 2026-11-18T01:30:35Z`
+  （= 09:30:35 CST），即 09:20 那条投递按 `cooldown_secs()=600`（notify.rs:445）
+  占住了全局冷却；09:25 的正常 P-02 被冷却拒绝。
+- 而 `auction_vol_pushed_date` 在 09:20 成功时已置位，09:25–09:30 的 Final 兜底
+  整段被跳过（main.rs:12237 条件 `auction_vol_pushed_date != Some(today)`）。
+- 09:20 之所以走降级：`AuctionStage::Live` 阶段量比本就没有（09:25 Final 才是唯一可靠来源），
+  11-16 新增的 `prepare_auction_volume_snapshot_with_gap_fallback` 在 Live 也生效，
+  用高开%兜底推了一条。
+
+**修复（`6c2ab9970`）**：给 gap fallback 增加 `allow_gap_fallback` 开关；
+op61 生产入口只在 `AuctionStage::Final` 允许兜底，Live 阶段量比缺失保持拒绝。
+新增回归 `p02_live_stage_keeps_gap_rejection_for_final_retry`；`p02_` 18/18 通过。
+
+**R-13 根因**：6 只观察池票全部
+`qualified trading facts unavailable reason_code=trading_fact_contract_not_delivered`。
+`QualifiedTradingFactsGateway::acquire` 只查进程内 `trading_facts_authority` 注册表，
+生产环境该表为空，直接返回 `ContractNotDelivered`——权威事实源未交付，
+不是本地可修项（handoff 2026-09-27/2026-10-17 已列）。
+
+**OrderBook**：09:25 第三次连续失败，`provider=Tencent`、`服务端内部错误`；
+桥侧日志同时有 `OPERATION_ORDER_BOOKS` 失败，属对端。
