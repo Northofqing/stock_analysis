@@ -89,42 +89,68 @@ impl QuoteProvider for PublicQuoteProvider {
 
 
 /// paper 执行价的价带：authority 优先，未交付时退回本地桥 op67 观察值。
-fn execution_band(
+fn authority_limits(
     code: &str,
     effective_on: chrono::NaiveDate,
-    price: f64,
 ) -> Result<(f64, f64), String> {
-    let (down, up) = match crate::data_provider::limit_status::qualified_price_band_for_code(
-        code,
-        effective_on,
-    ) {
-        Ok(band) => {
-            crate::data_provider::limit_status::validate_price_against_qualified_band(
-                code, price, &band,
-            )
-            .map_err(|error| format!("remote realtime quote {code}: {error}"))?;
-            (
-                band.lower_price_micros() as f64 / 1_000_000.0,
-                band.upper_price_micros() as f64 / 1_000_000.0,
-            )
-        }
-        Err(
-            crate::data_provider::limit_status::LimitPriceError::QualifiedFactsUnavailable {
-                reason_code,
-                ref detail,
-                ..
-            },
-        ) if reason_code == "trading_fact_contract_not_delivered" => {
-            log::debug!("[quote-band] {code} authority 未交付（{detail}），改用 op67 观察价带");
-            observed_execution_limits(code, effective_on)?
-        }
-        Err(error) => return Err(format!("remote realtime quote {code}: {error}")),
-    };
+    let band = crate::data_provider::limit_status::qualified_price_band_for_code(code, effective_on)
+        .map_err(|error| format!("remote realtime quote {code}: {error}"))?;
+    let down = band.lower_price_micros() as f64 / 1_000_000.0;
+    let up = band.upper_price_micros() as f64 / 1_000_000.0;
     if down > up || !(down.is_finite() && up.is_finite()) || down <= 0.0 {
         return Err(format!(
             "remote realtime quote {code}: invalid daily range {down}..{up}"
         ));
     }
+    Ok((down, up))
+}
+
+/// 批量价带：authority 可用的票走 authority，其余一次 op67 批量补齐。
+fn execution_limits_batch(
+    codes: &[String],
+    effective_on: chrono::NaiveDate,
+) -> Result<std::collections::HashMap<String, (f64, f64)>, String> {
+    let mut limits = std::collections::HashMap::with_capacity(codes.len());
+    let mut missing = Vec::new();
+    for code in codes {
+        match crate::data_provider::limit_status::qualified_price_band_for_code(
+            code,
+            effective_on,
+        ) {
+            Ok(band) => {
+                let down = band.lower_price_micros() as f64 / 1_000_000.0;
+                let up = band.upper_price_micros() as f64 / 1_000_000.0;
+                limits.insert(code.clone(), (down, up));
+            }
+            Err(
+                crate::data_provider::limit_status::LimitPriceError::QualifiedFactsUnavailable {
+                    reason_code,
+                    ..
+                },
+            ) if reason_code == "trading_fact_contract_not_delivered" => {
+                missing.push(code.clone());
+            }
+            Err(error) => {
+                return Err(format!("remote realtime quote {code}: {error}"));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        limits.extend(observed_execution_limits_batch(&missing, effective_on)?);
+    }
+    Ok(limits)
+}
+
+fn execution_band(
+    code: &str,
+    effective_on: chrono::NaiveDate,
+    price: f64,
+) -> Result<(f64, f64), String> {
+    let limits = execution_limits_batch(&[code.to_owned()], effective_on)?;
+    let (down, up) = limits
+        .get(code)
+        .cloned()
+        .ok_or_else(|| format!("remote realtime quote {code}: missing band"))?;
     if !(price >= down && price <= up) {
         return Err(format!(
             "remote realtime quote {code}: price {price} outside observed band {down}..{up}"
@@ -133,19 +159,22 @@ fn execution_band(
     Ok((down, up))
 }
 
-/// 批量取执行价：同一批次共用 source_at，避免逐票拉取时后面的票超过 5s 门。
+/// 批量取执行价：先取价带（op67 有缓存），再一次性取全部报价，
+/// 避免逐票拉取时后面的票超过 5s 新鲜度门。
 pub fn execution_quotes(
     codes: &[String],
 ) -> Result<std::collections::HashMap<String, ExecutionQuote>, String> {
     if codes.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
+    let shanghai = chrono::FixedOffset::east_opt(8 * 60 * 60).expect("Shanghai UTC offset is fixed");
+    let today = chrono::Utc::now().with_timezone(&shanghai).date_naive();
+    let limits = execution_limits_batch(codes, today)?;
     let batch = crate::data_gateway::MarketDataGateway::new()
         .realtime_quote_coverage(codes)
         .require_complete()
         .map_err(|error| format!("remote realtime quotes: {error}"))?;
     let now = chrono::Utc::now();
-    let shanghai = chrono::FixedOffset::east_opt(8 * 60 * 60).expect("Shanghai UTC offset is fixed");
     let mut quotes = std::collections::HashMap::with_capacity(codes.len());
     for quote in batch.records() {
         let age_ms = now.signed_duration_since(quote.source_at).num_milliseconds();
@@ -156,8 +185,16 @@ pub fn execution_quotes(
             ));
         }
         let price = validate_quote_price(&quote.code, quote.price)?;
-        let effective_on = quote.source_at.with_timezone(&shanghai).date_naive();
-        let (limit_down_price, limit_up_price) = execution_band(&quote.code, effective_on, price)?;
+        let (limit_down_price, limit_up_price) = limits
+            .get(&quote.code)
+            .cloned()
+            .ok_or_else(|| format!("realtime quote for {} missing band", quote.code))?;
+        if !(price >= limit_down_price && price <= limit_up_price) {
+            return Err(format!(
+                "remote realtime quote {}: price {price} outside observed band {limit_down_price}..{limit_up_price}",
+                quote.code
+            ));
+        }
         quotes.insert(
             quote.code.clone(),
             ExecutionQuote {
@@ -184,26 +221,61 @@ static OBSERVED_BANDS: once_cell::sync::Lazy<
 > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 const OBSERVED_BAND_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
-fn observed_execution_limits(code: &str, date: chrono::NaiveDate) -> Result<(f64, f64), String> {
-    if let Some((down, up, at)) = OBSERVED_BANDS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&(code.to_owned(), date))
-        .cloned()
-    {
-        if at.elapsed() <= OBSERVED_BAND_TTL {
-            return Ok((down, up));
-        }
-    }
-    let exchange = match code.chars().next() {
+fn exchange_for_quote_band(code: &str) -> &'static str {
+    match code.chars().next() {
         Some('6') => "Shanghai",
         Some('0') | Some('3') => "Shenzhen",
         Some('8') | Some('4') => "Beijing",
         Some('9') if code.starts_with("92") => "Beijing",
         _ => "Shanghai",
-    };
+    }
+}
+
+fn observed_execution_limits(code: &str, date: chrono::NaiveDate) -> Result<(f64, f64), String> {
+    let mut limits = observed_execution_limits_batch(&[code.to_owned()], date)?;
+    limits
+        .remove(code)
+        .ok_or_else(|| format!("op67 未返回 {code} 的观察价带"))
+}
+
+/// 一次 op67 批量取观察价带（≤50 只/次），带 300s 进程内缓存。
+fn observed_execution_limits_batch(
+    codes: &[String],
+    date: chrono::NaiveDate,
+) -> Result<std::collections::HashMap<String, (f64, f64)>, String> {
+    let mut limits = std::collections::HashMap::with_capacity(codes.len());
+    let mut need = Vec::new();
+    {
+        let cache = OBSERVED_BANDS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for code in codes {
+            match cache.get(&(code.clone(), date)) {
+                Some((down, up, at)) if at.elapsed() <= OBSERVED_BAND_TTL => {
+                    limits.insert(code.clone(), (*down, *up));
+                }
+                _ => need.push(code.clone()),
+            }
+        }
+    }
+    if need.is_empty() {
+        return Ok(limits);
+    }
+    if need.len() > 50 {
+        return Err(format!("op67 单次最多 50 只，实际 {}", need.len()));
+    }
+    let instruments: Vec<serde_json::Value> = need
+        .iter()
+        .map(|code| {
+            serde_json::json!({
+                "exchange": exchange_for_quote_band(code),
+                "code": code,
+                "asset_class": "Equity",
+            })
+        })
+        .collect();
     let params = serde_json::json!({
-        "instruments": [{"exchange": exchange, "code": code, "asset_class": "Equity"}],
+        "instruments": instruments,
         "dates": [date.to_string()],
         "include": ["lifecycle", "price_band"],
     });
@@ -218,26 +290,32 @@ fn observed_execution_limits(code: &str, date: chrono::NaiveDate) -> Result<(f64
             result.diagnostic_blocker
         ));
     }
-    let value = result
-        .records
-        .iter()
-        .filter_map(|record| serde_json::from_slice::<serde_json::Value>(&record.data).ok())
-        .find(|value| {
-            value
-                .get("instrument")
-                .and_then(|instrument| instrument.get("code"))
-                .and_then(serde_json::Value::as_str)
-                == Some(code)
-        })
-        .ok_or_else(|| format!("op67 未返回 {code} 的记录"))?;
-    let limits = limits_from_observed_fact(&value, code, date)?;
-    OBSERVED_BANDS
+    let mut cache = OBSERVED_BANDS
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(
-            (code.to_owned(), date),
-            (limits.0, limits.1, std::time::Instant::now()),
-        );
+        .unwrap_or_else(|error| error.into_inner());
+    for record in &result.records {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&record.data) else {
+            continue;
+        };
+        let Some(code) = value
+            .get("instrument")
+            .and_then(|instrument| instrument.get("code"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        if !need.iter().any(|wanted| wanted == code) {
+            continue;
+        }
+        let pair = limits_from_observed_fact(&value, code, date)?;
+        limits.insert(code.to_owned(), pair);
+        cache.insert((code.to_owned(), date), (pair.0, pair.1, std::time::Instant::now()));
+    }
+    for code in need {
+        if !limits.contains_key(&code) {
+            return Err(format!("op67 未返回 {code} 的观察价带"));
+        }
+    }
     Ok(limits)
 }
 
