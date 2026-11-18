@@ -5017,3 +5017,43 @@ op61 生产入口只在 `AuctionStage::Final` 允许兜底，Live 阶段量比�
 
 **OrderBook**：09:25 第三次连续失败，`provider=Tencent`、`服务端内部错误`；
 桥侧日志同时有 `OPERATION_ORDER_BOOKS` 失败，属对端。
+
+## 2026-11-18 下午：BR-134 缺项定位与卖出侧修复
+
+**缺项不是 today_pnl 计算，而是 execution quote 的价带依赖**：
+
+- `broker::PublicQuoteProvider` 每只票都要 `qualified_price_band_for_code` →
+  `QualifiedTradingFactsGateway::acquire` → 进程内 authority 注册表为空 →
+  `trading_fact_contract_not_delivered`，报价直接失败。
+- `paper_ledger_runtime::account_metrics()` 因此返回 Err，banner
+  `account_metrics_complete=false`，`paper_risk_context_from_banner` 恒 Err，
+  `paper_scans.scan(Intraday, risk_context)` 永远拿不到上下文 → 卖出扫描停摆。
+  （`paper_sell` 的规则只用价格，risk_context 仅作准入。）
+- 另一层：`account_metrics` 逐票取报价，6 只持仓到第 4 只已 `age_ms≈5.9s`，
+  超过 BR-218 的 5s 门——即使价带可用，指标也会因报价过期而不完整。
+
+**修复（`8377425ad` + `38f894eff`）**：
+
+1. 本地桥 op 67 的 provider-observed 观察价带（`listing_state=listed` +
+   `limit_up/down` + 证据批次）作为 authority 未交付时的执行价带兜底；
+   authority 一旦可用仍优先。解析走 `provider_observed_trading_facts::parse_fact`，
+   不塞进权威模型。
+2. 批量取价带 + 批量取报价：一次 op67（≤50 只，300s 缓存）+ 一次
+   `realtime_quote_coverage`，同一批 source_at，避免逐票超时。
+3. 探针 `paper_account_probe` / `qualified_facts_probe` / `quote_age_probe` 留存。
+
+**实测（14:52，盘中）**：
+
+```
+epoch=paper-epoch-20261102-154611-687e69a6 version=25
+cash=2007.82 market=31717.00 equity=33724.82
+valuation_source=实时行情估值 pnl_period=Some(PreviousClose{2026-11-17})
+today_pnl_pct=Some(0.2914) consecutive_stop_loss_n=Some(0) total_pos_cheng=Some(9)
+metrics_complete=true
+```
+
+15:06 部署 pid 45638，15:08:45 `startup_health_check status=ok`。
+收盘后（15:00 后）`intraday_session_open_at=false`，指标回到冻结估值口径，
+仍会打「BR-134 complete account metrics are unavailable」——这是既有收盘行为，
+21:35 收盘估值结算后次日盘中恢复完整；真正的盘中验收点在明日 09:30–15:00：
+预期不再出现该 warn，且深度浮亏持仓进入卖出评估。
