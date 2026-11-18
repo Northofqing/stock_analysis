@@ -8664,10 +8664,13 @@ pub fn prepare_auction_volume_snapshot_with_gap_fallback(
     hhmm: &str,
     limit_stocks: &[stock_analysis::market_data::TopStock],
     notified: &std::collections::HashSet<String>,
+    allow_gap_fallback: bool,
 ) -> Result<AuctionVolumeSnapshot, AuctionVolumeSelectionError> {
     match prepare_auction_volume_snapshot(hhmm, limit_stocks, notified) {
         Ok(snapshot) => Ok(snapshot),
-        Err(error @ AuctionVolumeSelectionError::NoEligibleUnnotifiedRows(_)) => {
+        Err(error @ AuctionVolumeSelectionError::NoEligibleUnnotifiedRows(_))
+            if allow_gap_fallback =>
+        {
             let mut rows: Vec<&stock_analysis::market_data::TopStock> = limit_stocks
                 .iter()
                 .filter(|stock| stock.price.is_finite() && stock.price > 0.0)
@@ -8753,7 +8756,8 @@ where
     Loader: FnMut(chrono::NaiveDate) -> Result<Vec<stock_analysis::market_data::TopStock>, String>,
 {
     let limit_stocks = loader(trading_date)?;
-    let snapshot = prepare_auction_volume_snapshot_with_gap_fallback(hhmm, &limit_stocks, notified);
+    let snapshot =
+        prepare_auction_volume_snapshot_with_gap_fallback(hhmm, &limit_stocks, notified, true);
     Ok(AuctionVolumeTickData {
         limit_stocks,
         snapshot,
@@ -8776,7 +8780,7 @@ pub fn load_auction_volume_tick_real(
         .get_limit_up_observation(trading_date)
         .map_err(|error| format!("竞价量能涨停列表获取失败: {error}"))?;
     let limit_stocks = source_observation.stocks().to_vec();
-    let snapshot = prepare_auction_volume_snapshot_with_gap_fallback(hhmm, &limit_stocks, notified);
+    let snapshot = prepare_auction_volume_snapshot_with_gap_fallback(hhmm, &limit_stocks, notified, true);
     Ok(AuctionVolumeTickData {
         limit_stocks,
         snapshot,
@@ -8852,7 +8856,12 @@ pub async fn load_auction_volume_tick_from_auction_observations(
         })
         .collect();
 
-    let snapshot = prepare_auction_volume_snapshot_with_gap_fallback(hhmm, &limit_stocks, notified);
+    let snapshot = prepare_auction_volume_snapshot_with_gap_fallback(
+        hhmm,
+        &limit_stocks,
+        notified,
+        stage == stock_analysis::data_gateway::current_auction_observations::AuctionStage::Final,
+    );
     Ok(AuctionVolumeTickData {
         limit_stocks,
         snapshot,
@@ -22328,7 +22337,7 @@ mod tests {
             p02_stock("NO_PRICE", 3.0, 0.0, None),
         ];
         let snapshot =
-            prepare_auction_volume_snapshot_with_gap_fallback("09:25:00", &stocks, &notified)
+            prepare_auction_volume_snapshot_with_gap_fallback("09:25:00", &stocks, &notified, true)
                 .expect("量比缺失不应导致整条不推");
         assert_eq!(snapshot.items.len(), 2);
         assert_eq!(snapshot.items[0].1, "HIGH_GAP");
@@ -22353,6 +22362,24 @@ mod tests {
         );
         assert!(rendered.contains("量比—"), "{rendered}");
         assert!(rendered.contains("按高开%排序"), "{rendered}");
+    }
+
+    #[test]
+    fn p02_live_stage_keeps_gap_rejection_for_final_retry() {
+        let notified = std::collections::HashSet::new();
+        let stocks = vec![
+            p02_stock("LOW_GAP", 1.0, 10.0, None),
+            p02_stock("HIGH_GAP", 6.5, 20.0, None),
+        ];
+        // 09:20-09:25 的 Live 阶段量比缺失属正常态；此时若降级推一条「量比—」，
+        // 会把当日 P-02 标记为已推并占用 600s 冷却，09:25 Final 的真实量比榜就再也发不出去。
+        let error =
+            prepare_auction_volume_snapshot_with_gap_fallback("09:20:00", &stocks, &notified, false)
+                .expect_err("Live 阶段不得用高开%兜底");
+        assert!(matches!(
+            error,
+            AuctionVolumeSelectionError::NoEligibleUnnotifiedRows(_)
+        ));
     }
 
     #[test]
