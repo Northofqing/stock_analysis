@@ -3735,6 +3735,20 @@ impl GrpcSource {
             .await
     }
 
+    /// op 67 的同步封装（paper 执行价的 provider-observed 价带兜底用）。
+    ///
+    /// 与 `trading_facts_authority`（Authority 语义）**不是一回事**；返回的是
+    /// 对端观察值，调用方必须走 `provider_observed_trading_facts::parse_fact`。
+    pub fn qualified_trading_facts(
+        &self,
+        params: Value,
+    ) -> Result<QueryResult, GatewayError> {
+        block_on_with_timeout(
+            self.qualified_trading_facts_async(params),
+            GRPC_BRIDGE_SYNC_TIMEOUT,
+        )
+    }
+
     pub async fn current_auction_observations_async(
         &self,
         request: &crate::data_gateway::current_auction_observations::CurrentAuctionRequest,

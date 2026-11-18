@@ -49,14 +49,27 @@ pub fn account_metrics() -> Result<PaperAccountMetrics, String> {
     let binding = active_binding()?;
     let db = DatabaseManager::try_get().ok_or("DB not initialized")?;
     let live = super::paper_sell::intraday_session_open_at(Utc::now());
-    account_metrics_on(
-        db,
-        &binding,
-        &Utc::now,
-        live.then_some(
-            &crate::broker::execution_quote as &dyn Fn(&str) -> Result<ExecutionQuote, String>,
-        ),
-    )
+    if !live {
+        return account_metrics_on(db, &binding, &Utc::now, None);
+    }
+    // 一次性批量取所有持仓报价：逐票拉取会让后面的票超过 5s 新鲜度门
+    // （6 只持仓实测第 4 只已 5.9s），导致账户指标长期不完整、卖出扫描停摆。
+    let view = PaperLedger::open(db, &Utc::now)
+        .read(&binding)
+        .map_err(|error| error.to_string())?;
+    let codes: Vec<String> = view
+        .lots
+        .iter()
+        .map(|lot| lot.code.as_str().to_owned())
+        .collect();
+    let quotes = crate::broker::execution_quotes(&codes)?;
+    let lookup = |code: &str| {
+        quotes
+            .get(code)
+            .cloned()
+            .ok_or_else(|| format!("paper quote missing for {code}"))
+    };
+    account_metrics_on(db, &binding, &Utc::now, Some(&lookup))
 }
 
 pub(crate) fn account_metrics_on(

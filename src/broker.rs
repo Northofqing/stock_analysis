@@ -77,20 +77,7 @@ impl QuoteProvider for PublicQuoteProvider {
         let shanghai =
             chrono::FixedOffset::east_opt(8 * 60 * 60).expect("Shanghai UTC offset is fixed");
         let effective_on = quote.source_at.with_timezone(&shanghai).date_naive();
-        let band =
-            crate::data_provider::limit_status::qualified_price_band_for_code(code, effective_on)
-                .map_err(|error| format!("remote realtime quote {code}: {error}"))?;
-        crate::data_provider::limit_status::validate_price_against_qualified_band(
-            code, price, &band,
-        )
-        .map_err(|error| format!("remote realtime quote {code}: {error}"))?;
-        let limit_down_price = band.lower_price_micros() as f64 / 1_000_000.0;
-        let limit_up_price = band.upper_price_micros() as f64 / 1_000_000.0;
-        if limit_down_price > limit_up_price {
-            return Err(format!(
-                "remote realtime quote {code}: invalid daily range {limit_down_price}..{limit_up_price}"
-            ));
-        }
+        let (limit_down_price, limit_up_price) = execution_band(code, effective_on, price)?;
         Ok(ExecutionQuote {
             price,
             limit_down_price,
@@ -98,6 +85,195 @@ impl QuoteProvider for PublicQuoteProvider {
             observed_at: quote.source_at,
         })
     }
+}
+
+
+/// paper 执行价的价带：authority 优先，未交付时退回本地桥 op67 观察值。
+fn execution_band(
+    code: &str,
+    effective_on: chrono::NaiveDate,
+    price: f64,
+) -> Result<(f64, f64), String> {
+    let (down, up) = match crate::data_provider::limit_status::qualified_price_band_for_code(
+        code,
+        effective_on,
+    ) {
+        Ok(band) => {
+            crate::data_provider::limit_status::validate_price_against_qualified_band(
+                code, price, &band,
+            )
+            .map_err(|error| format!("remote realtime quote {code}: {error}"))?;
+            (
+                band.lower_price_micros() as f64 / 1_000_000.0,
+                band.upper_price_micros() as f64 / 1_000_000.0,
+            )
+        }
+        Err(
+            crate::data_provider::limit_status::LimitPriceError::QualifiedFactsUnavailable {
+                reason_code,
+                ref detail,
+                ..
+            },
+        ) if reason_code == "trading_fact_contract_not_delivered" => {
+            log::debug!("[quote-band] {code} authority 未交付（{detail}），改用 op67 观察价带");
+            observed_execution_limits(code, effective_on)?
+        }
+        Err(error) => return Err(format!("remote realtime quote {code}: {error}")),
+    };
+    if down > up || !(down.is_finite() && up.is_finite()) || down <= 0.0 {
+        return Err(format!(
+            "remote realtime quote {code}: invalid daily range {down}..{up}"
+        ));
+    }
+    if !(price >= down && price <= up) {
+        return Err(format!(
+            "remote realtime quote {code}: price {price} outside observed band {down}..{up}"
+        ));
+    }
+    Ok((down, up))
+}
+
+/// 批量取执行价：同一批次共用 source_at，避免逐票拉取时后面的票超过 5s 门。
+pub fn execution_quotes(
+    codes: &[String],
+) -> Result<std::collections::HashMap<String, ExecutionQuote>, String> {
+    if codes.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let batch = crate::data_gateway::MarketDataGateway::new()
+        .realtime_quote_coverage(codes)
+        .require_complete()
+        .map_err(|error| format!("remote realtime quotes: {error}"))?;
+    let now = chrono::Utc::now();
+    let shanghai = chrono::FixedOffset::east_opt(8 * 60 * 60).expect("Shanghai UTC offset is fixed");
+    let mut quotes = std::collections::HashMap::with_capacity(codes.len());
+    for quote in batch.records() {
+        let age_ms = now.signed_duration_since(quote.source_at).num_milliseconds();
+        if !(0..=5_000).contains(&age_ms) {
+            return Err(format!(
+                "realtime quote for {} is stale: age_ms={age_ms}",
+                quote.code
+            ));
+        }
+        let price = validate_quote_price(&quote.code, quote.price)?;
+        let effective_on = quote.source_at.with_timezone(&shanghai).date_naive();
+        let (limit_down_price, limit_up_price) = execution_band(&quote.code, effective_on, price)?;
+        quotes.insert(
+            quote.code.clone(),
+            ExecutionQuote {
+                price,
+                limit_down_price,
+                limit_up_price,
+                observed_at: quote.source_at,
+            },
+        );
+    }
+    for code in codes {
+        if !quotes.contains_key(code) {
+            return Err(format!(
+                "realtime quote for {code} missing from complete batch"
+            ));
+        }
+    }
+    Ok(quotes)
+}
+
+/// provider-observed 观察价带的短缓存：同票同日 300s 内复用。
+static OBSERVED_BANDS: once_cell::sync::Lazy<
+    std::sync::Mutex<std::collections::HashMap<(String, chrono::NaiveDate), (f64, f64, std::time::Instant)>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+const OBSERVED_BAND_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn observed_execution_limits(code: &str, date: chrono::NaiveDate) -> Result<(f64, f64), String> {
+    if let Some((down, up, at)) = OBSERVED_BANDS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&(code.to_owned(), date))
+        .cloned()
+    {
+        if at.elapsed() <= OBSERVED_BAND_TTL {
+            return Ok((down, up));
+        }
+    }
+    let exchange = match code.chars().next() {
+        Some('6') => "Shanghai",
+        Some('0') | Some('3') => "Shenzhen",
+        Some('8') | Some('4') => "Beijing",
+        Some('9') if code.starts_with("92") => "Beijing",
+        _ => "Shanghai",
+    };
+    let params = serde_json::json!({
+        "instruments": [{"exchange": exchange, "code": code, "asset_class": "Equity"}],
+        "dates": [date.to_string()],
+        "include": ["lifecycle", "price_band"],
+    });
+    let bridge = crate::data_gateway::grpc_source::bridge_for("QualifiedTradingFacts")
+        .map_err(|error| format!("op67 桥不可用: {error}"))?;
+    let result = bridge
+        .qualified_trading_facts(params)
+        .map_err(|error| format!("op67 查询失败: {error}"))?;
+    if !result.diagnostic_blocker.is_empty() {
+        return Err(format!(
+            "op67 诊断读取被拒: {}",
+            result.diagnostic_blocker
+        ));
+    }
+    let value = result
+        .records
+        .iter()
+        .filter_map(|record| serde_json::from_slice::<serde_json::Value>(&record.data).ok())
+        .find(|value| {
+            value
+                .get("instrument")
+                .and_then(|instrument| instrument.get("code"))
+                .and_then(serde_json::Value::as_str)
+                == Some(code)
+        })
+        .ok_or_else(|| format!("op67 未返回 {code} 的记录"))?;
+    let limits = limits_from_observed_fact(&value, code, date)?;
+    OBSERVED_BANDS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(
+            (code.to_owned(), date),
+            (limits.0, limits.1, std::time::Instant::now()),
+        );
+    Ok(limits)
+}
+
+fn limits_from_observed_fact(
+    value: &serde_json::Value,
+    code: &str,
+    date: chrono::NaiveDate,
+) -> Result<(f64, f64), String> {
+    use crate::data_gateway::provider_observed_trading_facts::ListingState;
+    let fact = crate::data_gateway::provider_observed_trading_facts::parse_fact(value)
+        .map_err(|error| format!("op67 记录解析失败: {error}"))?;
+    if fact.code != code || fact.date != date.to_string() {
+        return Err(format!(
+            "op67 记录身份不符: {} {}",
+            fact.code, fact.date
+        ));
+    }
+    if fact.listing_state != Some(ListingState::Listed) {
+        return Err(format!(
+            "op67 {code} 非 listed: {:?}",
+            fact.listing_state
+        ));
+    }
+    if !fact.price_band_available() {
+        return Err(format!("op67 {code} 缺少 provider 价带"));
+    }
+    let down = fact
+        .limit_down
+        .ok_or_else(|| format!("op67 {code} 缺少 limit_down"))?;
+    let up = fact
+        .limit_up
+        .ok_or_else(|| format!("op67 {code} 缺少 limit_up"))?;
+    if !(down.is_finite() && up.is_finite() && down > 0.0 && up > down) {
+        return Err(format!("op67 {code} 价带非法: {down}..{up}"));
+    }
+    Ok((down, up))
 }
 
 static QUOTE_PROVIDER: OnceLock<Box<dyn QuoteProvider>> = OnceLock::new();
@@ -209,5 +385,46 @@ mod tests {
     #[test]
     fn source_label_names_the_remote_gateway() {
         assert_eq!(BrokerSource::PublicData.label(), "远端统一实时行情");
+    }
+}
+
+#[cfg(test)]
+mod observed_band_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn record() -> serde_json::Value {
+        json!({
+            "date": "2026-11-18",
+            "instrument": {"asset_class": "Equity", "code": "001216", "exchange": "Shenzhen"},
+            "quality": "provider_observed",
+            "source": "tdx-security-metadata",
+            "observed_at": "2026-11-18T13:17:36+08:00",
+            "source_at": null,
+            "listed_on": "2021-10-19",
+            "listing_state": "listed",
+            "limit_up": 16.92,
+            "limit_down": 13.84,
+            "price_band_source": "tencent-market-statistics",
+            "evidence": {"batch_id": "b1", "observed_at": "1", "provider": "Tdx", "source_at": null},
+            "price_band_evidence": {"batch_id": "b2", "observed_at": "2", "provider": "Tencent", "source_at": null}
+        })
+    }
+
+    #[test]
+    fn observed_band_requires_listed_and_provider_band() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 18).unwrap();
+        let value = record();
+        assert_eq!(limits_from_observed_fact(&value, "001216", date), Ok((13.84, 16.92)));
+
+        let mut suspended = record();
+        suspended["listing_state"] = json!("not_yet_listed");
+        assert!(limits_from_observed_fact(&suspended, "001216", date).is_err());
+
+        let mut no_band = record();
+        no_band["price_band_source"] = json!(null);
+        assert!(limits_from_observed_fact(&no_band, "001216", date).is_err());
+
+        assert!(limits_from_observed_fact(&value, "001216", date.succ_opt().unwrap()).is_err());
     }
 }
