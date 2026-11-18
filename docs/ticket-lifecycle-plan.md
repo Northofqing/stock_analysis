@@ -5057,3 +5057,29 @@ metrics_complete=true
 仍会打「BR-134 complete account metrics are unavailable」——这是既有收盘行为，
 21:35 收盘估值结算后次日盘中恢复完整；真正的盘中验收点在明日 09:30–15:00：
 预期不再出现该 warn，且深度浮亏持仓进入卖出评估。
+
+## 2026-11-18 傍晚：盘后卖出评估的窗口死锁修复
+
+**死锁两层，第二层是上游 agent 方案没覆盖的**：
+
+1. 窗口早于前提：原 `post-close scan` 挂在 `15:30` 单分钟，而当日收盘 Mark 要等
+   日线落库（实际常在 21:30 之后，17:25 仍是 `paper close 001216 lacks exact
+   price_date=2026-11-18`）。15:30 时 BR-134 指标必然不完整 → `risk_context=None`
+   → 扫描永远拿不到运行资格。
+2. 执行价没有盘后口径：即使窗口挪到 15:35，`ProductionPaperSellReadIo` 仍走
+   `broker::execution_quote` 的 5s 实时新鲜度门；收盘后只有 15:00 的旧报价，
+   扫描会以 `stale` 失败。**只挪窗口不修这一层，仍然零卖出。**
+
+**修复（`4850ca4b9`）**：
+
+- 新 `ClosePaperSellReadIo`：成交价取当日收盘 Mark（要求 `price_date == today`），
+  价带仍校验（authority 优先、op67 观察价带兜底）；`observed_at` 归一到当日 15:00。
+  仅 `PaperScanPhase::PostClose` 使用；盘中仍走 5s 实时门。
+- `main.rs`：15:30 块只留 `evening_review`；盘后卖出改为 15:35 起轮询，
+  条件 = 交易日 + 绑定存在 + 未暂停 + BR-134 上下文就绪 + 收盘 Mark 就绪；
+  扫描成功（含零触发）才记当日完成，未就绪只 debug，不刷 warn。
+- 回归测试 `post_close_scan_waits_for_closing_marks_not_1530_window`：
+  断言 15:30 块内不再出现 `PostClose`，且新调度标记存在。
+
+**状态**：17:56 部署 pid 69298，17:58:07 startup ok；日线未落库前收盘 Mark 仍在重试，
+新扫描按设计静默等待。今晚 Mark 写入后会以收盘价评估六只深度浮亏持仓。
