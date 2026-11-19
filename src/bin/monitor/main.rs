@@ -16306,10 +16306,15 @@ async fn intraday_multi_timeframe_loop() {
         let mut lines = Vec::new();
         let mut evaluated = 0_usize;
         let mut failed = 0_usize;
+        let mut zero_hit = 0_usize;
         for code in &codes {
             match stock_analysis::pipeline::multi_timeframe_assessment(code).await {
                 Ok(Some(assessment)) => {
                     evaluated += 1;
+                    if assessment.hit_count == 0 {
+                        zero_hit += 1;
+                        continue;
+                    }
                     let signals = assessment
                         .signals
                         .iter()
@@ -16358,7 +16363,7 @@ async fn intraday_multi_timeframe_loop() {
         // 2026-11-19：区分“没有分钟数据/全失败”和“评估成功但无信号”。
         // 原实现两者都只留 marker，验收侧无法判断槽位到底跑没跑。
         log::info!(
-            "[多周期] slot={slot} 评估完成 evaluated={evaluated} failed={failed} 有信号={}",
+            "[多周期] slot={slot} 评估完成 evaluated={evaluated} failed={failed} 零命中={zero_hit} 有信号={}",
             lines.len()
         );
         if !lines.is_empty() {
