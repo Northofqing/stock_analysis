@@ -5167,3 +5167,12 @@ BR-196 钉死的 61 描述符/59 活跃清单。
 - 销账：未成交提案次日失效有实据——`ticket_event` 近 7 日 `entry_expired` 17 条
   （含 11-19）；定向监控“涨停强度确认/不可成交”旧文案在 `main.rs`/`push_templates.rs`
   已无匹配（grep 0），不再列为欠账。
+
+## 2026-11-19 晚：买入策略只读台账
+
+VolumeSurge/Momentum 买入此前“在跑但无度量”。新增
+`scripts/paper_buy_strategy_audit.py`（`ee993552b`）：从 `paper_trades`
+（Filled 买入、virtual_reason ∈ VolumeSurge/Momentum）按成交日收盘计算
+T+1/T+3/T+5 前向收益与胜率，输出标注零成本毛值；只读，不改交易行为。
+11-19 的 6 笔买入因为 11-19 日线未入库、尚无前向收盘，台账显示 0 笔；
+11-20 收盘后开始积累，样本 <30 不判结论（与批 9 口径一致）。
