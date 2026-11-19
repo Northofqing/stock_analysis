@@ -5143,3 +5143,16 @@ BR-196 钉死的 61 描述符/59 活跃清单。
 
 > 2026-11-19 外部审查（3 红 / 若干黄）的逐条落账、修复与待拍板项，见
 > `docs/audit-2026-11-19-external-review.md`。本文件只保留实施流水，不重复结论。
+
+## 2026-11-19 傍晚：6.9 连续验收入口与 B1 诊断
+
+- `scripts/ticket_audit_all.py` 新增 `--with-acceptance`：同一 root/date 串跑
+  6.9 证据审计 + 6.10 文案审计 + ticket 验收，任一 FAIL 即整体 FAIL。
+- 新增 `scripts/ticket_acceptance_streak.py`：按 `stock_daily` 最近 N 个交易日
+  逐日跑验收，台账写 `<root>/data/ticket_acceptance_streak.json`；连续 3 日全 PASS
+  才退出 0。今日实跑：11-18/17/16 均 FAIL（B1、OrderBook 等），记录已落盘，
+  等修复后重跑。
+- B1（news_ai_assessment 自 10-14 零新增）加诊断 `4f1b375d1`：写入成功打
+  `assessment inserted id=…`，命中已有 assessment_id 打
+  `assessment deduped existing id=… (identity collision)`；16:29 部署 pid 47641
+  （startup degraded 仅因盘后 FullMarketRankings 不可用），待下一批候选给出判定。
