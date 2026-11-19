@@ -16329,6 +16329,12 @@ async fn intraday_multi_timeframe_loop() {
             );
             continue;
         }
+        // 2026-11-19：区分“没有分钟数据/全失败”和“评估成功但无信号”。
+        // 原实现两者都只留 marker，验收侧无法判断槽位到底跑没跑。
+        log::info!(
+            "[多周期] slot={slot} 评估完成 evaluated={evaluated} failed={failed} 有信号={}",
+            lines.len()
+        );
         if !lines.is_empty() {
             let text = format!(
                 "【{date_text} {slot} 多周期只读】\n{}\n⚠ 只读，不是买入信号；不构成下单指令。",
@@ -16337,7 +16343,11 @@ async fn intraday_multi_timeframe_loop() {
             if !crate::notify::push_wechat(&text).await {
                 log::warn!("[多周期] 推送失败 slot={slot}，保留槽位供本轮重试");
                 slot_completed = false;
+            } else {
+                log::info!("[多周期] slot={slot} 已投递 {} 条信号", lines.len());
             }
+        } else {
+            log::info!("[多周期] slot={slot} 无共振信号，本槽不投递");
         }
         if slot_completed {
             if let Err(error) = std::fs::create_dir_all(&marker_dir)
