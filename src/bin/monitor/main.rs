@@ -10863,15 +10863,26 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
             // 当日防重入（EVENING_LAST_RUN），成功一次后本块只剩极轻的早退。
             if now.time() >= chrono::NaiveTime::from_hms_opt(15, 35, 0).unwrap() {
                 let today = now.date_naive();
+                // 2026-11-19 实测：≥15:35 轮询时，banner 可能仍带着上一交易日的
+                // 完整估值（11-18 Mark），导致 R5 用隔日账户事实空跑并置防重入。
+                // 要求 account_fact.effective_at 的日期等于今天才执行。
+                let context_is_today = current_banner_for("evening_review")
+                    .and_then(|banner| {
+                        banner
+                            .account_fact
+                            .as_ref()
+                            .map(|fact| fact.effective_at.date_naive() == today)
+                    })
+                    .unwrap_or(false);
                 match risk_context {
-                    Some(risk_context) => {
+                    Some(risk_context) if context_is_today => {
                         if let Err(e) = evening_review(today, risk_context) {
                             log::warn!("[evening_review] 失败: {}", e);
                         }
                         flush_paper_buy_notices().await;
                     }
-                    None => log::debug!(
-                        "[evening_review][BR-134] 等待收盘估值就绪 date={today}"
+                    _ => log::debug!(
+                        "[evening_review][BR-134] 等待当日收盘估值就绪 date={today}"
                     ),
                 }
             }
