@@ -180,7 +180,8 @@ def fmt_pct(value: float | None) -> str:
 def print_report(summary: dict) -> None:
     print(
         f"样本: {summary['samples']} 次触发 / {summary['unique_tickets']} 只票"
-        f"（{summary['first_date']} ~ {summary['last_date']}），入场=触发日收盘"
+        f"（{summary['first_date']} ~ {summary['last_date']}），入场=触发日收盘；"
+        "口径=零成本毛值（未扣佣金/印花税/滑点，不可直接当实盘收益）"
     )
     for split in summary["splits"]:
         label = "前一日量比" if split["field"] == "vr_prev" else "触发日全日量比（含未来信息，仅描述）"

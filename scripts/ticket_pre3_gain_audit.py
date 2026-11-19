@@ -102,6 +102,7 @@ def main() -> int:
         print("没有 entry_triggered 事件")
         return 0
     print(f"触发事件 {len(rows)} 条；可用 {len(rows) - skipped} 条；跳过 {skipped} 条（缺前 3 日/次日数据）")
+    print("口径：零成本毛值（未扣佣金/印花税/滑点），不代表可实现净收益")
     header = f"{'分组':<8}{'n':>4}{'D+1胜率':>9}{'D+1均值':>9}{'D+1中位':>9}{'D+3 n':>7}{'D+3均值':>9}{'D+3中位':>9}"
     print(header)
     for group in ("<=3%", "3~10%", ">10%"):
