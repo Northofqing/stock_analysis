@@ -22067,6 +22067,28 @@ mod tests {
 
     // ---- T-03 持仓建议 ----
 
+    /// 6.10 矩阵：参考语义不得被渲染成可执行指令。先剔除已声明的否定形，
+    /// 再检查剩余的“买入/可买”类词，避免把「非自动买入」误判为违规。
+    fn assert_no_actionable_reference_wording(text: &str) {
+        let mut stripped = text.to_owned();
+        for negated in [
+            "非自动买入",
+            "不是买入信号",
+            "不构成买入信号",
+            "不建议买入",
+            "非下单指令",
+            "未核验成交",
+        ] {
+            stripped = stripped.replace(negated, "");
+        }
+        for forbidden in ["建议买入", "立即买入", "可买", "买入信号", "自动买入"] {
+            assert!(
+                !stripped.contains(forbidden),
+                "正文出现可执行语义 {forbidden}: {text}"
+            );
+        }
+    }
+
     #[test]
     fn t03_holding_plan_full() {
         let s = render_holding_plan(
@@ -22098,6 +22120,7 @@ mod tests {
         assert!(s.contains("· 板块热度转Fade"));
         assert!(s.contains("理由: 放量冲高回落; 主力净流出0.8亿"));
         assert!(s.ends_with("辅助建议, 非下单指令"));
+        assert_no_actionable_reference_wording(&s);
     }
 
     #[test]
@@ -23309,6 +23332,7 @@ mod tests {
         assert!(s.contains("└ 观察池参考区间 10.20–10.45"));
         // 不在观察池/无有效提案的票不出现价位行。
         assert_eq!(s.matches('└').count(), 1);
+        assert_no_actionable_reference_wording(&s);
     }
 
     #[test]
@@ -23754,6 +23778,7 @@ mod tests {
         let s = render_tomorrow_watch("2026-07-05", &items);
         assert!(s.contains("   理由: 板块共振\n   指标: 日线(11-13)：MACD 金叉"));
         assert_eq!(s.matches("指标:").count(), 1);
+        assert_no_actionable_reference_wording(&s);
     }
 
     // ---- R-08 事件日历 ----
@@ -23969,6 +23994,7 @@ mod tests {
         assert!(text.contains(
             "计划: 临时参考 区间 10.25~10.40｜放弃 9.21（2026-08-17 无正式提案，非自动买入）"
         ));
+        assert_no_actionable_reference_wording(&text);
     }
 
     #[test]
