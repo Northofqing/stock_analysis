@@ -100,13 +100,29 @@ fn store_indicators(code: &str, indicators: Indicators) {
     }
 }
 
-/// ATR14：最近 14 个交易日 high−low 的均值（K 线降序，最新在前）。
+/// ATR14：最近 14 个交易日的真实波幅（True Range）均值。
+/// TR = max(high-low, |high-prev_close|, |low-prev_close|)，计入隔夜跳空；
+/// 旧实现只用 high-low，会低估跳空行情（2026-11-19 审查）。K 线按日期降序
+/// （最新在前），这里先归一化排序，避免不同来源顺序差异改变结果。
 fn atr14(data: &[KlineData]) -> Option<f64> {
-    let window = data.iter().take(14).collect::<Vec<_>>();
-    if window.len() < 14 {
+    let mut bars = data.iter().collect::<Vec<_>>();
+    bars.sort_by_key(|bar| std::cmp::Reverse(bar.date));
+    if bars.len() < 15 {
+        // 14 个 TR 需要 14 根当根 + 每根的前收盘，至少 15 根。
         return None;
     }
-    let sum: f64 = window.iter().map(|bar| bar.high - bar.low).sum();
+    let mut sum = 0.0;
+    for index in 0..14 {
+        let bar = bars[index];
+        let prev_close = bars[index + 1].close;
+        let tr = (bar.high - bar.low)
+            .max((bar.high - prev_close).abs())
+            .max((bar.low - prev_close).abs());
+        if !tr.is_finite() || tr < 0.0 {
+            return None;
+        }
+        sum += tr;
+    }
     Some(sum / 14.0)
 }
 
@@ -1149,7 +1165,7 @@ mod tests {
 
     #[test]
     fn atr14_computes_window_mean() {
-        let bars: Vec<KlineData> = (0..14)
+        let bars: Vec<KlineData> = (0..15)
             .map(|_| KlineData {
                 date: chrono::NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
                 open: 10.0,
@@ -1183,10 +1199,60 @@ mod tests {
                 adjust: crate::data_provider::AdjustType::None,
             })
             .collect();
-        // 每根 high-low = 2.0，14 根均值 = 2.0
+        // 每根 TR = max(2, |11-10|, |9-10|) = 2.0，14 根均值 = 2.0
         assert_eq!(atr14(&bars), Some(2.0));
         let short: Vec<KlineData> = bars[..5].to_vec();
         assert_eq!(atr14(&short), None);
+    }
+
+    #[test]
+    fn atr14_includes_overnight_gap_in_true_range() {
+        let mut bars: Vec<KlineData> = (0..15)
+            .map(|index| KlineData {
+                date: chrono::NaiveDate::from_ymd_opt(2026, 8, 1).unwrap()
+                    + chrono::Duration::days(index as i64),
+                open: 10.0,
+                high: 11.0,
+                low: 9.0,
+                close: 10.0,
+                volume: 1000.0,
+                amount: 10000.0,
+                pct_chg: 0.0,
+                intraday_price: None,
+                settled: true,
+                pe_ratio: None,
+                pb_ratio: None,
+                turnover_rate: None,
+                market_cap: None,
+                circulating_cap: None,
+                eps: None,
+                roe: None,
+                revenue_yoy: None,
+                net_profit_yoy: None,
+                gross_margin: None,
+                net_margin: None,
+                sharpe_ratio: None,
+                financials_history: None,
+                valuation_history: None,
+                consensus: None,
+                industry: None,
+                is_limit_up: false,
+                is_limit_down: false,
+                is_suspended: false,
+                adjust: crate::data_provider::AdjustType::None,
+            })
+            .collect();
+        // 倒数第二根收 12（高于次日 high 11），次日 high-low 仅 1.2，
+        // 但向下跳空到 9.8 距前收 12 为 2.2 → 真实 TR=2.2；
+        // 旧口径（只用 high-low）会得 1.2，均值 1.943 而不是 2.014。
+        bars[13].close = 12.0;
+        bars[14].high = 11.0;
+        bars[14].low = 9.8;
+        bars[14].close = 10.0;
+        bars.reverse(); // 降序：最新在前
+        let atr = atr14(&bars).expect("15 根降序日线必须可算 ATR14");
+        let expected = (2.2 + 13.0 * 2.0) / 14.0;
+        assert!((atr - expected).abs() < 1e-9, "atr={atr} expected={expected}");
     }
 
     #[test]

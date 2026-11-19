@@ -10879,8 +10879,17 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
             // 早于自身依赖的 15:35 收盘估值（实际还依赖日线落库，常在 21:30 之后），
             // 每天必然错过（2026-11-18 15:30:16 实据）。改为 15:35 起轮询：
             // 收盘 Mark 与 BR-134 指标都就绪才扫，扫成功（含零触发）才记当日完成。
-            if std::env::var_os(stock_analysis::trading::paper_ledger_runtime::BINDING_ENV)
-                .is_some()
+            // 2026-11-19 审查：盘后以收盘价成交的卖单，会在执行层 `fresh()` 的
+            // 300s 报价时效门被拒（quote observed_at 固定 15:00，真实扫描最早 21:30）。
+            // 在“盘后决策 → 下一交易时段按可成交价执行”的待执行意图合同落地前，
+            // 盘后卖出默认关闭，避免把“全部失败”误记为“无触发已完成”；
+            // 盘中扫描仍正常执行卖出。需要临时启用时显式 PAPER_POST_CLOSE_SELL=1。
+            let post_close_sell_enabled = std::env::var("PAPER_POST_CLOSE_SELL")
+                .map(|value| value == "1")
+                .unwrap_or(false);
+            if post_close_sell_enabled
+                && std::env::var_os(stock_analysis::trading::paper_ledger_runtime::BINDING_ENV)
+                    .is_some()
                 && calendar::is_trading_day(now.date_naive())
                 && now.time() >= chrono::NaiveTime::from_hms_opt(15, 35, 0).unwrap()
             {

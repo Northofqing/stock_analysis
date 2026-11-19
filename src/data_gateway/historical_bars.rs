@@ -949,21 +949,31 @@ async fn finalize_ordinary_batch_async(
     let mut records = batch.records().to_vec();
     let pending = crate::monitor::data_quality::validate_daily_kline_structure(&mut records, &code)
         .map_err(|error| final_admission_error(batch.evidence().provider, error))?;
-    records.sort_by_key(|r| r.date);
-    let ordered = GatewayBatch::Available {
-        records,
+    // 2026-11-19：日线顺序契约统一为「最新在前（降序）」。本地桥按 date DESC 查询后
+    // `.rev()` 返回旧→新（delegate.rs），而 pipeline/data.rs 以 `data[0].date` 判断新鲜度；
+    // 各 provider 顺序不一致会把正常批次误判为 Stale。此处以证据批次为边界归一化，
+    // 内部质检/跳空确认仍用升序副本，不改变校验语义。
+    records.sort_by_key(|r| std::cmp::Reverse(r.date));
+    let canonical = GatewayBatch::Available {
+        records: records.clone(),
         evidence: batch.evidence().clone(),
     };
     if pending.is_empty() {
-        return Ok(batch);
+        return Ok(canonical);
     }
+    let mut ordered_records = records;
+    ordered_records.sort_by_key(|r| r.date);
+    let ordered = GatewayBatch::Available {
+        records: ordered_records,
+        evidence: batch.evidence().clone(),
+    };
     let (start, end) = batch_window(&ordered)?;
     let lifecycle = SecurityLifecycleGateway::new()
         .acquire(&code, start, end)
         .await?;
     tokio::task::spawn_blocking(move || {
         confirm_changes_with_database(&code, &ordered, &lifecycle, None)?;
-        Ok(batch)
+        Ok(canonical)
     })
     .await
     .map_err(|e| {

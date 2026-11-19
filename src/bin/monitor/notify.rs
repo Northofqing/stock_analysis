@@ -4801,12 +4801,51 @@ fn push_via_magiclaw_cli_receipt_blocking(
     if let Some(invocation) = feishu_invocation {
         // Once spawn succeeds, a wait/read failure cannot prove that the child
         // stayed before its message request. Never retry with legacy flags.
-        let child = command
+        let mut child = command
             .spawn()
             .map_err(|error| BlockingCliDeliveryFailure::Rejected {
                 reason_code: "magiclaw_cli_spawn_failed".to_owned(),
                 evidence: error.to_string().into_bytes(),
             })?;
+        // 2026-11-19 审查：外部 CLI 无界等待会占住全局 counted 投递临界区。
+        // 超时必须终止并回收子进程，且按 Uncertain 处理（可能已发出），不得重发。
+        let timeout_secs = std::env::var("MAGICLAW_NOTIFY_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(60);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(BlockingCliDeliveryFailure::Uncertain {
+                        reason_code: "magiclaw_cli_timeout_after_spawn".to_owned(),
+                        evidence: format!(
+                            "invocation_id={} timeout_secs={timeout_secs}",
+                            invocation.invocation_id
+                        )
+                        .into_bytes(),
+                    });
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(BlockingCliDeliveryFailure::Uncertain {
+                        reason_code: "magiclaw_cli_wait_failed_after_spawn".to_owned(),
+                        evidence: format!(
+                            "invocation_id={} error_kind={:?}",
+                            invocation.invocation_id,
+                            error.kind()
+                        )
+                        .into_bytes(),
+                    });
+                }
+            }
+        }
         let output =
             child
                 .wait_with_output()
