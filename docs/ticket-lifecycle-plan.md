@@ -5156,3 +5156,14 @@ BR-196 钉死的 61 描述符/59 活跃清单。
   `assessment inserted id=…`，命中已有 assessment_id 打
   `assessment deduped existing id=… (identity collision)`；16:29 部署 pid 47641
   （startup degraded 仅因盘后 FullMarketRankings 不可用），待下一批候选给出判定。
+
+## 2026-11-19 傍晚：6.10 四模板禁词断言 + 两项销账
+
+- 6.10：`push_templates` 四个模板用例（P01 临时参考 / R-07 日线指标行 /
+  T-03 持仓建议 / 竞价量能观察池行）统一加
+  `assert_no_actionable_reference_wording`：先剔除 `非自动买入/不是买入信号/
+  不建议买入/非下单指令/未核验成交` 等否定形，再拒绝 `建议买入/立即买入/可买/
+  买入信号/自动买入`。四例全部通过。
+- 销账：未成交提案次日失效有实据——`ticket_event` 近 7 日 `entry_expired` 17 条
+  （含 11-19）；定向监控“涨停强度确认/不可成交”旧文案在 `main.rs`/`push_templates.rs`
+  已无匹配（grep 0），不再列为欠账。
