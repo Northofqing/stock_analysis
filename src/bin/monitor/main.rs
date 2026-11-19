@@ -5331,6 +5331,26 @@ where
     }
 }
 
+/// 虚拟买入逐笔提醒（2026-11-19 用户决策）：intraday_monitor/evening_review
+/// 只把成交写入进程内队列，主循环在此统一走 counted 推送。
+async fn flush_paper_buy_notices() {
+    let notices = stock_analysis::decision::intraday_monitor::drain_buy_notices();
+    for notice in notices {
+        let outcome = push_templates::dispatch_paper_buy_counted(
+            chrono::Local::now().date_naive(),
+            &notice.name,
+            &notice.code,
+            notice.quantity,
+            notice.price,
+            &notice.reason,
+        )
+        .await;
+        if !outcome.is_pushed() {
+            log::warn!("[paper_buy] {} 推送未投递: {:?}", notice.code, outcome);
+        }
+    }
+}
+
 fn log_completed_paper_sales(sold: &[PaperSellResult]) {
     for result in sold {
         log::warn!(
@@ -10702,6 +10722,7 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                     Ok(_) => log::debug!("[v16.3] intraday_monitor tick: 0 候选"),
                     Err(e) => log::warn!("[v16.3] intraday_monitor tick 失败: {}", e),
                 }
+                flush_paper_buy_notices().await;
                 // BR-234: 虚拟仓卖出闭环 — 四大铁律 30s tick 评估
                 // (paper_sell 内部含交易时段守卫/T+1 锁仓/当日一票一卖幂等)
                 // v19 review (2026-08-12): 账本实质错误 — 成本为全部历史买入混合摊薄
@@ -10843,6 +10864,7 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                         if let Err(e) = evening_review(today, risk_context) {
                             log::warn!("[evening_review] 失败: {}", e);
                         }
+                        flush_paper_buy_notices().await;
                     }
                     None => log::error!(
                         "[evening_review][BR-134] 缺少最新真实风险上下文，保留当日重试资格"

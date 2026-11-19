@@ -96,6 +96,34 @@ impl Candidate {
 /// intraday_monitor 主入口
 pub struct IntradayMonitor;
 
+/// 2026-11-19 operator 决策「逐个提醒」：虚拟买入成交后写入本进程队列，
+/// 由 monitor 主循环取走做 counted 推送（本模块保持同步，不直接 await）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperBuyNotice {
+    pub name: String,
+    pub code: String,
+    pub quantity: i64,
+    pub price: f64,
+    pub reason: String,
+}
+
+static PAPER_BUY_NOTICES: std::sync::Mutex<Vec<PaperBuyNotice>> = std::sync::Mutex::new(Vec::new());
+
+fn record_buy_notice(notice: PaperBuyNotice) {
+    PAPER_BUY_NOTICES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push(notice);
+}
+
+pub fn drain_buy_notices() -> Vec<PaperBuyNotice> {
+    std::mem::take(
+        &mut *PAPER_BUY_NOTICES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+    )
+}
+
 /// BR-134: the execution quote is the single source for paper limit flags.
 /// Callers must not clear these flags after obtaining a complete quote.
 fn paper_limit_flags(quote: &crate::broker::ExecutionQuote) -> (bool, bool) {
@@ -296,6 +324,13 @@ impl IntradayMonitor {
                         .map_err(|e| format!("update consumed_at: {}", e))?;
                         if outcome.inserted {
                             emitted += 1;
+                            record_buy_notice(PaperBuyNotice {
+                                name: cand.name.clone(),
+                                code: cand.code.clone(),
+                                quantity: i64::from(paper_signal.quantity),
+                                price: paper_signal.price,
+                                reason: signal.source.to_string(),
+                            });
                             log::info!(
                                 "[intraday_monitor] 入候选 {}({}) source={} score={:.1} → 推 paper_trade",
                                 cand.name, cand.code, signal.source, signal.score
@@ -586,6 +621,13 @@ where
                 .map_err(|e| format!("evening update: {}", e))?;
                 if outcome.inserted {
                     emitted += 1;
+                    record_buy_notice(PaperBuyNotice {
+                        name: cand.name.clone(),
+                        code: cand.code.clone(),
+                        quantity: i64::from(paper_signal.quantity),
+                        price: paper_signal.price,
+                        reason: "Momentum".to_string(),
+                    });
                     log::info!(
                         "[evening_review] Momentum 命中 {}({}) → 推 paper_trade",
                         cand.name,
@@ -620,6 +662,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paper_buy_notices_drain_once_per_notice() {
+        drain_buy_notices();
+        record_buy_notice(PaperBuyNotice {
+            name: "TEST_CODE 测试股".into(),
+            code: "TEST_CODE_600001".into(),
+            quantity: 100,
+            price: 10.5,
+            reason: "VolumeSurge".into(),
+        });
+        let drained = drain_buy_notices();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].code, "TEST_CODE_600001");
+        assert!(drain_buy_notices().is_empty(), "drain 必须是取走而不是复制");
+    }
 
     #[test]
     fn paper_intraday_tick_skips_closed_sessions_before_ledger_activation() {

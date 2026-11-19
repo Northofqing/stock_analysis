@@ -7525,6 +7525,93 @@ pub async fn dispatch_paper_sell_counted(
     }
 }
 
+/// 虚拟盘买入成交卡（2026-11-19，operator 决策「逐个提醒」）。
+pub fn render_paper_buy(
+    name: &str,
+    code: &str,
+    quantity: i64,
+    price: f64,
+    reason: &str,
+) -> String {
+    format!(
+        "[虚拟盘买入] {name}({code}) 买入{quantity}股 @{price:.2} | 原因:{reason}"
+    )
+}
+
+pub fn build_paper_buy_counted_binding(
+    business_date: chrono::NaiveDate,
+    code: &str,
+    quantity: i64,
+    price: f64,
+    reason: &str,
+    text: &str,
+) -> Result<crate::durable_delivery_runtime::CountedDeliveryBinding, String> {
+    use sha2::{Digest, Sha256};
+
+    let rendered_sha256 = hex::encode(Sha256::digest(text.as_bytes()));
+    let canonical = serde_json::json!({
+        "schema": "paper-buy-v1",
+        "business_date": business_date.format("%Y-%m-%d").to_string(),
+        "code": code,
+        "quantity": quantity,
+        "price": price,
+        "reason": reason,
+        "rendered_sha256": rendered_sha256,
+    });
+    let canonical_bytes = canonical.to_string().into_bytes();
+    let subject_hash = hex::encode(Sha256::digest(&canonical_bytes));
+    let identity =
+        stock_analysis::data_gateway::instrument_identity::resolve_production_equity(code, None)
+            .and_then(|identity| {
+                identity.require_a_share()?;
+                Ok(identity)
+            })
+            .map_err(|error| format!("虚拟盘买入 证券身份解析失败 code={code}: {error}"))?;
+    crate::durable_delivery_runtime::CountedDeliveryBinding::new(
+        business_date,
+        format!("paper-buy:{business_date}:{code}"),
+        canonical_bytes,
+        crate::durable_delivery_runtime::CountedDeliveryScope::Ticket {
+            instrument: identity.instrument().clone(),
+        },
+        subject_hash,
+        crate::durable_delivery_runtime::CountedDeliveryOrigin::InternalDurable,
+        None,
+        true,
+    )
+    .map_err(|error| format!("虚拟盘买入 counted binding 构造失败 code={code}: {error}"))
+}
+
+/// 逐笔虚拟买入推送（2026-11-19 用户决策：逐个提醒）。
+pub async fn dispatch_paper_buy_counted(
+    business_date: chrono::NaiveDate,
+    name: &str,
+    code: &str,
+    quantity: i64,
+    price: f64,
+    reason: &str,
+) -> crate::notify::PushOutcome {
+    let text = render_paper_buy(name, code, quantity, price, reason);
+    match build_paper_buy_counted_binding(business_date, code, quantity, price, reason, &text)
+        .and_then(|binding| {
+            crate::presentation_registry::acquire_token(
+                "T-10-paper-trade",
+                crate::notify::PushKind::PaperTrade,
+                "paper_trade_dispatcher",
+                "render_paper_trade",
+            )
+            .map(|token| (token, binding))
+        }) {
+        Ok((token, binding)) => {
+            crate::notify::push_counted_with_binding(token, &text, None, binding).await
+        }
+        Err(reason) => {
+            log::error!("[paper_buy][BR-196] counted 准备失败: {reason}");
+            crate::notify::PushOutcome::Denied(reason)
+        }
+    }
+}
+
 /// MU-limit-boards counted dispatch (2026-09-20): 3 个 shape (首板/二板/
 /// 三板+) 合一的 counted 入口 — 原 main.rs 3 处 inline push_presented_v3
 /// 转换。shape→(family, assembler) 映射保持注册名不变 (BR-196 token 按
@@ -20415,6 +20502,15 @@ mod tests_br232_tomorrow_watch_quotes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paper_buy_render_is_per_trade_and_carries_source() {
+        let text = render_paper_buy("中贝通信", "603220", 100, 16.10, "VolumeSurge");
+        assert_eq!(
+            text,
+            "[虚拟盘买入] 中贝通信(603220) 买入100股 @16.10 | 原因:VolumeSurge"
+        );
+    }
 
     #[test]
     fn candidate_prediction_target_is_the_fifth_verified_trading_day() {
