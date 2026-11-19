@@ -914,11 +914,21 @@ pub fn build(
                 Some((shares, cost)) if *shares > 0 => {
                     if *cost > 0.0 {
                         // D1：动作与 I-04 HoldingPlan 同口径（09:25 早于 09:45 计划）。
+                        // T+1 口径也统一：当日买入的股数不可卖，锁仓比例按
+                        // build_card 同一来源（trade_ledger::bought_quantities_on）计算。
+                        let locked = crate::monitor::trade_ledger::bought_quantities_on(
+                            &mut conn, as_of,
+                        )
+                        .ok()
+                        .and_then(|map| map.get(&row.code).copied())
+                        .unwrap_or(0)
+                        .min(*shares);
+                        let fully_locked = *shares > 0 && locked >= *shares;
                         let (intent, pnl) =
                             crate::decision::holding_plan::position_intent(
                                 auction_price,
                                 *cost,
-                                false,
+                                fully_locked,
                             );
                         format!(
                             "持仓：已有 {shares} 股，成本 {cost:.2}，浮盈亏 {pnl:+.2}%｜动作：{}",
