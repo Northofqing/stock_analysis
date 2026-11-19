@@ -5083,3 +5083,30 @@ metrics_complete=true
 
 **状态**：17:56 部署 pid 69298，17:58:07 startup ok；日线未落库前收盘 Mark 仍在重试，
 新扫描按设计静默等待。今晚 Mark 写入后会以收盘价评估六只深度浮亏持仓。
+
+## 2026-11-19 早盘：卖出侧首次真实成交 + 买入生产者实测存在
+
+**修复链闭环（`d492dd90a`，09:33 部署 pid 67927 / 55,923,968）**：
+
+- 09:31–09:33 旧二进制仍在 `paper evidence unavailable: … trading_fact_contract_not_delivered`
+  （执行前独立价权 `ExecutionPriceQualification::acquire` 仍只查 authority）。
+- 补 op67 观察价带兜底后，09:38–09:43 六只持仓全部按 ATR 动态止损虚拟卖出
+  （BR-234，account_mode=Frozen、data_mode=Degraded/Full 均放行）：
+  001216 100@14.98、002131 1000@3.77、002421 2000@2.78、600396 1000@9.04、
+  600703 500@8.80、600667 600@12.26；`paper_trades` ids 2593–2597/2605 全 Filled，
+  `paper_sell_v1` 飞书推送 6 条 Pushed（stdout audit）。
+  这是 2026-09-24 之后第一批真实虚拟卖出。
+
+**同时推翻「买入侧无生产者」**：
+
+- 09:42–09:43 `intraday_monitor` 从 `pushed_stocks` 消费 VolumeSurge 候选，
+  写 V2 账本 `pushed-stock-buy-v1` Executed（`paper_trades` 2598–2604）：
+  603220/002955/603887/000815/603985/002197 各 100 股，000889 NotFilled。
+  该路径此前被同一个执行价权缺口挡住，op67 兜底后恢复；早前“无生产者”的结论
+  只对 legacy `paper_engine` 成立，V2 侧生产者一直在，只是从未获准成交。
+- 缺口：买入成交没有对应推送（`PushKind` 无 PaperBuy，只有 PaperSell counted），
+  用户只能从账本/候选看到。是否加「虚拟买入」批量提醒需拍板（6 笔逐条太吵）。
+
+**仍失败**：09:25 OrderBook `provider=Tencent 服务端内部错误`（连续第 4 个交易日）；
+NewsAI 09:15/09:20 `scope=EquityAndPublic` 但 `equity=0`——`news_items` 今日 312 条
+全部有 code，候选分类侧却拿不到权益条目，B1 另查。
