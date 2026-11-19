@@ -5114,3 +5114,29 @@ B1 复核（11-19 09:00–09:43）：`news_items` 今日 312 条全部有 code�
 仍是 2026-10-14，所有候选都走 `assessment retained for governed delivery recovery`
 （existing=false/true 交替），即“算完只挂恢复队列”。这是 BR-172 governed delivery
 的合同行为，不是候选缺失；要恢复落库需单独处理 recovery 队列，不在本批改动。
+
+## 2026-11-19 午间：7.4 结构性恒死修复 + evening_review 后置 + 买入逐笔提醒
+
+**7.4 恒死（审查发现，实跑复核）**：`assess_entry` 要求 ≥30 根 60min bar，而
+`MINUTE_HISTORY_TRADING_DAYS=5` 只有 20~24 根 → `present=false` 恒成立，10:30/14:00
+两槽永不产出。5 天限制原本是 Sina/Tencent 保留期降级；11-17 改走 TDX 历史后前提消失。
+- `c5ad757f1`：恢复 8 天（32 根 + 当日已完成 ≥1），加算术回归测试
+  `minute_history_days_cover_the_60min_entry_minimum`。
+- 只读探针 `src/bin/multi_timeframe_probe.rs` 实测 600703（12:14）：
+  `present=true hit=0/5 ready=false risks=[60min MACD 未金叉, 15min RSI6=56.3…]`，
+  同代码在 5 天下必然 `present=false`。
+- `dcf4a7d0c`：槽位只推 `hit_count>0`，零命中只记数（`零命中=N`），避免每日 10 条
+  “命中0/5”刷屏。
+
+**evening_review 同类死窗（审查🟡，已修）**：R5 整盘扫原挂 15:30 单分钟，
+BR-134 上下文要等收盘 Mark（实际 21:30 后），每日 15:30:16 报错。
+改为 ≥15:35 轮询 + 依赖 `EVENING_LAST_RUN` 当日防重入；未就绪只 debug。
+（`c5ad757f1`）
+
+**买入逐笔提醒（用户决策：逐个提醒）**：`1cd4512f2` 成交即入队、主循环逐笔走
+counted 通道（`PushKind::PaperTrade`/T-10 token，5 min/票，幂等键
+`paper-buy:{date}:{code}`），文案 `[虚拟盘买入] …`。未新造 PushKind，避免动
+BR-196 钉死的 61 描述符/59 活跃清单。
+
+**部署**：11:30:51 pid 88784（买入提醒）；12:31 生产覆盖 pid 779（7.4 + evening_review，
+55,567,576），12:33:37 startup ok；14:00 槽为 8 天口径首次真实运行。
