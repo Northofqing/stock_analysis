@@ -2239,6 +2239,20 @@ fn append_audited_news_ai_assessment_on_conn(
     let input = NewsAiAssessmentAuditInput::from_core(&request, &assessment)?;
     conn.immediate_transaction::<_, NewsAiAssessmentAuditError, _>(|conn| {
         let receipt = insert_assessment_in_transaction(conn, &input)?;
+        // 2026-11-19：B1 排查——news_ai_assessment 自 10-14 起无新行，但上层日志
+        // 写 existing=false 并进入 retained 分支。这里显式区分“插入”与“命中已有
+        // assessment_id 去重”，明天用日志即可判定是键碰撞还是写入路径未到。
+        if receipt.inserted {
+            log::info!(
+                "[NewsAI][BR-172] assessment inserted id={}",
+                receipt.assessment_id
+            );
+        } else {
+            log::warn!(
+                "[NewsAI][BR-172] assessment deduped existing id={} (identity collision)",
+                receipt.assessment_id
+            );
+        }
         let audited = crate::monitor::news_ai::AuditedNewsAiAssessment::try_from_assessment_audit(
             request,
             assessment,
