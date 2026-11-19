@@ -5107,6 +5107,10 @@ metrics_complete=true
 - 缺口：买入成交没有对应推送（`PushKind` 无 PaperBuy，只有 PaperSell counted），
   用户只能从账本/候选看到。是否加「虚拟买入」批量提醒需拍板（6 笔逐条太吵）。
 
-**仍失败**：09:25 OrderBook `provider=Tencent 服务端内部错误`（连续第 4 个交易日）；
-NewsAI 09:15/09:20 `scope=EquityAndPublic` 但 `equity=0`——`news_items` 今日 312 条
-全部有 code，候选分类侧却拿不到权益条目，B1 另查。
+**仍失败**：09:25 OrderBook `provider=Tencent 服务端内部错误`（连续第 4 个交易日）。
+B1 复核（11-19 09:00–09:43）：`news_items` 今日 312 条全部有 code；09:32 起
+`[NewsAI][BR-172] candidates scope=EquityAndPublic equity=16→26→32→44`，权益候选
+确实出现。真正的堵点是评估结果不落库：`news_ai_assessment`/`delivery_event` 最新
+仍是 2026-10-14，所有候选都走 `assessment retained for governed delivery recovery`
+（existing=false/true 交替），即“算完只挂恢复队列”。这是 BR-172 governed delivery
+的合同行为，不是候选缺失；要恢复落库需单独处理 recovery 队列，不在本批改动。
