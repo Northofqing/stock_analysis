@@ -31,6 +31,11 @@ def main() -> int:
     parser.add_argument("--date", required=True)
     parser.add_argument("--pack", action="append", default=[], help="WP6 包目录，可重复")
     parser.add_argument("--no-report", action="store_true")
+    parser.add_argument(
+        "--with-acceptance",
+        action="store_true",
+        help="同时跑 6.10 文案审计与 ticket 验收（同一 root/date）",
+    )
     args = parser.parse_args()
 
     failed = False
@@ -61,6 +66,35 @@ def main() -> int:
     for pack in packs:
         code, output = run([sys.executable, str(WP6_AUDIT), "--pack", pack])
         print(f"[WP6 证据包] {pack}")
+        print(output)
+        if code != 0:
+            failed = True
+
+    if args.with_acceptance:
+        wording_cmd = [
+            sys.executable,
+            str(REPO / "scripts" / "ticket_push_wording_audit.py"),
+            "--root",
+            args.root,
+            "--date",
+            args.date,
+        ]
+        code, output = run(wording_cmd)
+        print("[6.10 文案审计]")
+        print(output)
+        if code != 0:
+            failed = True
+
+        acceptance_cmd = [
+            sys.executable,
+            str(REPO / "scripts" / "ticket_acceptance_check.py"),
+            "--root",
+            args.root,
+            "--date",
+            args.date,
+        ]
+        code, output = run(acceptance_cmd)
+        print("[ticket 验收]")
         print(output)
         if code != 0:
             failed = True
