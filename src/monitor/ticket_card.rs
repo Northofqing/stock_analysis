@@ -628,6 +628,30 @@ fn compute_volume_price(code: &str, bars: &[Bar]) -> VolumePriceView {
     } else {
         view.tags.push("量价正常");
     }
+    // 2026-11-19：量价背离（只读标记）——价格创 20 日新高，但近 3 日均量
+    // 低于此前 10 日均量的 80%，说明新高由缩量推动。只做展示，不参与触发。
+    if !limit_up && bars.len() >= 21 {
+        let recent = &bars[bars.len() - 21..];
+        let last_close = recent[20].close;
+        let prior_high = recent[..20]
+            .iter()
+            .map(|bar| bar.close)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let vol3 = bars[bars.len() - 3..]
+            .iter()
+            .map(|bar| bar.volume)
+            .sum::<f64>()
+            / 3.0;
+        let vol_prev10 = bars[bars.len() - 13..bars.len() - 3]
+            .iter()
+            .map(|bar| bar.volume)
+            .sum::<f64>()
+            / 10.0;
+        if last_close > prior_high && vol_prev10 > 0.0 && vol3 < vol_prev10 * 0.8 {
+            view.tags.retain(|tag| *tag != "量价正常" && *tag != "缩量上涨");
+            view.tags.push("量价背离（新高缩量）");
+        }
+    }
     view
 }
 
@@ -911,6 +935,24 @@ mod tests {
             pct_chg: Some(0.0),
             volume_ratio: Some(1.0),
         }
+    }
+
+    #[test]
+    fn volume_price_flags_new_high_on_shrinking_volume() {
+        let mut bars: Vec<Bar> = (0..21).map(|_| flat_bar(1000.0)).collect();
+        // 最近两根缩量到 500，最后一根收 10.6（20 日新高）→ 量价背离。
+        bars[19].volume = 500.0;
+        bars[20] = Bar {
+            date: "2026-11-19".to_owned(),
+            high: 10.7,
+            low: 10.0,
+            close: 10.6,
+            volume: 500.0,
+            pct_chg: Some(1.0),
+            volume_ratio: Some(0.5),
+        };
+        let view = compute_volume_price("600000", &bars);
+        assert_eq!(view.tags, vec!["量价背离（新高缩量）"]);
     }
 
     #[test]
