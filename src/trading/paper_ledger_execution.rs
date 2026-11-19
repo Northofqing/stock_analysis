@@ -26,9 +26,24 @@ pub struct ExecutionPriceQualification {
 }
 impl ExecutionPriceQualification {
     pub fn acquire(code: &str, effective_on: NaiveDate) -> Result<Self, LedgerError> {
-        let band =
-            crate::data_provider::limit_status::qualified_price_band_for_code(code, effective_on)
-                .map_err(|error| LedgerError::EvidenceUnavailable(error.to_string()))?;
+        let band = match crate::data_provider::limit_status::qualified_price_band_for_code(
+            code,
+            effective_on,
+        ) {
+            Ok(band) => band,
+            Err(
+                crate::data_provider::limit_status::LimitPriceError::QualifiedFactsUnavailable {
+                    reason_code,
+                    ..
+                },
+            ) if reason_code == "trading_fact_contract_not_delivered" => {
+                // authority 合同未交付时退回 op67 观察价带；只用于当日价带校验，
+                // 不伪造生命周期/停牌事实（2026-11-18 盘后卖出实据）。
+                crate::broker::observed_qualified_band(code, effective_on)
+                    .map_err(LedgerError::EvidenceUnavailable)?
+            }
+            Err(error) => return Err(LedgerError::EvidenceUnavailable(error.to_string())),
+        };
         Ok(Self {
             code: code.into(),
             effective_on,

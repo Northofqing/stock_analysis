@@ -159,6 +159,39 @@ fn execution_band(
     Ok((down, up))
 }
 
+/// op67 观察价带的可校验版本（供 PaperLedger 执行前独立价权使用）。
+/// authority 合同未交付时它只做当日价带校验，不冒充权威生命周期。
+pub(crate) fn observed_qualified_band(
+    code: &str,
+    trade_date: chrono::NaiveDate,
+) -> Result<crate::data_gateway::QualifiedPriceBand, String> {
+    let mut limits = observed_execution_limits_batch(&[code.to_owned()], trade_date)?;
+    let (down, up) = limits
+        .remove(code)
+        .ok_or_else(|| format!("op67 未返回 {code} 的观察价带"))?;
+    let board = match code {
+        _ if code.starts_with("688") => crate::data_gateway::SecurityBoard::Star,
+        _ if code.starts_with("300") || code.starts_with("301") => {
+            crate::data_gateway::SecurityBoard::ChiNext
+        }
+        _ if code.starts_with('8') || code.starts_with('4') || code.starts_with("92") => {
+            crate::data_gateway::SecurityBoard::Beijing
+        }
+        _ => crate::data_gateway::SecurityBoard::Main,
+    };
+    crate::data_gateway::QualifiedPriceBand::new(
+        board,
+        false,
+        10_000,
+        (down * 1_000_000.0).round() as i64,
+        (up * 1_000_000.0).round() as i64,
+        trade_date,
+        trade_date,
+        "op67-observed",
+    )
+    .map_err(|error| format!("op67 观察价带无效: {error}"))
+}
+
 /// 收盘价执行口径（盘后卖出评估专用）：用当日收盘 Mark 作为成交价，
 /// 不做 5s 实时新鲜度门（收盘后本就没有新报价），只校验价带。
 pub fn closing_execution_quote(
