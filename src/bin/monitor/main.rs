@@ -10857,7 +10857,11 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                 check_snapshot_staleness_and_notify().await;
             }
             // 15:30 整盘扫 (R5) — evening_review 内部有当日防重入 (review fix Issue #7)
-            if now.hour() == 15 && now.minute() == 30 {
+            // R5 盘后整盘扫（evening_review）依赖 BR-134 完整指标，而该指标要等
+            // 当日收盘 Mark（实际 21:30 后）。原挂在 15:30 单分钟，每天必然缺上下文
+            // （2026-11-18 15:30:16 实据）。改为 15:35 起轮询；evening_review 自带
+            // 当日防重入（EVENING_LAST_RUN），成功一次后本块只剩极轻的早退。
+            if now.time() >= chrono::NaiveTime::from_hms_opt(15, 35, 0).unwrap() {
                 let today = now.date_naive();
                 match risk_context {
                     Some(risk_context) => {
@@ -10866,8 +10870,8 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                         }
                         flush_paper_buy_notices().await;
                     }
-                    None => log::error!(
-                        "[evening_review][BR-134] 缺少最新真实风险上下文，保留当日重试资格"
+                    None => log::debug!(
+                        "[evening_review][BR-134] 等待收盘估值就绪 date={today}"
                     ),
                 }
             }

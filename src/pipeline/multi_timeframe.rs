@@ -12,8 +12,10 @@ use crate::strategy::MinuteBar;
 const HISTORY_TRADING_DAYS: usize = 10;
 /// 2026-11-16：Sina/Tencent 的 1min 只保留近几个交易日；对 10 天前的日期请求会
 /// 直接 rejected，导致整只票评估失败（今日 10:30/14:00 两槽 10/10 全失败）。
-/// 只取最近 5 个交易日，并对单日失败降级跳过，历史不足不再拖垮当日信号。
-const MINUTE_HISTORY_TRADING_DAYS: usize = 5;
+/// 2026-11-19：历史分钟已改走 TDX（任意日期 240 条/日），降级前提消失。
+/// `assess_entry` 要求 ≥30 根 60min bar；A股每日 4 根，5 天只有 20~24 根，
+/// 因此该常量必须满足 `days*4 + 当日已完成(≥1) >= 30` → 至少 8 天。
+const MINUTE_HISTORY_TRADING_DAYS: usize = 8;
 
 pub(super) async fn fetch_multi_timeframe_section(code: &str) -> Result<Option<String>, String> {
     let (h1, m15) = fetch_multi_timeframe_bars(code).await?;
@@ -293,6 +295,16 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn minute_history_days_cover_the_60min_entry_minimum() {
+        // A股每个交易日 4 根 60min bar；评估要求 ≥30 根（strategy::assess_entry）。
+        // 取 8 天 = 32 根（含当日已完成 1 根即 33），5 天只有 20~24 根永远不足。
+        assert!(
+            MINUTE_HISTORY_TRADING_DAYS * 4 + 1 >= 30,
+            "MINUTE_HISTORY_TRADING_DAYS={MINUTE_HISTORY_TRADING_DAYS} 不足以产出 30 根 60min"
+        );
     }
 
     #[test]
