@@ -5183,3 +5183,10 @@ T+1/T+3/T+5 前向收益与胜率，输出标注零成本毛值；只读，不�
 且近 3 日均量低于此前 10 日均量 80% 时，输出「量价背离（新高缩量）」并替换
 基础「量价正常/缩量上涨」标签。只做展示，不参与触发、不进证据包；
 `monitor::ticket_card` 5/5（含新增 `volume_price_flags_new_high_on_shrinking_volume`）。
+
+## 2026-11-19 深夜：R-13 价带兜底
+
+R-13（T+1 昨日关注回填）此前逐票 `qualified trading facts unavailable:
+trading_fact_contract_not_delivered` 全跳过。改为：仅当该 reason_code 时退回
+`broker::observed_qualified_band`（本地桥 op67 观察价带，逐票校验、不伪造
+生命周期事实），authority 可用仍优先。`review::watchlist_tracking` 15/15。
