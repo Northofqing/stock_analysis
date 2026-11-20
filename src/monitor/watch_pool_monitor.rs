@@ -66,10 +66,24 @@ pub struct WatchAlert {
     /// 去重用的状态键（in_zone/above/below/abandon/no_plan/...）。
     /// 状态变化时即使未满 30 分钟也应推送。
     pub state_key: String,
+    /// 是否已到涨停价附近（按板块 10cm/20cm/30cm 阈值判定）。
+    /// 涨停当刻不可成交，文案必须说“强度确认”，不能写成买入机会。
+    pub limit_up: bool,
 }
 
 impl WatchAlert {
     pub fn render(&self) -> String {
+        if self.limit_up {
+            let mut text = format!(
+                "{} {} 现价 {:.2}（{:+.2}%）— 涨停强度确认，当前不可成交",
+                self.code, self.name, self.price, self.change_percent
+            );
+            text.push_str(&format!("\n  触发: {}", self.reason));
+            if let Some(note) = &self.plan_note {
+                text.push_str(&format!("\n  提案 {note}"));
+            }
+            return text;
+        }
         let mut text = format!(
             "{} {} 现价 {:.2}（{:+.2}%）— {}",
             self.code, self.name, self.price, self.change_percent, self.reason
@@ -269,6 +283,8 @@ pub async fn scan(
         if reasons.is_empty() {
             continue;
         }
+        let limit_up = quote.change_percent + 0.05
+            >= crate::monitor::ticket_regime::limit_up_pct(&quote.code);
         alerts.push(WatchAlert {
             code: quote.code,
             name: quote.name,
@@ -278,6 +294,7 @@ pub async fn scan(
             volume_price_note: None,
             plan_note: None,
             state_key: "no_plan".to_string(),
+            limit_up,
         });
     }
 
@@ -735,6 +752,7 @@ mod tests {
             volume_price_note: None,
             plan_note: None,
             state_key: "no_plan".to_string(),
+            limit_up: false,
         };
         let text = alert.render();
         assert!(text.contains("600703"));
@@ -753,12 +771,31 @@ mod tests {
             volume_price_note: Some("缩量回调｜5日量比 0.73".to_string()),
             plan_note: Some("区间 10.25~10.85｜低于下沿".to_string()),
             state_key: "below".to_string(),
+            limit_up: false,
         };
         let text = alert.render();
         assert!(text.contains("量价 缩量回调"));
         assert!(text.contains("5日量比 0.73"));
         assert!(text.contains("提案 区间 10.25~10.85"));
         assert!(text.contains("低于下沿"));
+    }
+
+    #[test]
+    fn limit_up_alert_is_strength_not_buy_opportunity() {
+        let alert = WatchAlert {
+            code: "600703".to_string(),
+            name: "三安光电".to_string(),
+            price: 11.00,
+            change_percent: 9.95,
+            reason: "日内 +9.95%".to_string(),
+            volume_price_note: None,
+            plan_note: None,
+            state_key: "limit_up".to_string(),
+            limit_up: true,
+        };
+        let text = alert.render();
+        assert!(text.contains("涨停强度确认，当前不可成交"));
+        assert!(!text.contains("建议买入"));
     }
 
     #[test]
