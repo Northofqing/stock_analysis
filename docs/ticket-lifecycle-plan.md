@@ -5317,3 +5317,13 @@ bootstrap；需在普通终端加载该 plist。
 `outcomes.is_empty() && !skipped.is_empty()` 且当前 <21:40 时返回
 `ExpectedWait{retry_at:21:40}`，日线落库后再跑；21:40 后仍空才按无数据处理。
 
+### 2026-11-20 19:18 R-13 等待逻辑部署
+
+- 首次补丁只处理 `Ok` 分支，19:13 实际仍 `failed`；根因是
+  `check_watchlist_today` 全跳过时返回 `Err`。已补 `Err` 分支
+  （`50175a718`）。
+- 部署：`monitor` 55,795,232 / pid 91930 / 19:18:21 startup；备份
+  `monitor.bak-20261120-1916`。
+- 实测日志：`[R-13] 当日日线未入库（R-13 all 6 watchlist entries skipped
+  (data unavailable)）；等待 21:40 重试`，符合预期。
+
