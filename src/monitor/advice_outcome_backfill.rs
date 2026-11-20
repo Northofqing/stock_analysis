@@ -252,7 +252,13 @@ pub fn backfill_advice_outcomes(
         let partial_t3 = read_change_as_of(db, &row.code, base_date, entry_price, 3, as_of)?;
         if partial_t1.is_some() || partial_t3.is_some() {
             let mut conn = db.get_conn().map_err(|e| e.to_string())?;
-            match apply_partial_outcome(&mut *conn, row.id, entry_price, partial_t1, partial_t3) {
+            match apply_partial_outcome(
+                &mut *conn,
+                row.id,
+                entry_price,
+                partial_t1.map(net_pct),
+                partial_t3.map(net_pct),
+            ) {
                 Ok(()) => report.partial += 1,
                 Err(error) => report
                     .errors
