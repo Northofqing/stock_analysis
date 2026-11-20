@@ -12954,6 +12954,24 @@ async fn dispatch_r13_watchlist_tracking_outcome(
             return crate::review_batch::ReviewTaskOutcome::failed(true, reason);
         }
     };
+    // R-13 依赖“今日日线已入库”。19:00 调度时 stock_daily 还停在昨日，
+    // 所有票都会被 latest bar != checked 跳过；若直接按 NoData 收口，21:35
+    // 日线落库后也不会再跑。这里改成等 21:40 再试一次，而不是当天终结。
+    if outcomes.is_empty() && !skipped.is_empty() {
+        let now = chrono::Local::now();
+        let retry_at = chrono::NaiveTime::from_hms_opt(21, 40, 0)
+            .expect("R-13 retry time must be valid");
+        if now.time() < retry_at {
+            log::info!(
+                "[R-13] 当日日线未入库，{} 只全部跳过；等待 21:40 重试",
+                skipped.len()
+            );
+            return crate::review_batch::ReviewTaskOutcome::ExpectedWait {
+                retry_at,
+                reason: "r13_daily_bars_not_ready".to_string(),
+            };
+        }
+    }
     let text =
         stock_analysis::review::watchlist_tracking::render_watchlist_tracking(&snapshot, &outcomes);
     // BR-192 counted 推送: task binding + InternalDurable 证据入 durable ledger。

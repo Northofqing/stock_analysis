@@ -5309,3 +5309,11 @@ bootstrap；需在普通终端加载该 plist。
   `fiscal_period_source=eastmoney`。
 - ExternalV1 第二 provider 交接仍保留，但不再是 6.6 的唯一路径。
 
+### 2026-11-20 R-13 19:00 空跑修复
+
+19:02 R-13 首次尝试已用 op67 观察价带（6 票），但全部因
+`latest bar 2026-11-19 != checked 2026-11-20` 跳过——当日日线 21:30 后才入库。
+原实现会把“全跳过”按 NoData 收口，21:35 后不再重试。已改为：
+`outcomes.is_empty() && !skipped.is_empty()` 且当前 <21:40 时返回
+`ExpectedWait{retry_at:21:40}`，日线落库后再跑；21:40 后仍空才按无数据处理。
+
