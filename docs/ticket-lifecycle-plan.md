@@ -5190,3 +5190,16 @@ R-13（T+1 昨日关注回填）此前逐票 `qualified trading facts unavailabl
 trading_fact_contract_not_delivered` 全跳过。改为：仅当该 reason_code 时退回
 `broker::observed_qualified_band`（本地桥 op67 观察价带，逐票校验、不伪造
 生命周期事实），authority 可用仍优先。`review::watchlist_tracking` 15/15。
+
+## 2026-11-20 早盘：B1 恢复写入 + 验收只剩 OrderBook
+
+- 09:37:24 `[NewsAI][BR-172] assessment inserted id=9aa8f3ea…`，
+  `news_ai_assessment` 新增 id=1468（target_code=603030，batch=telegraph），
+  自 2026-10-14 以来第一行；`news_ai_assessment_chain` 同步。
+- 同期 `news_ai_global_critical_v1` 已 59,534 行（purpose=global_critical_v2），
+  说明一般新闻走 global-critical 链，只有被指定目标的新闻进 assessment 表；
+  “B1 零落库”不再成立，后续判定看 target_code 行数（今日 1 条）。
+  10-14~11-20 之间的空档成因未定（恢复队列 visited=0 后才开始新评估，需再观察）。
+- 今日验收：仅 `09:25 OrderBook 五档` FAIL（腾讯 internal，第 5 个交易日），
+  其余 PASS/PENDING（B1 在 15:00 前按 PENDING 处理，已有 1 行）。
+- P-02：09:26:17 Final 兜底 `Delivered`（live 仍全缺量比）。
