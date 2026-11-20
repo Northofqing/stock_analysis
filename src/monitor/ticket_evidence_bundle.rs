@@ -393,16 +393,15 @@ pub fn write_bundle(
         bundle.level,
         missing
     );
-    ticket_lifecycle::append_event(
+    ticket_lifecycle::replace_event_by_occurrence(
         conn,
         bundle.ticket_id,
         &bundle.captured_at,
         "evidence_bundle",
-        None,
-        Some(&format!(
+        &format!(
             "evidence:{}:{}:{occurrence:02}",
             bundle.business_date, bundle.code
-        )),
+        ),
         Some(&summary),
     )?;
     Ok((path, sha256))

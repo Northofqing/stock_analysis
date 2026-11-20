@@ -413,6 +413,40 @@ pub fn append_event(
     Ok(())
 }
 
+/// 按 occurrence_identity 替换事件（同一证据包被重算时更新，不追加重复行）。
+pub fn replace_event_by_occurrence(
+    conn: &mut SqliteConnection,
+    ticket_id: i64,
+    event_at: &str,
+    event_kind: &str,
+    occurrence_identity: &str,
+    summary: Option<&str>,
+) -> Result<(), String> {
+    let updated = diesel::sql_query(
+        "UPDATE ticket_event SET ticket_id = ?, event_at = ?, summary = ? \
+         WHERE event_kind = ? AND occurrence_identity = ?",
+    )
+    .bind::<BigInt, _>(ticket_id)
+    .bind::<Text, _>(event_at)
+    .bind::<Nullable<Text>, _>(summary)
+    .bind::<Text, _>(event_kind)
+    .bind::<Text, _>(occurrence_identity)
+    .execute(conn)
+    .map_err(|e| format!("ticket event replace failed (ticket={ticket_id}): {e}"))?;
+    if updated == 0 {
+        append_event(
+            conn,
+            ticket_id,
+            event_at,
+            event_kind,
+            None,
+            Some(occurrence_identity),
+            summary,
+        )?;
+    }
+    Ok(())
+}
+
 /// 同日同票同摘要的事件是否已存在（幂等判重，2026-10-22）。
 ///
 /// 用于持仓差量识别：同一份快照被重复比对时（重启补跑、多轮扫描），

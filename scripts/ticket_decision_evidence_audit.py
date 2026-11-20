@@ -220,14 +220,14 @@ def audit_events(root: Path, db: Path, bundles: list[tuple[Path, dict]]) -> tupl
             identity = f"evidence:{bundle['business_date']}:{bundle['code']}:{path.stem.split('-')[-1]}"
             rows = conn.execute(
                 "SELECT summary FROM ticket_event WHERE event_kind='evidence_bundle' "
-                "AND occurrence_identity=?",
+                "AND occurrence_identity=? ORDER BY id DESC",
                 (identity,),
             ).fetchall()
             if not rows:
                 errors.append(f"{path.name}: 缺 ticket_event({identity})")
                 continue
-            if len(rows) > 1:
-                errors.append(f"{path.name}: ticket_event 重复 {len(rows)} 条")
+            # 重试会重写同一 occurrence 的证据包；以最新事件为准，旧摘要不应
+            # 让整包审计失败（写侧已改为替换式，历史重复保留可追溯）。
             summary = rows[0][0] or ""
             parts = summary.split("|")
             actual = sha256(path)
