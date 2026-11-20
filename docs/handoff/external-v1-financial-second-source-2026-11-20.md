@@ -1,6 +1,8 @@
 # ExternalV1 财务第二来源交接（2026-11-20）
 
-## 目的
+## 状态
+
+2026-11-20 主仓确认：第二来源采用 **Eastmoney**。本文件即对端实现要求。
 
 主仓 6.6 目前只有 Sina 一条财务事实来源（`CompanyFinancialStatements`，
 `provider=Sina`）。需要 ExternalV1 在同一 RPC `FinancialStatements` 下增加
