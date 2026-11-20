@@ -5244,3 +5244,14 @@ bootstrap；需在普通终端加载该 plist。
 “未共振/只读”说明。`MINUTE_HISTORY_TRADING_DAYS=8` 在生产二进制生效，
 外部审查“7.4 数学上恒死”正式闭环；1 只 600703 因
 `acquisition_audit_unavailable`（Tdx 日线审计）失败，属单票降级。
+
+## 2026-11-20 16:19 部署（B2 路由修复 + 证据包替换）
+
+- `monitor` 55,856,968 / pid 62924 / 16:19:25 startup；备份
+  `monitor.bak-20261120-1616`；字节校验 `本地桥 BK 成分失败`、
+  `ticket event replace failed`、`net_of_cost` 各 1。
+- B2 根因：`grpc_source.rs` 对 BK 码硬编码走 ExternalV1，绕开本地桥。
+  已改为本地桥优先、ExternalV1 回退（`50cbd6e02`）。桥侧 grpcurl
+  `BK1588` 已返回 `ADMITTED/provider=Eastmoney/complete=true`；
+  主仓端到端要等下一交易日 15:40 观察池（今日 marker 已写，不重跑）。
+- 证据包事件改为按 occurrence 替换（`5697ec390`），今日 6.9 审计 PASS。
