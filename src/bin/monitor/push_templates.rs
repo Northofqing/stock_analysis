@@ -12946,6 +12946,22 @@ async fn dispatch_r13_watchlist_tracking_outcome(
     {
         Ok(Ok(result)) => result,
         Ok(Err(reason)) => {
+            // check_watchlist_today 在“全部跳过”时返回 Err 而不是空 outcomes，
+            // 同样要等当日日线入库后再试，不能直接终结。
+            if reason.contains("skipped (data unavailable)") {
+                let now = chrono::Local::now();
+                let retry_at = chrono::NaiveTime::from_hms_opt(21, 40, 0)
+                    .expect("R-13 retry time must be valid");
+                if now.time() < retry_at {
+                    log::info!(
+                        "[R-13] 当日日线未入库（{reason}）；等待 21:40 重试"
+                    );
+                    return crate::review_batch::ReviewTaskOutcome::ExpectedWait {
+                        retry_at,
+                        reason: "r13_daily_bars_not_ready".to_string(),
+                    };
+                }
+            }
             log_dispatcher_attempt("R-13", false, 0, &reason);
             return crate::review_batch::ReviewTaskOutcome::failed(true, reason);
         }
