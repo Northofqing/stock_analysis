@@ -21,6 +21,9 @@ from typing import Any
 
 
 def classify(first_line: str) -> str:
+    # 竞价热点量能的首行也含 09:25/竞价，必须先于 auction_0925 判。
+    if "竞价热点量能" in first_line:
+        return "auction_volume"
     if "09:25" in first_line and "竞价" in first_line:
         return "auction_0925"
     # ticket 盘中触发走 Hit::render()，首行是「⚡ 突破确认」；
@@ -74,12 +77,23 @@ def audit_text(text: str, kind: str, expect: str) -> list[str]:
     elif kind == "holding_plan":
         if "非下单指令" not in text:
             errors.append("缺少「非下单指令」")
+        # 四态：参考价、触发/风险、止损。持仓建议与持仓风险是两种模板，
+        # 分别用「成本参考价位/止损线」和「触发:/距止损」覆盖。
+        has_plan = "成本参考价位" in text and "止损线" in text
+        has_risk = "触发:" in text and "距止损" in text
+        if not (has_plan or has_risk):
+            errors.append("缺少参考价/止损或触发/距止损")
     elif kind == "tomorrow_watch":
         if expect == "reference":
             if "参考区间" not in text:
                 errors.append("缺少「参考区间」")
             if "未核验成交" not in text:
                 errors.append("缺少「未核验成交」")
+            # R-07 四态：参考区间 / 触发 / 止损 / 无买入禁词。
+            if "触发" not in text:
+                errors.append("缺少「触发」")
+            if "止损" not in text:
+                errors.append("缺少「止损」")
         for word in ("低吸", "买价", "建议买入", "保证成交"):
             if word in body:
                 errors.append(f"出现「{word}」")
@@ -95,12 +109,26 @@ def audit_text(text: str, kind: str, expect: str) -> list[str]:
     elif kind == "auction_volume":
         if "非下单指令" not in text and "辅助建议" not in text:
             errors.append("缺少「非下单指令/辅助建议」")
+        # 有观察池参考条目时，四态必须同时出现参考区间/触发/放弃。
+        if "观察池参考区间" in text:
+            if "触发" not in text:
+                errors.append("缺少「触发」")
+            if "放弃" not in text:
+                errors.append("缺少「放弃」")
         for word in ("买价", "建议买入", "保证成交"):
             if word in body:
                 errors.append(f"出现「{word}」")
     elif kind == "p01":
         if "样本观察" not in text:
             errors.append("缺少「样本观察」")
+        # 有计划行时，四态必须齐全：区间/突破/放弃；没有计划行则不强制。
+        if "计划:" in text:
+            if "区间" not in text and "参考" not in text:
+                errors.append("计划缺「区间/参考」")
+            if "突破" not in text:
+                errors.append("计划缺「突破」")
+            if "放弃" not in text:
+                errors.append("计划缺「放弃」")
         for word in ("建议买入", "保证成交", "买价"):
             if word in body:
                 errors.append(f"出现「{word}」")
@@ -130,16 +158,42 @@ def main() -> int:
     counts: Counter[str] = Counter()
     failures: list[dict[str, Any]] = []
     files = 0
+    bodies: list[tuple[str, str]] = []
     for path in sorted(directory.glob("*.md")):
+        bodies.append((path.name, path.read_text(encoding="utf-8", errors="replace")))
+    # counted/durable 推送只写审计 JSON（P01/持仓/竞价量能常见），正文在
+    # rendered_content；与 .md 一起审计，避免漏模板。
+    for path in sorted(directory.glob("*.json")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            continue
+        text = payload.get("rendered_content") or ""
+        if text:
+            bodies.append((path.name, text))
+    for name, text in bodies:
         files += 1
-        text = path.read_text(encoding="utf-8", errors="replace")
         first = text.splitlines()[0] if text.splitlines() else ""
         kind = classify(first)
+        if kind == "other":
+            # 持仓建议/持仓风险的首行是 banner（仓位/数据状态），
+            # 模板名在第二行；按正文兜底识别，避免整类漏审。
+            for marker, fallback in (
+                ("🎯 持仓建议", "holding_plan"),
+                ("🚨 持仓风险", "holding_plan"),
+                ("竞价热点量能", "auction_volume"),
+                ("盘前热点", "p01"),
+                ("明日观察池", "tomorrow_watch"),
+                ("明日计划", "tomorrow_plan"),
+            ):
+                if marker in text:
+                    kind = fallback
+                    break
         counts[kind] += 1
         errors = audit_text(text, kind, args.expect)
         if errors:
             failures.append(
-                {"file": path.name, "kind": kind, "errors": errors, "head": first[:120]}
+                {"file": name, "kind": kind, "errors": errors, "head": first[:120]}
             )
 
     result = {
