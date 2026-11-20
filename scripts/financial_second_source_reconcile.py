@@ -18,6 +18,9 @@ import argparse
 import json
 import sys
 import tempfile
+import urllib.parse
+import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 DEFAULT_ROOT = Path("/Users/zhangzhen/.local/share/stock-analysis-runtime")
@@ -27,6 +30,79 @@ REVENUE_KEYS = ("biztotinco", "bizinco")
 NET_PROFIT_KEYS = ("parenetp", "netprofit")
 TOTAL_ASSETS_KEYS = ("totasset",)
 EQUITY_KEYS = ("righaggr", "totequity")
+
+
+EASTMONEY_ENDPOINT = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+
+def fiscal_period(report_date: str) -> str | None:
+    try:
+        month_day = report_date[5:10]
+    except (TypeError, IndexError):
+        return None
+    return {"03-31": "Q1", "06-30": "H1", "09-30": "Q3", "12-31": "FY"}.get(month_day)
+
+
+def fetch_eastmoney(code: str, timeout: float = 10.0) -> dict:
+    """东方财富第二源：营收/归母净利/报告期（单季累计值）。"""
+    params = {
+        "reportName": "RPT_LICO_FN_CPD",
+        "columns": "ALL",
+        "filter": f'(SECURITY_CODE="{code}")',
+        "pageNumber": "1",
+        "pageSize": "5",
+        "sortColumns": "REPORTDATE",
+        "sortTypes": "-1",
+    }
+    url = EASTMONEY_ENDPOINT + "?" + urllib.parse.urlencode(params)
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://data.eastmoney.com/",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        payload = json.loads(response.read().decode("utf8"))
+    if not payload.get("success"):
+        raise RuntimeError(payload.get("message") or "eastmoney query failed")
+    rows = ((payload.get("result") or {}).get("data")) or []
+    if not rows:
+        raise RuntimeError("eastmoney returned no rows")
+    row = rows[0]
+    report_date = (row.get("REPORTDATE") or "")[:10]
+    return {
+        "code": code,
+        "report_date": report_date,
+        "fiscal_period": fiscal_period(report_date),
+        "currency": "CNY",
+        "revenue": row.get("TOTAL_OPERATE_INCOME"),
+        "net_profit": row.get("PARENT_NETPROFIT"),
+        "total_assets": None,
+        "equity": None,
+        "source": "Eastmoney",
+    }
+
+
+def write_eastmoney_second_dir(root: Path, date: str, second_dir: Path) -> int:
+    first_dir = root / "data" / "fundamentals" / date
+    if not first_dir.is_dir():
+        raise RuntimeError(f"第一源目录不存在: {first_dir}")
+    second_dir.mkdir(parents=True, exist_ok=True)
+    written = 0
+    for path in sorted(first_dir.glob("*.json")):
+        code = path.stem
+        try:
+            payload = fetch_eastmoney(code)
+        except Exception as error:
+            print(f"{code} 取数失败: {error}", file=sys.stderr)
+            continue
+        (second_dir / f"{code}.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf8",
+        )
+        written += 1
+    return written
 
 
 def _line_value(kind: dict, keys: tuple[str, ...]) -> float | None:
@@ -45,7 +121,12 @@ def primary_metrics(path: Path) -> dict:
     balance = kinds.get("Balance") or {}
     return {
         "code": str(payload.get("code") or path.stem),
-        "report_date": income.get("announced_on") or balance.get("announced_on"),
+        "report_date": (
+            income.get("report_period")
+            or balance.get("report_period")
+            or income.get("announced_on")
+            or balance.get("announced_on")
+        ),
         "fiscal_period": None,
         "currency": income.get("currency") or balance.get("currency"),
         "revenue": _line_value(income, REVENUE_KEYS),
@@ -99,6 +180,39 @@ def load_second(second_dir: Path) -> dict[str, dict]:
         code = str(payload.get("code") or path.stem)
         out[code] = payload
     return out
+
+
+def apply_fiscal_period(root: Path, date: str, second_dir: Path) -> int:
+    """把第二源的报告期填进第一源缓存（只补 fiscal_period，不改数值）。"""
+    first_dir = root / "data" / "fundamentals" / date
+    if not first_dir.is_dir() or not second_dir.is_dir():
+        return 0
+    updated = 0
+    for path in sorted(first_dir.glob("*.json")):
+        second_path = second_dir / path.name
+        if not second_path.is_file():
+            continue
+        try:
+            primary = json.loads(path.read_text(encoding="utf8"))
+            second = json.loads(second_path.read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            continue
+        period = second.get("fiscal_period")
+        if not period:
+            continue
+        changed = False
+        for kind in (primary.get("kinds") or {}).values():
+            if isinstance(kind, dict) and not kind.get("fiscal_period"):
+                kind["fiscal_period"] = period
+                kind["fiscal_period_source"] = "eastmoney"
+                changed = True
+        if changed:
+            path.write_text(
+                json.dumps(primary, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf8",
+            )
+            updated += 1
+    return updated
 
 
 def run(root: Path, date: str, second_dir: Path) -> tuple[int, dict]:
@@ -216,13 +330,31 @@ def main() -> int:
     parser.add_argument("--date")
     parser.add_argument("--second-dir")
     parser.add_argument("--json-out")
+    parser.add_argument(
+        "--fetch-eastmoney",
+        action="store_true",
+        help="先用 Eastmoney 拉第二源 JSON 到 --second-dir，再对账",
+    )
+    parser.add_argument(
+        "--apply-fiscal-period",
+        action="store_true",
+        help="把第二源 fiscal_period 补进第一源缓存（只补空值）",
+    )
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         return self_test()
     if not args.date or not args.second_dir:
         parser.error("--date 和 --second-dir 必填（或 --self-test）")
-    status, summary = run(Path(args.root).expanduser(), args.date, Path(args.second_dir).expanduser())
+    root = Path(args.root).expanduser()
+    second_dir = Path(args.second_dir).expanduser()
+    if args.fetch_eastmoney:
+        written = write_eastmoney_second_dir(root, args.date, second_dir)
+        print(f"eastmoney second-source written={written} dir={second_dir}")
+    if args.apply_fiscal_period:
+        updated = apply_fiscal_period(root, args.date, second_dir)
+        print(f"fiscal_period filled={updated}")
+    status, summary = run(root, args.date, second_dir)
     text = json.dumps(summary, ensure_ascii=False, indent=2)
     if args.json_out:
         Path(args.json_out).write_text(text + "\n", encoding="utf8")

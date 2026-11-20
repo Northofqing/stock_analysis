@@ -5297,3 +5297,14 @@ bootstrap；需在普通终端加载该 plist。
 - 判定顺序修正：`竞价热点量能` 先于 `09:25 竞价`；持仓用 `🎯 持仓建议`/
   `🚨 持仓风险` 兜底，避免把行情探针失败文案误判成持仓模板。
 
+### 2026-11-20 6.6 本地第二源（Eastmoney）落地
+
+- `financial_second_source_reconcile.py` 新增 `--fetch-eastmoney` 与
+  `--apply-fiscal-period`：直接拉东财 `RPT_LICO_FN_CPD`（营收/归母净利/报告期），
+  与 Sina 缓存逐票对账；只补 `fiscal_period`，不改主源数值。
+- 11-19 缓存实测：86/86 `MATCH`（营收、归母净利相对差 ≤1%），报告期一致；
+  资产负债表两项东财该接口不提供，报告中列为 missing，不伪造。
+- `fiscal_period` 填充在缓存副本上验证：86 只 × 3 张表全部填 `Q3`，
+  `fiscal_period_source=eastmoney`。
+- ExternalV1 第二 provider 交接仍保留，但不再是 6.6 的唯一路径。
+
