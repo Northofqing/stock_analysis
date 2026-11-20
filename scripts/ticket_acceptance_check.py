@@ -112,6 +112,23 @@ def push_bodies(date: str) -> dict[str, list[str]]:
     return grouped
 
 
+def durable_bodies(date: str, marker: str) -> list[str]:
+    """从 durable 投递审计 JSON 里取渲染正文（P-02 这类 counted 推送不写 .md）。"""
+    base = RUNTIME / "data" / "push_log" / date
+    if not base.is_dir():
+        return []
+    bodies: list[str] = []
+    for path in sorted(base.glob("*.json")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            continue
+        text = payload.get("rendered_content") or ""
+        if marker in text:
+            bodies.append(text)
+    return bodies
+
+
 def delivery_presence(push_kind: str, date: str) -> int:
     """durable_delivery 里某类推送当日的决策条数（正文不落库，只能证明投递发生过）。"""
     path = RUNTIME / "data" / "durable_delivery.sqlite3"
@@ -326,6 +343,9 @@ def main() -> int:
                 )
             )
         volume = bodies.get("auction_volume", [])
+        if not volume and log_is_current:
+            # P-02 走 counted/durable 投递，正文在审计 JSON 里，不写 .md。
+            volume = durable_bodies(args.date, "竞价热点量能")
         if volume:
             zone_lines = sum(t.count("└ 观察池参考区间") for t in volume)
             statuses.append(
