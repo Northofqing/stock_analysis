@@ -5227,3 +5227,11 @@ ST 5%、周预算净额、雷标降权）维持现状，只记录，11-23 后一
 - 6.9 选 A：`ticket_acceptance_streak.py` 将外部 provider 失败单列 `EXTERNAL`，
   不打断连续验收；`ticket_acceptance_check.py` 将 7.4 零信号视为正常完成。
   11-20 记录：`EXTERNAL (pass=12 fail=1 external=1 pending=7) RESULT PASS`。
+
+### 6.9 每日自动验收（待用户加载）
+
+已写 LaunchAgent `~/Library/LaunchAgents/com.stockanalysis.ticket-acceptance.plist`
+（每日 21:40 跑最近 3 个交易日）。当前会话被网关限制，不能执行 launchctl
+bootstrap；需在普通终端加载该 plist。
+
+日志：`<运行根>/logs/ticket-acceptance.{stdout,stderr}.log`。
