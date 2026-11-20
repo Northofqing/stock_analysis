@@ -4470,17 +4470,35 @@ impl GrpcSource {
         // 所以 BK 码走 ExternalV1 通道（`GRPC_MARKET_CLIENT_BUNDLE`），
         // `tdx:` 前缀保持走本地桥接，两条路互不干扰。
         if crate::grpc_client::external_v1::is_eastmoney_board_code(board_code) {
-            let q = self
-                .query_external_op(
+            // 2026-11-20：本地桥已能直接取东财 BK 成分（push2 兜底）。
+            // 仍保留 ExternalV1 作为第二跳：本地桥失败时再走 Windows 臂，
+            // 避免桥版本回退或 push2 抖动时整条 B2 直接归零。
+            match self
+                .query_op_with_provider(
                     Operation::BoardConstituents,
-                    serde_json::json!({
-                        "board_code": board_code,
-                        "limit": limit,
-                        "preferred_provider": "Eastmoney",
-                    }),
+                    serde_json::json!({ "board_code": board_code, "limit": limit }),
+                    None,
                 )
-                .await?;
-            return convert::board_constituents(&q);
+                .await
+            {
+                Ok(q) => return convert::board_constituents(&q),
+                Err(local_error) => {
+                    log::warn!(
+                        "本地桥 BK 成分失败 {board_code}: {local_error}，回退 ExternalV1"
+                    );
+                    let q = self
+                        .query_external_op(
+                            Operation::BoardConstituents,
+                            serde_json::json!({
+                                "board_code": board_code,
+                                "limit": limit,
+                                "preferred_provider": "Eastmoney",
+                            }),
+                        )
+                        .await?;
+                    return convert::board_constituents(&q);
+                }
+            }
         }
         let q = self
             .query_op_with_provider(
