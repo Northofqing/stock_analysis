@@ -132,6 +132,35 @@ pub fn check_watchlist_today(
             today,
         ) {
             Ok(band) => band,
+            Err(
+                crate::data_provider::limit_status::LimitPriceError::QualifiedFactsUnavailable {
+                    reason_code,
+                    ref detail,
+                    ..
+                },
+            ) if reason_code == "trading_fact_contract_not_delivered" => {
+                // 2026-11-19：权威 facts 合同未交付时退回本地桥 op67 观察价带，
+                // 与 paper 执行价同一兜底；价带仍逐票校验，不伪造生命周期事实。
+                match crate::broker::observed_qualified_band(&entry.code, today) {
+                    Ok(band) => {
+                        log::info!(
+                            "[R-13] {} {} 使用 op67 观察价带（authority: {detail}）",
+                            entry.code,
+                            entry.name
+                        );
+                        band
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "[R-13] {} {} op67 观察价带不可用: {error}, skip",
+                            entry.code,
+                            entry.name
+                        );
+                        skipped.push(entry.code.clone());
+                        continue;
+                    }
+                }
+            }
             Err(error) => {
                 log::warn!(
                     "[R-13] {} {} qualified trading facts unavailable: {error}, skip",
