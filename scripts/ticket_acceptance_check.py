@@ -431,13 +431,17 @@ def main() -> int:
         multi_push = [
             text for texts in bodies.values() for text in texts if "多周期只读" in text
         ]
+        zero_signal = any(
+            marker in log for marker in ("无共振信号", "有信号=0", "有信号=0，")
+        )
         statuses.append(
             check(
                 "7.4 盘中多周期槽位",
                 True
-                if multi_push
+                if multi_push or (markers and zero_signal)
                 else (None if pending_before("1430") else False),
-                f"marker={[m.name for m in markers]} 日志={slot_logs} 条 投递={len(multi_push)} 条",
+                f"marker={[m.name for m in markers]} 日志={slot_logs} 条 投递={len(multi_push)} 条"
+                + ("（零信号）" if zero_signal and markers else ""),
             )
         )
 
