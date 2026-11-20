@@ -5214,3 +5214,16 @@ trading_fact_contract_not_delivered` 全跳过。改为：仅当该 reason_code 
 4. 6.5 全市场分页 Gate A 不纳入本方案，维持挂起。
 其余 8 项（量比 A 门、MACD 参数、技术退出硬规则、OrderBook 口径、T0Advice、
 ST 5%、周预算净额、雷标降权）维持现状，只记录，11-23 后一起看。
+
+## 2026-11-20 下午：6.6/B2/6.9 按拍板落地
+
+- 6.6 选 A：新增 `docs/handoff/external-v1-financial-second-source-2026-11-20.md`
+  （第二 provider 字段、fiscal_period 派生、验收）；本地对账器
+  `scripts/financial_second_source_reconcile.py`，自检通过，输出 MATCH/DIVERGENT/
+  PERIOD_MISMATCH/MISSING_*，退出码 1 表示非 MATCH。
+- B2 走桥：`stock-analysis-bridge` 的 `BoardConstituents` 对 `BK` 板块增加
+  push2 本地取数兜底（provider=Eastmoney，source=eastmoney-push2-members），
+  失败才回退 TDX；修复观察池“东财板块成分 0 个板块”。
+- 6.9 选 A：`ticket_acceptance_streak.py` 将外部 provider 失败单列 `EXTERNAL`，
+  不打断连续验收；`ticket_acceptance_check.py` 将 7.4 零信号视为正常完成。
+  11-20 记录：`EXTERNAL (pass=12 fail=1 external=1 pending=7) RESULT PASS`。
