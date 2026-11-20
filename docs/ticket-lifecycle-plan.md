@@ -5235,3 +5235,12 @@ ST 5%、周预算净额、雷标降权）维持现状，只记录，11-23 后一
 bootstrap；需在普通终端加载该 plist。
 
 日志：`<运行根>/logs/ticket-acceptance.{stdout,stderr}.log`。
+
+## 2026-11-20 14:00：7.4 首次产出并投递
+
+`[多周期] slot=14:00 评估完成 evaluated=9 failed=1 零命中=3 有信号=6`，
+随后 `已投递 6 条信号`；正文在
+`data/push_log/2026-11-20/140329_*.md`，含 15min RSI / 60min MACD 与
+“未共振/只读”说明。`MINUTE_HISTORY_TRADING_DAYS=8` 在生产二进制生效，
+外部审查“7.4 数学上恒死”正式闭环；1 只 600703 因
+`acquisition_audit_unavailable`（Tdx 日线审计）失败，属单票降级。
