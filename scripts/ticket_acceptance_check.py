@@ -459,7 +459,7 @@ def main() -> int:
         )
 
         members = re.findall(r"东财板块成分 (\d+) 个板块", log)
-        if members and log_is_current:
+        if members and log_is_current and not pending_before("1540"):
             statuses.append(
                 check(
                     "B2 东财板块成分",
