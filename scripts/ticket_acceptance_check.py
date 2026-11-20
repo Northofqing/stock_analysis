@@ -458,6 +458,18 @@ def main() -> int:
             )
         )
 
+        members = re.findall(r"东财板块成分 (\d+) 个板块", log)
+        if members and log_is_current:
+            statuses.append(
+                check(
+                    "B2 东财板块成分",
+                    int(members[-1]) > 0,
+                    f"最近一次观察池成分板块={members[-1]}",
+                )
+            )
+        else:
+            statuses.append(check("B2 东财板块成分", None, "当日日志无观察池成分记录"))
+
         news = conn.execute(
             "SELECT COUNT(*) FROM news_ai_assessment WHERE date(created_at)=? "
             "AND COALESCE(target_code,'')<>''",
