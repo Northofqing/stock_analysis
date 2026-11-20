@@ -4,8 +4,11 @@
 //! 基准, 读 `stock_daily` 的 T+1/T+3/T+5 收盘 + 观察窗 high/low → 算
 //! `change_t1/t3/t5` + `mfe/mae` → 写回表.
 //!
-//! 口径: "假设执行"的建议质量 (推送日收盘 → 后续 N 个交易日), **不是用户真实
-//!       收益**. 停牌日不参与 (`stock_daily.is_suspended = 0`).
+//! 口径: "假设执行"的建议质量 (入场 → 后续 N 个交易日), **不是用户真实收益**.
+//!       入场优先取当日 `paper_trades` 已成交买入的加权价（真实触发价），没有成交
+//!       则退回推送日收盘并在 note 标注 `entry=close_basis`。所有 change/mfe/mae
+//!       扣一次往返成本 `ROUND_TRIP_COST_PCT`（佣金双边 + 卖出印花税），note 标注
+//!       `net_of_cost`。停牌日不参与 (`stock_daily.is_suspended = 0`).
 //!
 //! 数据缺失的处理 (BR-222: 不补 0):
 //!   - 观察窗 (T+5) 还没走完           → 本轮跳过, 下轮再算 (滚动回填)
@@ -28,10 +31,40 @@ use stock_analysis::calendar::verified_next_a_share_trading_day;
 
 /// 单轮扫描上限 (防止一次回填拖太久).
 const BACKFILL_BATCH_LIMIT: i64 = 500;
+/// 扣往返成本后的收益率（百分点）。
+fn net_pct(gross: f64) -> f64 {
+    gross - ROUND_TRIP_COST_PCT
+}
+
+/// 读同一天该票的虚拟盘买入成交加权价（真实触发价）；无成交 → None.
+fn read_paper_entry(db: &DatabaseManager, code: &str, date: &str) -> Result<Option<f64>, String> {
+    #[derive(diesel::QueryableByName)]
+    struct Avg {
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Double>)]
+        price: Option<f64>,
+    }
+    let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+    let row: Option<Avg> = diesel::sql_query(
+        "SELECT SUM(COALESCE(fill_price, price) * quantity) / NULLIF(SUM(quantity), 0) AS price \
+         FROM paper_trades WHERE code = ? AND direction = 'buy' AND status = 'Filled' \
+         AND date(ts) = ?",
+    )
+    .bind::<diesel::sql_types::Text, _>(code)
+    .bind::<diesel::sql_types::Text, _>(date)
+    .get_result(&mut *conn)
+    .optional()
+    .map_err(|e| format!("paper entry query failed: {e}"))?;
+    Ok(row.and_then(|value| value.price).filter(|price| *price > 0.0))
+}
+
 /// 观察窗止于 T+5.
 const HORIZON_DAYS: u32 = 5;
 /// 基准日距今超过这么多自然日仍取不到数据 → 标记作废, 不再重扫.
 const VOID_AFTER_DAYS: i64 = 30;
+/// 往返成本：佣金万三双边 + 卖出印花税万五（不含最低 5 元，百分比口径无法体现）。
+const COMMISSION_RATE: f64 = 0.0003;
+const STAMP_DUTY_RATE: f64 = 0.0005;
+const ROUND_TRIP_COST_PCT: f64 = (COMMISSION_RATE * 2.0 + STAMP_DUTY_RATE) * 100.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct BackfillReport {
@@ -208,13 +241,18 @@ pub fn backfill_advice_outcomes(
             continue;
         };
 
+        // 入场：优先当日虚拟盘已成交买入价（真实触发价），否则退回收盘并在 note 标注。
+        let paper_entry = read_paper_entry(db, &row.code, &row.business_date)?;
+        let entry_price = paper_entry.unwrap_or(base_close);
+        let entry_basis = if paper_entry.is_some() { "paper_fill" } else { "close_basis" };
+
         // 先写已经成熟的 T+1/T+3，不阻塞在 T+5 观察窗上；T+5 走完后再由
         // 下面的完整回填覆盖。outcome_filled_at 保持 NULL，确保下一轮继续扫。
-        let partial_t1 = read_change_as_of(db, &row.code, base_date, base_close, 1, as_of)?;
-        let partial_t3 = read_change_as_of(db, &row.code, base_date, base_close, 3, as_of)?;
+        let partial_t1 = read_change_as_of(db, &row.code, base_date, entry_price, 1, as_of)?;
+        let partial_t3 = read_change_as_of(db, &row.code, base_date, entry_price, 3, as_of)?;
         if partial_t1.is_some() || partial_t3.is_some() {
             let mut conn = db.get_conn().map_err(|e| e.to_string())?;
-            match apply_partial_outcome(&mut *conn, row.id, base_close, partial_t1, partial_t3) {
+            match apply_partial_outcome(&mut *conn, row.id, entry_price, partial_t1, partial_t3) {
                 Ok(()) => report.partial += 1,
                 Err(error) => report
                     .errors
@@ -263,27 +301,31 @@ pub fn backfill_advice_outcomes(
         // 各期收盘: 缺哪期就记 NULL, 不阻碍整行写回。
         let change_t1 = partial_t1;
         let change_t3 = partial_t3;
-        let change_t5 = read_change_as_of(db, &row.code, base_date, base_close, 5, as_of)?;
+        let change_t5 = read_change_as_of(db, &row.code, base_date, entry_price, 5, as_of)?;
+        let net = net_pct;
 
-        let expected_days = HORIZON_DAYS as i64;
-        let note = if traded_days < expected_days {
-            Some(format!(
-                "window_partial: {traded_days}/{expected_days} trading days with data"
-            ))
-        } else {
-            None
-        };
+        let note = format!(
+            "entry={entry_basis};net_of_cost={ROUND_TRIP_COST_PCT:.2}%{}",
+            if traded_days < HORIZON_DAYS as i64 {
+                format!(
+                    ";window_partial: {traded_days}/{} trading days with data",
+                    HORIZON_DAYS
+                )
+            } else {
+                String::new()
+            }
+        );
 
         let filled = FilledOutcome {
-            expected_price: base_close,
-            change_t1,
-            change_t3,
-            change_t5,
-            mfe: pct_from(base_close, hi),
-            mae: pct_from(base_close, lo),
+            expected_price: entry_price,
+            change_t1: change_t1.map(net),
+            change_t3: change_t3.map(net),
+            change_t5: change_t5.map(net),
+            mfe: net(pct_from(entry_price, hi)),
+            mae: net(pct_from(entry_price, lo)),
         };
         let mut conn = db.get_conn().map_err(|e| e.to_string())?;
-        match apply_outcome(&mut *conn, row.id, &filled, note.as_deref()) {
+        match apply_outcome(&mut *conn, row.id, &filled, Some(&note)) {
             Ok(()) => report.filled += 1,
             Err(error) => {
                 report
@@ -294,4 +336,20 @@ pub fn backfill_advice_outcomes(
     }
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_cost_is_commission_both_sides_plus_sell_stamp() {
+        assert!((ROUND_TRIP_COST_PCT - 0.11).abs() < 1e-9);
+    }
+
+    #[test]
+    fn net_pct_deducts_round_trip_cost() {
+        assert!((net_pct(1.0) - 0.89).abs() < 1e-9);
+        assert!((net_pct(-3.0) + 3.11).abs() < 1e-9);
+    }
 }

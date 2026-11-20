@@ -5203,3 +5203,14 @@ trading_fact_contract_not_delivered` 全跳过。改为：仅当该 reason_code 
 - 今日验收：仅 `09:25 OrderBook 五档` FAIL（腾讯 internal，第 5 个交易日），
   其余 PASS/PENDING（B1 在 15:00 前按 PENDING 处理，已有 1 行）。
 - P-02：09:26:17 Final 兜底 `Delivered`（live 仍全缺量比）。
+
+## 2026-11-20 用户拍板（按助手建议）
+
+1. 统计口径走 A：入场优先当日虚拟盘已成交买入加权价（`paper_trades` 真实触发价），
+   无成交退回推送日收盘并在 note 标 `entry=close_basis`；change_t1/t3/t5、MFE/MAE
+   统一扣往返成本 0.11%（佣金万三双边 + 卖出印花税万五，不含最低 5 元，不含滑点）。
+2. 买入策略预注册等批 9 结论（11-23）后再起算，避免污染实验。
+3. activation 11-23 样本外结论后再重发。
+4. 6.5 全市场分页 Gate A 不纳入本方案，维持挂起。
+其余 8 项（量比 A 门、MACD 参数、技术退出硬规则、OrderBook 口径、T0Advice、
+ST 5%、周预算净额、雷标降权）维持现状，只记录，11-23 后一起看。
