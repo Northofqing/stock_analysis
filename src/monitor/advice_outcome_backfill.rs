@@ -241,8 +241,13 @@ pub fn backfill_advice_outcomes(
             continue;
         };
 
-        // 入场：优先当日虚拟盘已成交买入价（真实触发价），否则退回收盘并在 note 标注。
-        let paper_entry = read_paper_entry(db, &row.code, &row.business_date)?;
+        // 入场：只有买入型建议（EntryProposal）才用当日虚拟盘成交价；
+        // 持仓/做T 建议衡量的是推送后的价格变化，仍以推送日收盘为基准。
+        let paper_entry = if row.push_kind == "EntryProposal" {
+            read_paper_entry(db, &row.code, &row.business_date)?
+        } else {
+            None
+        };
         let entry_price = paper_entry.unwrap_or(base_close);
         let entry_basis = if paper_entry.is_some() { "paper_fill" } else { "close_basis" };
 
