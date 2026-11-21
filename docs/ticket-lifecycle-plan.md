@@ -5327,3 +5327,10 @@ bootstrap；需在普通终端加载该 plist。
 - 实测日志：`[R-13] 当日日线未入库（R-13 all 6 watchlist entries skipped
   (data unavailable)）；等待 21:40 重试`，符合预期。
 
+### 2026-11-20 6.6 生产缓存正式 apply
+
+- `data/fundamentals/2026-11-20`：101 只，东财第二源 101/101 `MATCH`
+  （四项指标全部 ≤1%），`fiscal_period` 已写入生产缓存（101/101 三张表齐全）。
+- 第二源快照与对账报告：`~/.hermes/cache/scratch/em_second_20261120/`、
+  `em_recon_20261120.json`；主源数值未改，只补报告期与来源标记。
+
