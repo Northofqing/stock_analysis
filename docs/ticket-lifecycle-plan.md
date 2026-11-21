@@ -5334,3 +5334,11 @@ bootstrap；需在普通终端加载该 plist。
 - 第二源快照与对账报告：`~/.hermes/cache/scratch/em_second_20261120/`、
   `em_recon_20261120.json`；主源数值未改，只补报告期与来源标记。
 
+### 2026-11-20 B2 端到端验证（探针）
+
+`board_constituents_probe --board BK1588 --limit 5` 走主仓
+`bridge_for("BoardConstituents")` → 本地桥，返回 `可用, 5 条`
+（`600289/002929/000889/300310/603206`，kind=Concept，
+batch=`0c69d654…`）。同路径即观察池 15:40 调用；因此 B2 不是“只能等明天”，
+主仓路由已实证可用。明天观察池日志应出现 `东财板块成分 N>0`。
+
