@@ -5364,3 +5364,10 @@ batch=`0c69d654…`）。同路径即观察池 15:40 调用；因此 B2 不是�
   日志 `consensus no_coverage cached 6h`；测试 2/2。
 - 针对的是 35,863 次/日的重复轮询，不是单次重试风暴；批量拆分的合同变更不做。
 
+### 2026-11-22 13:39 部署（Consensus 负缓存）
+
+- `monitor` 55,858,936 / pid 76438 / 13:38:58 startup；备份
+  `monitor.bak-20261122-1335`；`consensus no_coverage cached 6h`、
+  `r13_daily_bars_not_ready`、`涨停强度确认，当前不可成交` 各 1 次命中。
+- 周末非交易时段重启，无盘中影响；下周一 15:40 观察池日志可复核 B2。
+
