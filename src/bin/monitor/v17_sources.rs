@@ -10,7 +10,7 @@ use crate::notify::{self, PushKind, PushOutcome};
 use chrono::{DateTime, Local};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use stock_analysis::company_financials;
 use stock_analysis::data_provider::consensus;
@@ -1051,6 +1051,21 @@ pub trait EarningsFetcher: Send + Sync {
     async fn fetch_consensus(&self, code: &str) -> anyhow::Result<EvidenceBackedConsensus>;
 }
 
+/// 无覆盖/合同拒绝的票在 6h 内不再重复打上游；否则每轮 earnings+analyst
+/// 轮询都会对同一批票重发，实测一天可放大到数万次。
+const CONSENSUS_TERMINAL_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+fn consensus_no_coverage_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_terminal_consensus_error(message: &str) -> bool {
+    message.contains("no_current_reports")
+        || message.contains("invalid_evidence")
+        || message.contains("source explicitly reports no current institutional consensus")
+}
+
 /// Real fetcher using the existing data providers.
 pub struct RealEarningsFetcher;
 
@@ -1062,9 +1077,38 @@ impl EarningsFetcher for RealEarningsFetcher {
         company_financials::project_income_statements(batch)
     }
     async fn fetch_consensus(&self, code: &str) -> anyhow::Result<EvidenceBackedConsensus> {
-        let batch = stock_analysis::data_gateway::ConsensusDataGateway::new()
+        if let Some(last) = consensus_no_coverage_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(code)
+            .copied()
+        {
+            if last.elapsed() < CONSENSUS_TERMINAL_TTL {
+                return Err(anyhow::anyhow!(
+                    "consensus_no_coverage_cached (code={code}, last_terminal={}s ago)",
+                    last.elapsed().as_secs()
+                ));
+            }
+        }
+        let result = stock_analysis::data_gateway::ConsensusDataGateway::new()
             .fetch(code)
-            .await?;
+            .await;
+        let batch = match result {
+            Ok(batch) => batch,
+            Err(error) => {
+                let message = error.to_string();
+                if is_terminal_consensus_error(&message) {
+                    consensus_no_coverage_cache()
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .insert(code.to_string(), Instant::now());
+                    log::info!(
+                        "[v17_sources][BR-164] consensus no_coverage cached 6h code={code}: {message}"
+                    );
+                }
+                return Err(anyhow::anyhow!(message));
+            }
+        };
         log::info!("[v17_sources][BR-164] admitted consensus batch: {batch}");
         project_consensus_batch(batch)
     }
@@ -2234,5 +2278,26 @@ mod tests {
         // Actual runtime behavior: the function returns None for non-OrderUpdate
         let result = futures::executor::block_on(handle_monitor_event(&alert, &state));
         assert!(result.is_none());
+    }
+}
+
+#[cfg(test)]
+mod consensus_terminal_cache_tests {
+    use super::is_terminal_consensus_error;
+
+    #[test]
+    fn terminal_consensus_errors_are_cached() {
+        assert!(is_terminal_consensus_error("reason_code=no_current_reports"));
+        assert!(is_terminal_consensus_error("reason_code=invalid_evidence"));
+        assert!(is_terminal_consensus_error(
+            "source explicitly reports no current institutional consensus"
+        ));
+    }
+
+    #[test]
+    fn transient_consensus_errors_are_not_cached() {
+        assert!(!is_terminal_consensus_error(
+            "reason_code=external_transport_unavailable retryable=true"
+        ));
     }
 }

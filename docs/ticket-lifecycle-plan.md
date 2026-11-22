@@ -5357,3 +5357,10 @@ batch=`0c69d654…`）。同路径即观察池 15:40 调用；因此 B2 不是�
   待做：对 `no_current_reports`/`invalid_evidence` 加按票负缓存（建议 6h），
   并显式标记 `no_coverage`；批量拆分/部分成功合同变更不在本轮。
 
+### 2026-11-22 Consensus 负缓存
+
+- 主仓逐票调用；`no_current_reports`/`invalid_evidence` 已是
+  `retryable=false`。新增 6h 按票负缓存：终态错误后 6 小时内不再打上游，
+  日志 `consensus no_coverage cached 6h`；测试 2/2。
+- 针对的是 35,863 次/日的重复轮询，不是单次重试风暴；批量拆分的合同变更不做。
+
