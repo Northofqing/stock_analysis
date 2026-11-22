@@ -5342,3 +5342,18 @@ bootstrap；需在普通终端加载该 plist。
 batch=`0c69d654…`）。同路径即观察池 15:40 调用；因此 B2 不是“只能等明天”，
 主仓路由已实证可用。明天观察池日志应出现 `东财板块成分 N>0`。
 
+## 2026-11-22 上游归属更正（Windows 对端核查）
+
+- `127.0.0.1:50052` 是 `client-bundle/connection.json` 的 ExternalV1 端点，
+  `nc` 可连通但没有本机监听进程；本地桥是 `127.0.0.1:18082`（pid 52525）。
+  50052 是 Parallels 端口转发，不是 LocalBridge。
+- 对端 11-16～11-22 累计计数：order_books 1 次、t0_evidence 3 次（探针）、
+  consensus 报障期 0 次。即 6 次 OrderBook 与 4,339 次 T0 失败**从未到达 50052**；
+  主仓日志对应 `GrpcBridge`/`LocalBridgeV1`，归属应是本地桥/TDX/Tencent，
+  此前把这三项归给 Windows 的判断撤回。
+- Consensus：Mac 侧 `ConsensusDataGateway::fetch(code)` 是逐票调用，
+  gRPC 9 已映射为 `invalid_request`（`retryable=false`），不存在“整批原子失败”
+  的 Mac 调用形态；35,863 次是每轮 earnings/analyst 轮询对同一批无覆盖票的重复请求。
+  待做：对 `no_current_reports`/`invalid_evidence` 加按票负缓存（建议 6h），
+  并显式标记 `no_coverage`；批量拆分/部分成功合同变更不在本轮。
+
