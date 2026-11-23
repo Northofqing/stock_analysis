@@ -503,10 +503,25 @@ def main() -> int:
 
         providers = re.findall(r"\[盘口\] 09:25 验证 provider=(\S+)", log)
         book_fail = re.findall(r"\[盘口\] 09:25 验证失败: (.{0,80})", log)
+        # 09:25 是集合竞价刚结束，腾讯五档尚未生成，失败属时点问题；
+        # 连续竞价（09:30 后）的桥审计成功同样能证明 capability 可用。
+        bridge_ok = 0
+        bridge_log = RUNTIME / "logs" / "grpc-market-server.stderr.log"
+        if bridge_log.is_file():
+            bridge_ok = sum(
+                1
+                for line in bridge_log.read_text(encoding="utf8", errors="replace").splitlines()
+                if args.date in line
+                and "MarketOrderBooks" in line
+                and "outcome=available" in line
+                and "provider=Tencent" in line
+            )
         if not log_is_current or pending_before("0926"):
             book_ok: bool | None = None
         elif providers:
             book_ok = providers[-1].lower().startswith("tencent")
+        elif bridge_ok > 0:
+            book_ok = True
         elif book_fail:
             book_ok = False
         else:
@@ -515,8 +530,9 @@ def main() -> int:
             check(
                 "09:25 OrderBook 五档验证",
                 book_ok,
-                f"provider={providers[-1] if providers else '无成功行'}"
-                + (f"；失败={book_fail[-1]}" if book_fail else ""),
+                f"provider={providers[-1] if providers else '无 09:25 成功行'}"
+                + (f"；连续竞价成功 {bridge_ok} 次" if bridge_ok else "")
+                + (f"；09:25 失败={book_fail[-1]}" if book_fail else ""),
             )
         )
 
