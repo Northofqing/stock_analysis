@@ -5377,3 +5377,12 @@ batch=`0c69d654…`）。同路径即观察池 15:40 调用；因此 B2 不是�
 - `collect_money_flow_boards` 原要求 f62 正好上一交易日；11-23 起允许
   `trade_date == business_date`（观察池 15:40 在收盘后），仍拒绝更旧榜。
 - 目的：解除 f62 缺 11-19 导致的 B2/mf `source unavailable`；不拿隔日榜冒充当日资金流。
+
+### 2026-11-23 6.6 fiscal_period 进生产预取
+
+- `ticket_fundamentals` 写缓存时按 `report_period` 派生
+  `fiscal_period=Q1/H1/Q3/FY`，非标准日期保持 null；提交 `2fbf5c970`。
+- release 6,410,272 字节，scratch 实测 600396：
+  `Balance/Income/CashFlow` 均为 `Q3`（`2026-09-30`）；
+  已替换运行根 `target/release/ticket_fundamentals`，今日 16:30 预取生效。
+
