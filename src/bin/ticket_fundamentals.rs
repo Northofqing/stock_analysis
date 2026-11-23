@@ -196,6 +196,17 @@ fn combined_metrics(
     (serde_json::Value::Object(metrics), reasons)
 }
 
+/// 报告期 → 财季标签；只认四个标准报告期，其他保持 null（不猜）。
+fn fiscal_period_from_report_date(report_date: &str) -> Option<&'static str> {
+    match report_date.get(5..10) {
+        Some("03-31") => Some("Q1"),
+        Some("06-30") => Some("H1"),
+        Some("09-30") => Some("Q3"),
+        Some("12-31") => Some("FY"),
+        _ => None,
+    }
+}
+
 fn build_kind_entry(
     mut latest: serde_json::Value,
     records: &[serde_json::Value],
@@ -213,6 +224,7 @@ fn build_kind_entry(
     latest["metric_reasons"] = serde_json::json!(metric_reasons);
     latest["missing_lines"] = serde_json::json!(missing_lines);
     latest["prior_year_period"] = serde_json::json!(prior_year_period);
+    latest["fiscal_period"] = serde_json::json!(fiscal_period_from_report_date(&period));
     latest
 }
 
