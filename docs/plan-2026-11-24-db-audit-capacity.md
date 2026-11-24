@@ -539,3 +539,14 @@ CREATE INDEX idx_news_ai_base_text ON news_ai_base_index(text_revision_hash);
 - 这覆盖“新 fact 会得到与旧全表扫描相同的 has_base 结果”的数据面，
   但尚未调用旧 Rust 函数逐条 replay（旧函数 O(n²)，不实用）。
 
+### 12.20 写路径/其他 append 审计（2026-11-24 16:40）
+
+- global 主表生产写入点只有 `append`（`global_critical.rs:328`）；
+  recovery/supersede 不写该表；base 索引在同一 `immediate_transaction` 内插入；
+- `scripts/global_base_parity.py` 已作为可重复 Gate P1 数据检查；
+- `ticket_event::append_event` 是单行 INSERT，O(1)；
+- `data_acquisition_audit` append 是尾部校验 + 单行 INSERT，O(1)；
+- `paper_ledger::append` 本身是 INSERT+UPDATE，但前置 `load_inner` 会
+  replay 整条事件链；当前 98 条事件，量级可接受，但不是严格 O(1)，
+  事件数增长后需加 checkpoint/缓存。
+
