@@ -371,3 +371,48 @@ CREATE INDEX idx_news_ai_base_text ON news_ai_base_index(text_revision_hash);
 | 部署前再次卡死 | 高 | 当前运行版本仍会 O(n)，下一条 global critical 可能再卡 | 先上扫描预算/禁用开关止血；收盘后部署正式修复 |
 | 审计表容量 | 中 | 7.7M 行启动 207s、磁盘增长，独立于本修复 | 按 P2 热/冷分段推进，不在本次混做 |
 
+### 12.12 实施硬门：parity 零差异
+
+在读路径从旧全表 `has_base` 切到侧表索引之前，必须通过以下门；任一不通过不得切换。
+
+**Gate P1：判定语义 parity**
+
+- 冻结当前 `has_base` 逻辑为测试基准（不改旧函数，测试内复制）；
+- 用现有 65,040 条 global 行构造 fixture，逐条生成 fact/identity；
+- 对每条 fact 同时跑旧逻辑与新索引查询，记录：
+  - duplicate（同 source）
+  - duplicate（同 text revision，跨 item）
+  - legacy snapshot Unknown 错误
+  - absent
+- **零差异**才算通过；任何一条不一致都阻断，不允许“只差几条”。
+- 额外固定用例：同 source 不同 revision、同文本不同 item、跨 purpose、
+  snapshot 缺失、evidence 字段缺失、malformed JSON。
+
+**Gate P2：写路径 parity**
+
+- 四条写路径逐一验证：`append`、recovery、supersede、
+  `frozen_recovery_fact` 回填；
+- 每条路径写入后，主表与侧表键集必须一致；
+- 对账 job 输出 `main_keys == index_keys`，差异为 0；
+- 并发 append 测试：唯一约束只允许一条，另一条显式 duplicate。
+
+**Gate P3：回填一致性**
+
+- 回填可重入；重复跑不产生重复键；
+- 回填行数 = 主表行数；
+- 隔离的脏行有清单和 row id，未处理完不得切换；
+- 双读采用集合级比对，不逐条调用旧全表函数（避免 O(n²)）。
+
+**Gate P4：运行期证据**
+
+- 切换后 shadow 观察至少 1 个交易日：
+  新索引判定与旧逻辑抽样一致；
+- append p99 <100ms、无全表扫描、无 CPU 长时 >80%；
+- 出现任一差异立即切回旧路径并保留现场。
+
+**回滚门**
+
+- 旧表不删、旧函数保留；
+- 配置开关可一键回旧读路径；
+- 侧表可丢弃重建，不影响主表证据链。
+
