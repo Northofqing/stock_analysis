@@ -416,3 +416,36 @@ CREATE INDEX idx_news_ai_base_text ON news_ai_base_index(text_revision_hash);
 - 配置开关可一键回旧读路径；
 - 侧表可丢弃重建，不影响主表证据链。
 
+### 12.13 评审五点落账（2026-11-24）
+
+1. **今日 15:40 前止血已落到代码**
+   - `has_base` 入口增加行数上限：`NEWS_AI_GLOBAL_BASE_SCAN_CAP`，默认 10,000；
+   - 当前表 65,040 行 > 上限，append 直接 fail-closed，不再进入 O(n) 全表校验；
+   - 这是“立即拒绝”而非 5s 超时：比超时更强，代价是 global critical 新闻暂停；
+   - 正式 side table 修复上线后删除该上限。
+
+2. **O(n) guard 推广**
+   - 审计链 append 已核实是 O(1)：`insert_acquisition_audit_query` 只调
+     `validate_data_acquisition_audit_tail`；全链 `validate_data_acquisition_audit_chain`
+     只在 `create_schema` 启动时执行；
+   - `ticket_event::append_event` 是单行 INSERT，O(1)；
+   - `replace_event_by_occurrence` 是 UPDATE，需要确认
+     `(event_kind, occurrence_identity)` 索引，后续补 EXPLAIN；
+   - paper_ledger event 需单独核对 head/seq 是否 O(1)，列入下一轮；
+   - SQL 计数 guard 从 global_critical 推广到上述 append 路径。
+
+3. **immutable trigger 与 supersede**
+   - `news_ai_global_critical_v1` 只有 append：schema 自带
+     no_update/no_delete trigger；生产代码无 UPDATE；supersede 不作用于该表；
+   - 因此 immutable trigger 与现有语义不冲突；
+   - 若未来需要 supersede，只能追加新行并用状态字段引用，不允许 UPDATE 旧行。
+
+4. **迁移后退役旧缓存**
+   - Gate P4 通过后删除 `VALIDATED_GLOBAL_CACHE`，不保留双真相源；
+   - 在退役前先让索引路径接管全部读，缓存只作为回滚期的只读旁路。
+
+5. **对账 job 放读快照事务**
+   - `main_keys == index_keys` 在单个读事务/快照内比较；
+   - 若允许并发 append，容忍“在途一行”差异并记录，不误报；
+   - 差异持续超过一个事务周期才告警，且不自动修复。
+

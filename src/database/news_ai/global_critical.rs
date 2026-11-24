@@ -174,10 +174,46 @@ pub(super) fn has_equity_base(
     }
     Ok(found)
 }
+/// 临时止血：global critical 的 has_base/append 仍是 O(n) 全表校验。
+/// 表超过该行数时直接 fail-closed，避免 65k 行再次把 monitor 自旋死；
+/// 正式修复（side table + 尾链校验）上线后删除本上限。
+const GLOBAL_BASE_SCAN_CAP_DEFAULT: i64 = 10_000;
+
+fn global_base_scan_cap() -> i64 {
+    std::env::var("NEWS_AI_GLOBAL_BASE_SCAN_CAP")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(GLOBAL_BASE_SCAN_CAP_DEFAULT)
+}
+
+fn ensure_global_base_scan_cap(
+    conn: &mut SqliteConnection,
+) -> NewsAiAssessmentAuditResult<()> {
+    let cap = global_base_scan_cap();
+    let count: i64 = diesel::sql_query("SELECT COUNT(*) AS count FROM news_ai_global_critical_v1")
+        .get_result::<CountRow>(conn)
+        .map(|r| r.count)
+        .map_err(NewsAiAssessmentAuditError::from)?;
+    if count > cap {
+        return Err(audit(format!(
+            "global base scan cap exceeded (BR-244 fail-closed): rows={count} cap={cap}; side-table index required"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(QueryableByName)]
+struct CountRow {
+    #[diesel(sql_type = BigInt)]
+    count: i64,
+}
+
 pub(super) fn has_base(
     conn: &mut SqliteConnection,
     fact: &GlobalCriticalFact,
 ) -> NewsAiAssessmentAuditResult<bool> {
+    ensure_global_base_scan_cap(conn)?;
     validate_news_ai_assessment_chain(conn)?;
     // Full old scores are verified independently; no history token is minted.
     critical_strength::validate_scores(conn)?;
