@@ -474,3 +474,35 @@ CREATE INDEX idx_news_ai_base_text ON news_ai_base_index(text_revision_hash);
 - 首次 11:52 部署曾因构建根写成仓库路径、launchd 读 Desktop 被 TCC 卡住，
   已按 12.14 重建修正。
 
+### 12.16 正式修复实现（2026-11-24 下午）
+
+已落代码（提交 `c2eb94bb6`）：
+
+- 新增 `news_ai_global_critical_base_v1`：
+  `assessment_id` 主键，`(provider,item_id,text_revision)` 唯一，
+  `text_revision` 索引；启动时从 `evidence_json.identity.news_base` 回填。
+- `has_base`：
+  - equity legacy 分支保留（约 1.6k 行）；
+  - global 分支改为精确键索引查询，不再遍历 65k 行；
+  - 全链校验仍通过 `validated_rows` 缓存，链头变化才重验。
+- `has_equity_base` 改为 `text_revision` 索引查询，保持“同文本跨来源阻断”。
+- `append`：
+  - 只取链尾行做 O(1) 链接/hash 校验；
+  - 插入 global 行 + 同事务插入 base 索引；
+  - 按 seq 精确回读刚插入行；
+  - 去掉 `before/after` 全表 `rows()+validate_rows()`。
+- 启动新增 `validate_global_chain_on_startup`：全链校验一次 + 索引行数对账。
+
+结构性 parity 证据（生产只读核对）：
+
+- global 行 65,108；`(provider,item,text_revision)` distinct 65,108，
+  唯一约束可安全回填；
+- 临时库回填 65,108/65,108 成功；
+- `EXPLAIN QUERY PLAN` 显示 text_revision 走 covering index，
+  精确键走 autoindex；
+- 单测 `database::news_ai::global_critical` 通过。
+
+仍待：
+- 全量旧/新函数逐条 replay（Gate P1）尚未跑；
+- 切换后 shadow 观察、append p99、启动耗时需生产验证。
+

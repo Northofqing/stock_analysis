@@ -390,11 +390,10 @@ pub(super) fn validate_global_chain_on_startup(
         #[diesel(sql_type = BigInt)]
         count: i64,
     }
-    let base: CountRow = diesel::sql_query(
-        "SELECT COUNT(*) AS count FROM news_ai_global_critical_base_v1",
-    )
-    .get_result(conn)
-    .map_err(NewsAiAssessmentAuditError::from)?;
+    let base: CountRow =
+        diesel::sql_query("SELECT COUNT(*) AS count FROM news_ai_global_critical_base_v1")
+            .get_result(conn)
+            .map_err(NewsAiAssessmentAuditError::from)?;
     if base.count != all.len() as i64 {
         return Err(audit(format!(
             "global base index count mismatch: rows={} index={}",
