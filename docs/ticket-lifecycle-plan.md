@@ -5386,3 +5386,15 @@ batch=`0c69d654…`）。同路径即观察池 15:40 调用；因此 B2 不是�
   `Balance/Income/CashFlow` 均为 `Q3`（`2026-09-30`）；
   已替换运行根 `target/release/ticket_fundamentals`，今日 16:30 预取生效。
 
+## 2026-11-24 09:02 生产恢复：monitor 卡死 21 小时
+
+- 事实：pid 24550（11-23 11:14 启动）在 11-23 15:40 观察池前后卡死，
+  持续 98.5% CPU 约 21 小时；11-24 09:00 检查发现主循环无 09:25 准备，
+  `sample` 栈停在 `BoardDataGateway::memberships_blocking` →
+  `SqliteConnection::transaction_sql`。
+- 影响：11-23 15:40 观察池未落 marker，B2/mf 未验证；11-23 盘后与 11-24
+  早盘任务未按时代谢。
+- 处置：09:00 kickstart，pid 80099，09:02:55 startup 完成；09:25 前恢复。
+- 未决：`memberships_blocking` 内 SQLite 事务为何不返回尚未定位；今日 15:40
+  观察池有再次卡死风险。需要给 L2 概念索引/成员查询加硬超时或独立看门狗。
+
