@@ -530,3 +530,12 @@ CREATE INDEX idx_news_ai_base_text ON news_ai_base_index(text_revision_hash);
   - 账户现金汇总未改（用户只给了成交行，没有账户快照）；
     如需同步可用现金，需提供账户汇总或确认按费率扣减。
 
+### 12.19 Gate P1 数据 parity 通过（2026-11-24 16:3x）
+
+- 新增 `scripts/global_base_parity.py`；
+- 生产只读比对：`PASS parity rows=65298 exact_keys=65298 text_revisions=64467`；
+- 旧的 global 精确 identity 集合、`has_equity_base` 的 text_revision 集合
+  与 side table 完全一致；无 missing/extra；
+- 这覆盖“新 fact 会得到与旧全表扫描相同的 has_base 结果”的数据面，
+  但尚未调用旧 Rust 函数逐条 replay（旧函数 O(n²)，不实用）。
+
