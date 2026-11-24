@@ -312,3 +312,47 @@ CREATE INDEX idx_news_ai_base_text ON news_ai_base_index(text_revision_hash);
 - 本修复解决“卡死”，不解决审计表 7.7M 行的启动/磁盘问题；
 - 两者独立推进：先修 global critical（1–2 天），再做审计热/冷分段（P2）。
 
+### 12.8 评审检查点落地（2026-11-24）
+
+1. **尾部链接校验必须保留**
+   - append 事务内仍执行：取链尾 `ORDER BY seq DESC LIMIT 1`，
+     校验 `previous_hash == 链尾.record_hash`，并重算链尾 hash；
+   - 只去掉全表 `validate_rows`；全量校验移到启动/周期审计任务；
+   - 若链尾缺失或 hash 不符 → fail-closed，不插入。
+
+2. **枚举并维护所有写路径**
+   - 写 `news_ai_global_critical_v1` 的路径：`append`、recovery 写入、
+     supersede、frozen_recovery_fact 回填；
+   - 每条路径在同一事务内维护 `news_ai_base_index`；
+   - 新增对账 job：`side table distinct keys == 主表解析出的 distinct keys`，
+     每日/启动后跑一次，差异即报错，不静默修复。
+
+3. **唯一约束冲突 fail-closed**
+   - 冲突按“重复（duplicate）”显式返回，禁止 `INSERT OR IGNORE`；
+   - 并发下唯一索引是最后防线，冲突不能吞掉；
+   - 错误要带 purpose/provider/item_id，便于审计。
+
+4. **迁移双读门**
+   - 回填 65k 行后、切换读路径前，必须跑：
+     “索引 `has_base` vs 旧全表 `has_base`”逐条一致；
+   - 回填可重入、分批、失败可续；
+   - 双读不一致 → 不切换，保留旧路径。
+
+### 12.9 回归 guard（防第三次复发）
+
+- 新增测试 `append_sql_count_is_independent_of_table_size`：
+  在 1k 行与 100k 行 fixture 上执行同一条 append，
+  统计 SQL 语句数/查询次数，必须恒定（不随表增长）；
+- 新增 `EXPLAIN QUERY PLAN` 断言：`has_base` 两条查询必须走索引，
+  不允许 `SCAN news_ai_global_critical_v1`；
+- 代码审查规则：任何 append/lookup 路径出现
+  `rows()`/`load_rows()`/`validate_rows()` 全表调用，必须说明为何不随表增长，
+  否则拒绝。
+
+### 12.10 系统性教训
+
+10-28 的 `validate_rows` 全表重扫（2.7 万行）与 11-24 的
+`has_base`/`append` 全表校验是同一类 bug：缓存只盖住一条读路径，
+写路径/前置校验绕过缓存。以后新增缓存必须同时覆盖：
+读路径、写前 barrier、写后回读；并用 12.9 的 SQL 计数测试兜底。
+
