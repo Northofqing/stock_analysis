@@ -356,3 +356,18 @@ CREATE INDEX idx_news_ai_base_text ON news_ai_base_index(text_revision_hash);
 写路径/前置校验绕过缓存。以后新增缓存必须同时覆盖：
 读路径、写前 barrier、写后回读；并用 12.9 的 SQL 计数测试兜底。
 
+### 12.11 残余风险清单
+
+| 风险 | 级别 | 说明 | 缓解 |
+|---|---|---|---|
+| 语义不等价 | 高 | 旧 `has_base` 不只查 key：还校验 legacy snapshot、完整 identity、`same_text_revision`，并对“同 source 但 snapshot Unknown”报错；侧表若只存 key 会漏判/误判 | 用同一 `NewsBaseIdentity::from_fact`/`same_text_revision` 生成键；对 65k 行做集合级双读；保留 legacy Unknown 分支 |
+| 写路径漏维护 | 高 | recovery/supersede/frozen_recovery_fact/测试直写主表时未写侧表，索引漂移 | 枚举所有写路径并同事务写；对账 job；代码审查禁止直写主表 |
+| 回填脏数据 | 高 | 老行 evidence 缺字段/无法解析 snapshot，回填时丢弃会改变判定 | 回填失败行隔离并 fail-closed，不静默跳过；记录 row id |
+| 去掉全表校验后的运行期损坏 | 中高 | 尾部校验只保链尾；中间行被篡改/磁盘损坏要等下次启动才发现 | 每日/启动全链校验；immutable trigger；校验失败拒绝服务 |
+| 迁移双读成本 | 中 | 65k 行逐条调用旧全表 `has_base` 可能是 O(n²) | 先一次性构建旧判定集合，再与索引集合比对，不做逐条全表 |
+| 唯一冲突处理 | 中 | `INSERT OR IGNORE` 会静默吞重复 | 显式 duplicate 错误；测试并发写入 |
+| 缓存失效 | 中 | `VALIDATED_GLOBAL_CACHE` 与侧表双写不同步 | append/迁移后按 seq+hash 失效；测试 stale cache |
+| 性能不达标 | 中 | SQLite TEXT 索引在 100k 行下未必 p99<100ms | 1k/100k 压测；必要时存 hash 二进制/缩短键 |
+| 部署前再次卡死 | 高 | 当前运行版本仍会 O(n)，下一条 global critical 可能再卡 | 先上扫描预算/禁用开关止血；收盘后部署正式修复 |
+| 审计表容量 | 中 | 7.7M 行启动 207s、磁盘增长，独立于本修复 | 按 P2 热/冷分段推进，不在本次混做 |
+
