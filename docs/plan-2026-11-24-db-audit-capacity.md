@@ -517,3 +517,16 @@ CREATE INDEX idx_news_ai_base_text ON news_ai_base_index(text_revision_hash);
 - 15:01 后日志不再出现 `global base scan cap exceeded`；
 - 仍需：15:40 观察池/15:55 看护验证、append p99、全量 parity replay。
 
+### 12.18 收盘后验证与用户持仓同步（2026-11-24 15:46）
+
+- 15:41 观察池正常执行并结束：`total=116 opened=6 appended=43`，
+  无卡死；B2 仍 `mf_health=unavailable`，原因是 f62 榜最新 2026-11-20，
+  与 global critical 修复无关。
+- global 表与 base 索引均 65,208 行，部署后新增约 100 条，无 cap 错误。
+- 用户 002131 券商卖出 400@3.99 已同步：
+  - 新 `user_position_snapshot` 15:33，002131=100；
+  - `stock_position` 002131=100；
+  - `trades` 新增 manual sell 400@3.99（09:46:07）。
+  - 账户现金汇总未改（用户只给了成交行，没有账户快照）；
+    如需同步可用现金，需提供账户汇总或确认按费率扣减。
+
