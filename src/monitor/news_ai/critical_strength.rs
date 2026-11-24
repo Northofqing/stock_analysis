@@ -26,6 +26,15 @@ impl NewsBaseIdentity {
             text_revision: identity.content_revision,
         })
     }
+    pub(crate) fn provider(&self) -> &str {
+        &self.provider
+    }
+    pub(crate) fn item_id(&self) -> &str {
+        &self.item_id
+    }
+    pub(crate) fn text_revision(&self) -> &str {
+        &self.text_revision
+    }
     pub fn digest(&self) -> String {
         let mut hash = Sha256::new();
         hash.update(b"BR172_NEWS_BASE_V1\0");

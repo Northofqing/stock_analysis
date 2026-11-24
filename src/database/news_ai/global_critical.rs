@@ -15,6 +15,27 @@ CREATE TABLE IF NOT EXISTS news_ai_global_critical_v1 (
 );
 CREATE TRIGGER IF NOT EXISTS trg_global_critical_no_update BEFORE UPDATE ON news_ai_global_critical_v1 BEGIN SELECT RAISE(ABORT,'immutable global N01'); END;
 CREATE TRIGGER IF NOT EXISTS trg_global_critical_no_delete BEFORE DELETE ON news_ai_global_critical_v1 BEGIN SELECT RAISE(ABORT,'immutable global N01'); END;
+CREATE TABLE IF NOT EXISTS news_ai_global_critical_base_v1 (
+ seq INTEGER PRIMARY KEY AUTOINCREMENT,
+ assessment_id TEXT NOT NULL UNIQUE CHECK(length(assessment_id)=64),
+ provider TEXT NOT NULL,
+ item_id TEXT NOT NULL,
+ text_revision TEXT NOT NULL,
+ UNIQUE(provider,item_id,text_revision)
+);
+CREATE INDEX IF NOT EXISTS idx_global_critical_base_text
+ ON news_ai_global_critical_base_v1(text_revision);
+INSERT INTO news_ai_global_critical_base_v1(assessment_id,provider,item_id,text_revision)
+ SELECT g.assessment_id,
+        json_extract(g.evidence_json,'$.identity.news_base.provider'),
+        json_extract(g.evidence_json,'$.identity.news_base.item_id'),
+        json_extract(g.evidence_json,'$.identity.news_base.text_revision')
+   FROM news_ai_global_critical_v1 g
+  WHERE json_extract(g.evidence_json,'$.identity.news_base.provider') IS NOT NULL
+    AND json_extract(g.evidence_json,'$.identity.news_base.item_id') IS NOT NULL
+    AND json_extract(g.evidence_json,'$.identity.news_base.text_revision') IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM news_ai_global_critical_base_v1 b
+                     WHERE b.assessment_id = g.assessment_id);
 "#;
 const GENESIS: &str = "BR244_GLOBAL_CRITICAL_GENESIS_V1";
 #[derive(QueryableByName)]
@@ -161,61 +182,66 @@ fn cache_appended_global(conn: &mut SqliteConnection, token: &AuditedGlobalCriti
 
 #[cfg(test)]
 fn cache_appended_global(_conn: &mut SqliteConnection, _token: &AuditedGlobalCriticalNews) {}
+fn global_base_text_exists(
+    conn: &mut SqliteConnection,
+    expected: &NewsBaseIdentity,
+) -> NewsAiAssessmentAuditResult<bool> {
+    #[derive(QueryableByName)]
+    struct FoundRow {
+        #[diesel(sql_type = Integer)]
+        found: i32,
+    }
+    let found: Option<FoundRow> = diesel::sql_query(
+        "SELECT 1 AS found FROM news_ai_global_critical_base_v1 \
+         WHERE text_revision = ? LIMIT 1",
+    )
+    .bind::<Text, _>(expected.text_revision())
+    .get_result(conn)
+    .optional()
+    .map_err(NewsAiAssessmentAuditError::from)?;
+    Ok(found.is_some())
+}
+
+fn global_base_exact_exists(
+    conn: &mut SqliteConnection,
+    expected: &NewsBaseIdentity,
+) -> NewsAiAssessmentAuditResult<bool> {
+    #[derive(QueryableByName)]
+    struct FoundRow {
+        #[diesel(sql_type = Integer)]
+        found: i32,
+    }
+    let found: Option<FoundRow> = diesel::sql_query(
+        "SELECT 1 AS found FROM news_ai_global_critical_base_v1 \
+         WHERE provider = ? AND item_id = ? AND text_revision = ? LIMIT 1",
+    )
+    .bind::<Text, _>(expected.provider())
+    .bind::<Text, _>(expected.item_id())
+    .bind::<Text, _>(expected.text_revision())
+    .get_result(conn)
+    .optional()
+    .map_err(NewsAiAssessmentAuditError::from)?;
+    Ok(found.is_some())
+}
+
 pub(super) fn has_equity_base(
     conn: &mut SqliteConnection,
     fact: &AdmittedNewsFact,
 ) -> NewsAiAssessmentAuditResult<bool> {
     let expected = NewsBaseIdentity::from_fact(fact).map_err(|e| audit(e.to_string()))?;
-    let values = validated_rows(conn)?;
-    let mut found = false;
-    for value in values.iter() {
-        let actual = value.news_base().map_err(|e| audit(e.to_string()))?;
-        found |= actual == expected || actual.same_text_revision(&expected);
-    }
-    Ok(found)
-}
-/// 临时止血：global critical 的 has_base/append 仍是 O(n) 全表校验。
-/// 表超过该行数时直接 fail-closed，避免 65k 行再次把 monitor 自旋死；
-/// 正式修复（side table + 尾链校验）上线后删除本上限。
-const GLOBAL_BASE_SCAN_CAP_DEFAULT: i64 = 10_000;
-
-fn global_base_scan_cap() -> i64 {
-    std::env::var("NEWS_AI_GLOBAL_BASE_SCAN_CAP")
-        .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(GLOBAL_BASE_SCAN_CAP_DEFAULT)
-}
-
-fn ensure_global_base_scan_cap(
-    conn: &mut SqliteConnection,
-) -> NewsAiAssessmentAuditResult<()> {
-    let cap = global_base_scan_cap();
-    let count: i64 = diesel::sql_query("SELECT COUNT(*) AS count FROM news_ai_global_critical_v1")
-        .get_result::<CountRow>(conn)
-        .map(|r| r.count)
-        .map_err(NewsAiAssessmentAuditError::from)?;
-    if count > cap {
-        return Err(audit(format!(
-            "global base scan cap exceeded (BR-244 fail-closed): rows={count} cap={cap}; side-table index required"
-        )));
-    }
-    Ok(())
-}
-
-#[derive(QueryableByName)]
-struct CountRow {
-    #[diesel(sql_type = BigInt)]
-    count: i64,
+    // 旧实现遍历全部 global 行；side table 用 text_revision 索引，保持
+    // “同文本跨来源保守阻断”的语义。
+    global_base_text_exists(conn, &expected)
 }
 
 pub(super) fn has_base(
     conn: &mut SqliteConnection,
     fact: &GlobalCriticalFact,
 ) -> NewsAiAssessmentAuditResult<bool> {
-    ensure_global_base_scan_cap(conn)?;
+    // 全链只在链头变化时校验一次并缓存；不遍历 global 行做 base 比较。
+    let _ = validated_rows(conn)?;
+    // 保留 equity 评估的 legacy 语义；这部分只有 1.6k 行，不是卡死源。
     validate_news_ai_assessment_chain(conn)?;
-    // Full old scores are verified independently; no history token is minted.
     critical_strength::validate_scores(conn)?;
     let expected = fact.news_base();
     let provider = source_provider_tag(fact.provider())?;
@@ -230,8 +256,6 @@ pub(super) fn has_base(
                         "global matching source legacy snapshot Unknown, not ExactAbsent",
                     ));
                 }
-                // A validated unrelated legacy key supplies no text fact. This is
-                // current-key/retained-text absence, never whole-history absence.
                 continue;
             }
         };
@@ -241,41 +265,146 @@ pub(super) fn has_base(
             return Err(audit("global cross-purpose legacy source changed"));
         }
         let actual = NewsBaseIdentity::from_fact(&source).map_err(|e| audit(e.to_string()))?;
-        // Identical text across purposes is conservative even across source items.
         found |= actual == expected || actual.same_text_revision(&expected);
     }
-    for value in validated_rows(conn)?.iter() {
-        let actual = value.news_base().map_err(|e| audit(e.to_string()))?;
-        // Same-purpose key keeps provider+item+revision, never profile/version.
-        found |= actual == expected;
-    }
+    // global 同 purpose 只比完整 identity；side table 精确键 O(1)。
+    found |= global_base_exact_exists(conn, &expected)?;
     Ok(found)
 }
+
+fn validate_tail_row(r: &Row) -> NewsAiAssessmentAuditResult<()> {
+    let value: GlobalCriticalEvidence =
+        serde_json::from_str(&r.evidence_json).map_err(|e| audit(e.to_string()))?;
+    if value.assessment_id() != r.assessment_id
+        || value.canonical().map_err(|e| audit(e.to_string()))? != r.evidence_json.as_bytes()
+        || value.digest().map_err(|e| audit(e.to_string()))? != r.evidence_sha256
+        || chain_hash(
+            r.seq,
+            &r.assessment_id,
+            &r.evidence_json,
+            &r.evidence_sha256,
+            &r.previous_hash,
+        ) != r.record_hash
+    {
+        return Err(audit("global immutable tail changed"));
+    }
+    Ok(())
+}
+
 pub(super) fn append(
     conn: &mut SqliteConnection,
     result: GlobalCriticalModelResult,
 ) -> NewsAiAssessmentAuditResult<AuditedGlobalCriticalNews> {
     let appended = conn.immediate_transaction::<_, NewsAiAssessmentAuditError, _>(|conn| {
-        let evidence=result.evidence;let fact=evidence.fact().map_err(|e|audit(e.to_string()))?;
-        if has_base(conn,&fact)? { return Err(audit("global source appeared after pre-call barrier; no capability")); }
-        let before=rows(conn)?;validate_rows(&before)?;
-        let seq=before.last().map_or(Ok(1i64),|r|r.seq.checked_add(1).ok_or_else(||audit("global sequence overflow")))?;
-        let previous=before.last().map_or(GENESIS,|r|r.record_hash.as_str());
-        let id=evidence.assessment_id();let body=String::from_utf8(evidence.canonical().map_err(|e|audit(e.to_string()))?).map_err(|e|audit(e.to_string()))?;
-        let digest=evidence.digest().map_err(|e|audit(e.to_string()))?;let record=chain_hash(seq,&id,&body,&digest,previous);
-        diesel::sql_query("INSERT INTO news_ai_global_critical_v1(seq,assessment_id,evidence_json,evidence_sha256,previous_hash,record_hash) VALUES(?,?,?,?,?,?)")
-            .bind::<BigInt,_>(seq).bind::<Text,_>(&id).bind::<Text,_>(&body).bind::<Text,_>(&digest).bind::<Text,_>(previous).bind::<Text,_>(&record).execute(conn)?;
-        let after=rows(conn)?;validate_rows(&after)?;
-        let actual=after.last().ok_or_else(||audit("global immutable exact readback absent"))?;
-        if after.len()!=before.len()+1 || actual.seq!=seq || actual.assessment_id!=id || actual.evidence_json!=body || actual.evidence_sha256!=digest || actual.previous_hash!=previous || actual.record_hash!=record { return Err(audit("global exact full readback differs")); }
+        let evidence = result.evidence;
+        let fact = evidence.fact().map_err(|e| audit(e.to_string()))?;
+        if has_base(conn, &fact)? {
+            return Err(audit(
+                "global source appeared after pre-call barrier; no capability",
+            ));
+        }
+        let tail: Option<Row> = diesel::sql_query(
+            "SELECT seq,assessment_id,evidence_json,evidence_sha256,previous_hash,record_hash \
+             FROM news_ai_global_critical_v1 ORDER BY seq DESC LIMIT 1",
+        )
+        .get_result(conn)
+        .optional()
+        .map_err(NewsAiAssessmentAuditError::from)?;
+        if let Some(ref r) = tail {
+            validate_tail_row(r)?;
+        }
+        let seq = tail
+            .as_ref()
+            .map_or(Ok(1i64), |r| r.seq.checked_add(1).ok_or_else(|| audit("global sequence overflow")))?;
+        let previous = tail.as_ref().map_or(GENESIS, |r| r.record_hash.as_str());
+        let id = evidence.assessment_id();
+        let body = String::from_utf8(
+            evidence.canonical().map_err(|e| audit(e.to_string()))?,
+        )
+        .map_err(|e| audit(e.to_string()))?;
+        let digest = evidence.digest().map_err(|e| audit(e.to_string()))?;
+        let record = chain_hash(seq, &id, &body, &digest, previous);
+        diesel::sql_query(
+            "INSERT INTO news_ai_global_critical_v1(seq,assessment_id,evidence_json,evidence_sha256,previous_hash,record_hash) \
+             VALUES(?,?,?,?,?,?)",
+        )
+        .bind::<BigInt, _>(seq)
+        .bind::<Text, _>(&id)
+        .bind::<Text, _>(&body)
+        .bind::<Text, _>(&digest)
+        .bind::<Text, _>(previous)
+        .bind::<Text, _>(&record)
+        .execute(conn)?;
+
+        let actual: Row = diesel::sql_query(
+            "SELECT seq,assessment_id,evidence_json,evidence_sha256,previous_hash,record_hash \
+             FROM news_ai_global_critical_v1 WHERE seq = ?",
+        )
+        .bind::<BigInt, _>(seq)
+        .get_result(conn)
+        .map_err(NewsAiAssessmentAuditError::from)?;
+        validate_tail_row(&actual)?;
+        if actual.seq != seq
+            || actual.assessment_id != id
+            || actual.evidence_json != body
+            || actual.evidence_sha256 != digest
+            || actual.previous_hash != previous
+            || actual.record_hash != record
+        {
+            return Err(audit("global exact row readback differs"));
+        }
+
+        let base = fact.news_base();
+        let inserted = diesel::sql_query(
+            "INSERT INTO news_ai_global_critical_base_v1(assessment_id,provider,item_id,text_revision) \
+             VALUES(?,?,?,?)",
+        )
+        .bind::<Text, _>(&id)
+        .bind::<Text, _>(base.provider())
+        .bind::<Text, _>(base.item_id())
+        .bind::<Text, _>(base.text_revision())
+        .execute(conn)
+        .map_err(|e| audit(format!("global base index insert failed: {e}")))?;
+        if inserted != 1 {
+            return Err(audit("global base index insert affected != 1 row"));
+        }
+
         // Diesel only returns this token after the real transaction COMMIT succeeds.
-        AuditedGlobalCriticalNews::mint(evidence,&actual.evidence_sha256).map_err(|e|audit(e.to_string()))
+        AuditedGlobalCriticalNews::mint(evidence, &actual.evidence_sha256)
+            .map_err(|e| audit(e.to_string()))
     });
     if let Ok(token) = &appended {
         cache_appended_global(conn, token);
     }
     appended
 }
+
+/// 启动时做一次全链校验；append 不再调用全表 validate_rows。
+pub(super) fn validate_global_chain_on_startup(
+    conn: &mut SqliteConnection,
+) -> NewsAiAssessmentAuditResult<()> {
+    // 全链校验一次并写入缓存；后续 has_base 命中缓存。
+    let all = validated_rows(conn)?;
+    #[derive(QueryableByName)]
+    struct CountRow {
+        #[diesel(sql_type = BigInt)]
+        count: i64,
+    }
+    let base: CountRow = diesel::sql_query(
+        "SELECT COUNT(*) AS count FROM news_ai_global_critical_base_v1",
+    )
+    .get_result(conn)
+    .map_err(NewsAiAssessmentAuditError::from)?;
+    if base.count != all.len() as i64 {
+        return Err(audit(format!(
+            "global base index count mismatch: rows={} index={}",
+            all.len(),
+            base.count
+        )));
+    }
+    Ok(())
+}
+
 impl DatabaseManager {
     pub fn has_audited_global_news_base(
         &self,

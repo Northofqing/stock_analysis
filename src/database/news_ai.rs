@@ -1934,6 +1934,8 @@ pub(super) fn create_schema(conn: &mut SqliteConnection) -> Result<(), String> {
         .map_err(|error| format!("BR244 score schema: {error}"))?;
     conn.batch_execute(global_critical::SCHEMA)
         .map_err(|e| format!("global N01 immutable schema: {e}"))?;
+    global_critical::validate_global_chain_on_startup(conn)
+        .map_err(|error| error.to_string())?;
     validate_news_ai_assessment_chain(conn).map_err(|error| error.to_string())?;
     validate_news_ai_delivery_audit(conn)
         .map(|_| ())
