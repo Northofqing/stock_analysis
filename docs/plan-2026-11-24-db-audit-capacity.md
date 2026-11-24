@@ -197,3 +197,24 @@ P3（审计独立库/服务）只在 P1/P2 观测后仍不满足 SLO 时立项�
 - 若次日仍卡死：用 capture 现场判断自旋 vs 锁等待，再决定 P1b/P2；
 - 同库热/冷分表（30 天热窗）作为下一步，仍需副本演练后再切。
 
+## 11. 根因更正（2026-11-24 10:54 capture）
+
+此前把卡死归因于 `memberships_blocking`/SQLite 写锁，是**基于过滤后的浅栈误判**。
+完整 sample（`data/hang_captures/20261124-105412/monitor.sample.txt`）显示：
+
+- 最热线程是 `tokio-rt-worker`（3324/3324 samples）：
+  `append_audited_global_critical_news` → `has_base` →
+  `validate_news_ai_assessment_chain` / `critical_strength::validate_scores` /
+  `load_rows` → 对每行 `load_frozen_recovery_fact` + `news_base()` 解析。
+- `append` 内还再次 `rows()` + `validate_rows()` 全表回读。
+- 表内约 6.5 万行，单条 global critical 新闻 append 变成 O(n) 全表校验，
+  98% CPU 自旋；与 SQLite 锁/board membership 无关。
+
+因此：
+- 4–6 小时 P1（L2 缓存 + board_member 批量）**不解决这个卡死**；
+- 审计分库/分段也不是当前首因；
+- 需要先修 `has_base`/`append` 的全表验证路径：
+  side table `(source_provider, source_item_id, text_revision_hash, assessment_id)`
+  + 唯一索引；append 同事务维护；`has_base` 按键查询；迁移回填 65k 行；
+  保留单行精确回读，去掉全表 `rows()+validate_rows()`；加单次 append 预算。
+
