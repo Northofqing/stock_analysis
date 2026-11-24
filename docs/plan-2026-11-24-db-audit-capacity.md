@@ -506,3 +506,14 @@ CREATE INDEX idx_news_ai_base_text ON news_ai_base_index(text_revision_hash);
 - 全量旧/新函数逐条 replay（Gate P1）尚未跑；
 - 切换后 shadow 观察、append p99、启动耗时需生产验证。
 
+### 12.17 正式修复部署结果（2026-11-24 15:01）
+
+- 二进制 55,957,280 bytes；备份 `monitor.bak-20261124-150144`；
+- 新进程 pid 37258，startup 完成 144 秒（core_database_bind 137 秒，
+  比止血版多约 8 秒，来自 global 全链启动校验）；
+- 启动后 `news_ai_global_critical_base_v1` 与主表均为 65,113 行，
+  `MAX(seq)=65,113`；15:01 后新增 5 条 global 行，
+  证明 side table + append 已恢复写入，且无 cap 错误；
+- 15:01 后日志不再出现 `global base scan cap exceeded`；
+- 仍需：15:40 观察池/15:55 看护验证、append p99、全量 parity replay。
+
