@@ -218,3 +218,97 @@ P3（审计独立库/服务）只在 P1/P2 观测后仍不满足 SLO 时立项�
   + 唯一索引；append 同事务维护；`has_base` 按键查询；迁移回填 65k 行；
   保留单行精确回读，去掉全表 `rows()+validate_rows()`；加单次 append 预算。
 
+## 12. global critical 卡死的完全修复方案
+
+### 12.1 目标
+
+把单条 `append_audited_global_critical_news` 从 O(n) 全表校验改为
+O(log n) 索引查询 + O(1) 尾部校验；保留现有证据语义：
+
+- 同一 source（provider + item_id）不得重复写入；
+- 同一文本 revision 跨 purpose 也不得重复；
+- 审计/证据链仍可全量验证；
+- 写入后仍做精确单行回读；
+- 任一步失败 → 本次 append fail-closed。
+
+### 12.2 数据模型
+
+新增 side table（名字可定）：
+
+```sql
+CREATE TABLE news_ai_base_index (
+    purpose TEXT NOT NULL,              -- equity / global_critical
+    source_provider TEXT NOT NULL,
+    source_item_id TEXT NOT NULL,
+    text_revision_hash TEXT NOT NULL,   -- NewsBaseIdentity 的文本 revision 哈希
+    assessment_id TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (...),
+    UNIQUE(purpose, source_provider, source_item_id),
+    UNIQUE(text_revision_hash, assessment_id)
+);
+CREATE INDEX idx_news_ai_base_text ON news_ai_base_index(text_revision_hash);
+```
+
+- `has_base` 改为两条索引查询：
+  1. `SELECT 1 FROM news_ai_base_index WHERE purpose=? AND source_provider=? AND source_item_id=?`
+  2. `SELECT 1 FROM news_ai_base_index WHERE text_revision_hash=?`
+- 不再 `load_rows`、不再逐行 `load_frozen_recovery_fact`、不再逐行 `news_base()`。
+
+### 12.3 append 事务
+
+在现有 `immediate_transaction` 内：
+
+1. 校验 fact/identity；
+2. 索引查重（上面两条）；
+3. 取尾行（`ORDER BY seq DESC LIMIT 1`）校验 `previous_hash`/尾 hash；
+4. 插入 `news_ai_global_critical_v1`；
+5. 同事务插入 `news_ai_base_index`（唯一约束兜底并发）；
+6. 按 `seq` 回读刚插入行，逐字段精确比较；
+7. COMMIT 后才 mint token。
+
+去掉每次 append 的 `validate_news_ai_assessment_chain`、`critical_strength::validate_scores`、
+`rows()`/`validate_rows()` 全表调用；全链校验只在启动和显式审计任务执行。
+
+### 12.4 迁移与回填
+
+- schema migration 创建侧表 + 唯一索引；
+- 一次性回填 6.5 万行 global + 现有 equity assessment：
+  - 分批 1000 行，解析 evidence/recovery fact，写入侧表；
+  - 每批校验计数/哈希，失败可重入；
+  - 回填完成后记录 `migration_version`；
+- 回填期间写路径 dual-write（旧表 + 侧表），读路径先用旧逻辑；
+- 回填完成并双读比对后，切换 `has_base` 到索引路径；
+- 回滚：保留旧表，关闭索引读开关即可回旧逻辑；侧表可重建。
+
+### 12.5 启动校验
+
+- 启动时仍做 global critical 全链校验（6.5 万行，秒级到分钟级）；
+- 侧表一致性校验：行数、唯一键、抽样 1000 条与 evidence 对账；
+- 不一致 → fail-closed，不进入服务。
+
+### 12.6 测试与验收
+
+单元/回归：
+- 同 source 重复 append → 拒绝；
+- 同文本不同 item / 跨 purpose → 拒绝；
+- 文本 revision 变化 → 允许但索引更新；
+- 并发 append → 唯一约束只允许一条；
+- 尾 hash 被篡改 → 拒绝；
+- 迁移回填幂等，重复跑不重复插；
+- 旧路径与新路径对同一批 fixture 的判定完全一致。
+
+性能：
+- 10 万行 fixture 下 append p99 <100ms；
+- `has_base` 不出现全表扫描（EXPLAIN QUERY PLAN 断言走索引）；
+- 1000 次连续 append 无 CPU 尖峰。
+
+生产验收：
+- 观察 3 个交易日，global critical append 无 >1s；
+- monitor CPU 不再因 news 写入长时间 >80%；
+- 审计链全量校验仍通过。
+
+### 12.7 与数据库容量方案的关系
+
+- 本修复解决“卡死”，不解决审计表 7.7M 行的启动/磁盘问题；
+- 两者独立推进：先修 global critical（1–2 天），再做审计热/冷分段（P2）。
+
