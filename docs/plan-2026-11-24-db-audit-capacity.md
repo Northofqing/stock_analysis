@@ -449,3 +449,16 @@ CREATE INDEX idx_news_ai_base_text ON news_ai_base_index(text_revision_hash);
    - 若允许并发 append，容忍“在途一行”差异并记录，不误报；
    - 差异持续超过一个事务周期才告警，且不自动修复。
 
+### 12.14 部署教训：构建根必须指向运行根
+
+- `production_root()` 使用编译期 `CARGO_MANIFEST_DIR`（可被
+  `STOCK_ANALYSIS_BUILD_PRODUCTION_ROOT` 覆盖），不是进程 cwd；
+- 在仓库目录直接构建的 monitor 会把生产根写成 `~/Desktop/Quant/stock_analysis`；
+  launchd 进程读取 `~/Desktop/.../config/selection/selection_activation.v1.json`
+  时被 macOS TCC 挡住（`open` 长时间不返回，CPU 0%），表现为启动卡死；
+- 正确做法：构建时设置
+  `STOCK_ANALYSIS_BUILD_PRODUCTION_ROOT=/Users/zhangzhen/.local/share/stock-analysis-runtime`，
+  或在运行根内构建；
+- 部署前用 `strings target/release/monitor | grep selection_activation` 确认路径；
+- 本次 11:52 首次部署即因该问题卡在 `activation_gate::evaluate...`，已重建修正。
+
