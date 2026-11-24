@@ -597,6 +597,158 @@ fn validate_audit_chain_paged(
     })
 }
 
+#[derive(QueryableByName)]
+struct CheckpointRow {
+    #[diesel(sql_type = BigInt)]
+    audit_id: i64,
+    #[diesel(sql_type = Text)]
+    record_hash: String,
+    #[diesel(sql_type = BigInt)]
+    audit_count: i64,
+}
+
+fn load_audit_validation_checkpoint(
+    conn: &mut SqliteConnection,
+) -> diesel::QueryResult<Option<CheckpointRow>> {
+    diesel::sql_query(
+        "SELECT audit_id, record_hash, audit_count \
+         FROM data_acquisition_audit_validation_checkpoint WHERE singleton = 1",
+    )
+    .get_result(conn)
+    .optional()
+}
+
+fn write_audit_validation_checkpoint(
+    conn: &mut SqliteConnection,
+    audit_id: i64,
+    record_hash: &str,
+    audit_count: i64,
+) -> diesel::QueryResult<()> {
+    diesel::sql_query(
+        "INSERT INTO data_acquisition_audit_validation_checkpoint
+            (singleton,audit_id,record_hash,audit_count)
+         VALUES(1,?,?,?)
+         ON CONFLICT(singleton) DO UPDATE SET
+            audit_id=excluded.audit_id,
+            record_hash=excluded.record_hash,
+            audit_count=excluded.audit_count,
+            created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    )
+    .bind::<BigInt, _>(audit_id)
+    .bind::<Text, _>(record_hash)
+    .bind::<BigInt, _>(audit_count)
+    .execute(conn)?;
+    Ok(())
+}
+
+fn validate_audit_chain_from_checkpoint(
+    conn: &mut SqliteConnection,
+    checkpoint: &CheckpointRow,
+) -> diesel::QueryResult<String> {
+    let audit_count = diesel::sql_query("SELECT COUNT(*) AS count FROM data_acquisition_audit")
+        .get_result::<AuditRowCount>(conn)?
+        .count;
+    let chain_count =
+        diesel::sql_query("SELECT COUNT(*) AS count FROM data_acquisition_audit_chain")
+            .get_result::<AuditRowCount>(conn)?
+            .count;
+    if audit_count != chain_count || audit_count < checkpoint.audit_count {
+        return Err(audit_error(format!(
+            "BR-159 acquisition audit checkpoint count mismatch: audit_rows={audit_count}, chain_rows={chain_count}, checkpoint={}",
+            checkpoint.audit_count
+        )));
+    }
+    // Verify the checkpoint row itself against its own chain link before trusting it.
+    let checkpoint_audit: PersistedAcquisitionAudit = diesel::sql_query(
+        "SELECT id, schema_version, capability, provider, source, request_hash,
+                source_at, observed_at, batch_id, outcome, request_count,
+                accepted_count, rejected_count, reason_code, retryable, created_at
+         FROM data_acquisition_audit WHERE id = ?",
+    )
+    .bind::<BigInt, _>(checkpoint.audit_id)
+    .get_result(conn)
+    .map_err(|error| audit_error(format!("BR-159 checkpoint audit row missing: {error}")))?;
+    let checkpoint_chain: AuditChainRow = diesel::sql_query(
+        "SELECT acquisition_audit_id, previous_hash, record_hash
+         FROM data_acquisition_audit_chain WHERE acquisition_audit_id = ?",
+    )
+    .bind::<BigInt, _>(checkpoint.audit_id)
+    .get_result(conn)
+    .map_err(|error| audit_error(format!("BR-159 checkpoint chain row missing: {error}")))?;
+    validate_audit_pair(&checkpoint_audit, &checkpoint_chain, &checkpoint_chain.previous_hash)?;
+    if checkpoint_chain.record_hash != checkpoint.record_hash {
+        return Err(audit_error("BR-159 checkpoint record hash mismatch"));
+    }
+    if audit_count == checkpoint.audit_count {
+        return Ok(checkpoint.record_hash.clone());
+    }
+
+    let mut previous = checkpoint.record_hash.clone();
+    let mut cursor = Some(checkpoint.audit_id);
+    let mut validated = checkpoint.audit_count;
+    loop {
+        let audits = load_audit_page(conn, cursor, AUDIT_VALIDATION_PAGE_SIZE)?;
+        let chain = load_chain_page(conn, cursor, AUDIT_VALIDATION_PAGE_SIZE)?;
+        if audits.len() != chain.len() {
+            return Err(audit_error("BR-159 checkpoint page length mismatch"));
+        }
+        if audits.is_empty() {
+            break;
+        }
+        for (audit, evidence) in audits.iter().zip(&chain) {
+            validate_audit_pair(audit, evidence, &previous)?;
+            previous.clone_from(&evidence.record_hash);
+            cursor = Some(audit.id);
+            validated += 1;
+        }
+    }
+    if validated != audit_count {
+        return Err(audit_error(format!(
+            "BR-159 checkpoint validated count mismatch: validated={validated}, total={audit_count}"
+        )));
+    }
+    write_audit_validation_checkpoint(conn, cursor.expect("non-empty tail"), &previous, audit_count)?;
+    Ok(previous)
+}
+
+/// Startup path: trust a previously verified checkpoint, then validate only new rows.
+/// `STOCK_ANALYSIS_FULL_AUDIT_VALIDATION=1` forces the original full-chain check.
+pub(super) fn validate_data_acquisition_audit_chain_for_startup(
+    conn: &mut SqliteConnection,
+) -> diesel::QueryResult<String> {
+    let force_full = std::env::var("STOCK_ANALYSIS_FULL_AUDIT_VALIDATION")
+        .ok()
+        .is_some_and(|value| value == "1");
+    if !force_full {
+        if let Some(checkpoint) = load_audit_validation_checkpoint(conn)? {
+            return match validate_audit_chain_from_checkpoint(conn, &checkpoint) {
+                Ok(hash) => Ok(hash),
+                Err(error) => {
+                    log::warn!(
+                        "BR-159 checkpoint validation failed, falling back to full chain: {error}"
+                    );
+                    let previous = validate_audit_chain_paged(conn, AUDIT_VALIDATION_PAGE_SIZE, || {})?;
+                    let count = diesel::sql_query("SELECT COUNT(*) AS count FROM data_acquisition_audit")
+                        .get_result::<AuditRowCount>(conn)?
+                        .count;
+                    if let Some(tail) = load_chain_tail(conn)? {
+                        write_audit_validation_checkpoint(conn, tail.acquisition_audit_id, &tail.record_hash, count)?;
+                    }
+                    Ok(previous)
+                }
+            };
+        }
+    }
+    let previous = validate_audit_chain_paged(conn, AUDIT_VALIDATION_PAGE_SIZE, || {})?;
+    let count = diesel::sql_query("SELECT COUNT(*) AS count FROM data_acquisition_audit")
+        .get_result::<AuditRowCount>(conn)?
+        .count;
+    if let Some(tail) = load_chain_tail(conn)? {
+        write_audit_validation_checkpoint(conn, tail.acquisition_audit_id, &tail.record_hash, count)?;
+    }
+    Ok(previous)
+}
+
 pub(super) fn validate_data_acquisition_audit_chain(
     conn: &mut SqliteConnection,
 ) -> diesel::QueryResult<String> {
@@ -782,7 +934,17 @@ pub(super) fn create_schema(conn: &mut SqliteConnection) -> diesel::QueryResult<
          BEGIN SELECT RAISE(ABORT, 'BR-159 acquisition audit hash chain retention is at least five years'); END",
     )
     .execute(conn)?;
-    validate_data_acquisition_audit_chain(conn).map(|_| ())
+    diesel::sql_query(
+        "CREATE TABLE IF NOT EXISTS data_acquisition_audit_validation_checkpoint (
+            singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+            audit_id INTEGER NOT NULL,
+            record_hash TEXT NOT NULL,
+            audit_count INTEGER NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        )",
+    )
+    .execute(conn)?;
+    validate_data_acquisition_audit_chain_for_startup(conn).map(|_| ())
 }
 
 #[cfg(test)]
