@@ -550,3 +550,22 @@ CREATE INDEX idx_news_ai_base_text ON news_ai_base_index(text_revision_hash);
   replay 整条事件链；当前 98 条事件，量级可接受，但不是严格 O(1)，
   事件数增长后需加 checkpoint/缓存。
 
+### 12.21 审计启动 checkpoint 迁移与实测（2026-11-24 17:50）
+
+用户要求“直接迁移”，先做不删数据的验证 checkpoint：
+
+- 迁移前备份：`data/backups/stock_analysis-pre-audit-segment-20261124-172301.db`（6.5G）；
+- 新增 `data_acquisition_audit_validation_checkpoint`（单行）：
+
+  `audit_id / record_hash / audit_count`，启动时只校验 checkpoint 之后的新行；
+  首启无 checkpoint 时仍全链校验并写入。
+- 强制全链：`STOCK_ANALYSIS_FULL_AUDIT_VALIDATION=1`。
+- 部署实测：
+  - 首次启动 pid 70740：audit phase 78.4s，总启动 163.3s（完成全链 + 写 checkpoint）；
+  - 第二次启动 pid 71175：audit phase **617ms**，总启动 **82.9s**，达到 ≤90s；
+  - checkpoint `audit_id=7,732,769`，当前表 7,733,208（之后新增 439 行，
+    下次启动只校验这 439 行）。
+- 未删除任何审计行；磁盘占用不变。冷归档/分段仍未做。
+- 新增风险：checkpoint 之前的链只在首次全链/强制全量时校验；
+  定期全量校验或 `STOCK_ANALYSIS_FULL_AUDIT_VALIDATION=1` 仍必须保留。
+
