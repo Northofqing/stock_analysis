@@ -462,3 +462,15 @@ CREATE INDEX idx_news_ai_base_text ON news_ai_base_index(text_revision_hash);
 - 部署前用 `strings target/release/monitor | grep selection_activation` 确认路径；
 - 本次 11:52 首次部署即因该问题卡在 `activation_gate::evaluate...`，已重建修正。
 
+### 12.15 止血部署结果（2026-11-24 12:15）
+
+- 构建：`STOCK_ANALYSIS_BUILD_PRODUCTION_ROOT=<运行根> cargo build --release --bin monitor`
+  → 56,157,632 bytes；备份旧运行二进制 `monitor.bak-20261124-115201`；
+- 部署：pid 13731，startup 约 129 秒完成，startup_health=degraded（数据源侧）；
+- 生效证据：
+  `global base scan cap exceeded (BR-244 fail-closed): rows=65108 cap=10000;
+  side-table index required`，候选逐条失败但主循环继续，CPU 回落到 0%；
+- 代价：global critical 新闻暂停入库，直到 side table 修复上线；
+- 首次 11:52 部署曾因构建根写成仓库路径、launchd 读 Desktop 被 TCC 卡住，
+  已按 12.14 重建修正。
+
