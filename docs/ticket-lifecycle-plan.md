@@ -5418,3 +5418,10 @@ batch=`0c69d654…`）。同路径即观察池 15:40 调用；因此 B2 不是�
   被误报 missing。已改为按 close 事件日期计数，0 marks 也算已收盘；
   11-24 复跑 `paper_close=ok`。
 
+### 2026-11-25 09:26 P-02 兜底成功
+
+- 09:20–09:25 HithinkFinance 竞价批次 55 行量比全缺，live 不发送；
+- 09:25:27 进入 op61 Final 兜底（date=2026-11-25）；
+- 09:26:25 `AuctionVolume Delivered bytes=1698`，
+  `9:25 兜底推送成功 (stage=Final)`，入池 10 只。
+
