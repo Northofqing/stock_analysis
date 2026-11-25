@@ -5406,3 +5406,15 @@ batch=`0c69d654…`）。同路径即观察池 15:40 调用；因此 B2 不是�
 - 今日实测最近 3 个交易日（11-20/23/24）`all_pass=true`，
   每日 pass=15、fail=0、pending=6；B2 仍 PENDING（观察池无成分记录）。
 
+### 2026-11-25 09:10 6.6 预取与 paper 收盘口径修复
+
+- 6.6 08:50 cron 昨日 `last_status=ok` 但没有生成 `data/fundamentals/2026-11-25`；
+  手动跑同一脚本成功 179/179。已给预取脚本加输出校验：写文件数=0 或
+  任一 chunk 失败即 exit 1，不再静默成功；仓库副本
+  `scripts/ticket_fundamentals_prefetch.sh` 与 Hermes 副本同步。
+- 09:08 手动补齐今日缓存 179 只，三张表 `fiscal_period=Q3` 179/179。
+- `ticket_ops_check.py` 的 paper 收盘只统计 `qualified_daily_close_v1` marks；
+  11-24 收盘事件 `paper-close-v1:...:2026-11-24` 存在但 marks=0（paper 已空仓），
+  被误报 missing。已改为按 close 事件日期计数，0 marks 也算已收盘；
+  11-24 复跑 `paper_close=ok`。
+

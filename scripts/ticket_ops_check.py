@@ -108,16 +108,23 @@ def paper_close_state(con: sqlite3.Connection, limit: int = 40):
     """从 paper_ledger_event.Marked.marks[].source 提取 qualified_daily_close_v1 的 price_date。"""
     dates: dict[str, int] = {}
     rows = con.execute(
-        "SELECT payload FROM paper_ledger_event "
-        "WHERE instr(payload,'qualified_daily_close_v1')>0 "
+        "SELECT command_id,payload FROM paper_ledger_event "
+        "WHERE command_id LIKE 'paper-close-v1:%' "
         "ORDER BY seq DESC LIMIT ?",
         (limit,),
     ).fetchall()
-    for (payload,) in rows:
+    for command_id, payload in rows:
+        # A confirmed close with zero marks is still a close: empty paper
+        # inventory (for example after all positions were sold) must not be
+        # reported as "paper close missing".
+        suffix = str(command_id).rsplit(":", 1)[-1]
+        if len(suffix) != 10 or suffix[4] != "-" or suffix[7] != "-":
+            continue
+        marks = 0
         try:
             marked = (json.loads(payload) or {}).get("Marked") or {}
         except (TypeError, ValueError):
-            continue
+            marked = {}
         for mark in marked.get("marks") or []:
             source = mark.get("source")
             if isinstance(source, str):
@@ -127,11 +134,9 @@ def paper_close_state(con: sqlite3.Connection, limit: int = 40):
                     continue
             if not isinstance(source, dict):
                 continue
-            if source.get("kind") != "qualified_daily_close_v1":
-                continue
-            price_date = source.get("price_date")
-            if price_date:
-                dates[price_date] = dates.get(price_date, 0) + 1
+            if source.get("kind") == "qualified_daily_close_v1":
+                marks += 1
+        dates[suffix] = max(dates.get(suffix, 0), marks)
     latest = max(dates) if dates else None
     return latest, dates.get(latest, 0) if latest else 0, dates
 
