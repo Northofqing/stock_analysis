@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import subprocess
 import sys
 from pathlib import Path
@@ -79,6 +80,10 @@ def main() -> int:
             "--date",
             args.date,
         ]
+        # 跨流一致性只对“当天”严格执行；历史日期保留旧日志，避免把
+        # 已修复的旧文案当成今天的失败。
+        if args.date == dt.date.today().isoformat():
+            wording_cmd.append("--strict-consistency")
         code, output = run(wording_cmd)
         print("[6.10 文案审计]")
         print(output)

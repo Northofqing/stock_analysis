@@ -5488,3 +5488,28 @@ P01 = 题材强度报告（非入场建议）；入场判断只在 09:25 竞价�
 - `cargo test --lib` 相关 P01/竞价用例通过；
 - 下一交易日实盘正文抽查。
 
+### 11.10 统一契约修正（2026-11-25，接 11.9）
+
+1. **不建平行投影**
+   `ticket_state_v1` 已是半张 canonical 投影，`DecisionContext` 已存在；
+   `ActionabilityState` 只做现有视图/决策的派生维，不另建一份日表。
+2. **actionability 是 per-(票,时点)**
+   必须带 `evidence_at` + 新鲜度门；09:25 / 09:30 / 盘中可随价格重算，
+   禁止用静态日表冒充实时状态。
+3. **陈旧数据不搞一刀切 no_data**
+   沿用 BR-222：陈旧必须显式标 `evidence_date` + `provisional/只读`；
+   禁的是“陈旧冒充当日”，不是禁一切 fallback。
+4. **跨流断言先行**
+   已把三条检查写进 `ticket_push_wording_audit.py`：
+   - 昨日关注回填跨度 >4 天 → 疑似陈旧 A-10 名单；
+   - P01 标了“题材强度报告”却缺“非入场建议”；
+   - “不可成交/计划: 无”仍出现数字参考价。
+   当天审计用 `--strict-consistency`（`ticket_audit_all.py` 自动加），
+   历史日期保留旧日志，不把已修复问题算到当天。
+5. **分批切换**
+   OutputContract 只扩到真正给价/给动作的推送，不覆盖状态卡/运维卡；
+   修改正文会变 `rendered_content_sha256`，不能一次全量切 counted binding。
+6. **协调顺序**
+   R-13 守卫、P01 分轨先落地；再上 actionability 派生维；
+   最后才强制 canonical 投影消费。
+

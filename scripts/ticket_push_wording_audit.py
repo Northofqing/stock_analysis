@@ -14,7 +14,9 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
+import re
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -40,6 +42,8 @@ def classify(first_line: str) -> str:
         return "tomorrow_plan"
     if "竞价热点量能" in first_line:
         return "auction_volume"
+    if "昨日关注回填" in first_line:
+        return "watchlist_tracking"
     if "盘前热点" in first_line:
         return "p01"
     if "定向监控" in first_line:
@@ -50,6 +54,23 @@ def classify(first_line: str) -> str:
 def _without_negated_buy(text: str) -> str:
     """「不建议买入」是负面提示，不能当成「建议买入」违规。"""
     return text.replace("不建议买入", "")
+
+
+def _watchlist_stale_days(text: str) -> int | None:
+    """R-13 标题里的 MM-DD → MM-DD；返回日历日跨度。
+
+    只用于审计提示：正常 T+1 跨周末最多 3 天；超过 4 天说明
+    A-10 断供后拿了更早的名单。
+    """
+    match = re.search(r"昨日关注回填（(\d{2})-(\d{2})\s*→\s*(\d{2})-(\d{2})）", text)
+    if not match:
+        return None
+    try:
+        start = dt.date(2026, int(match.group(1)), int(match.group(2)))
+        end = dt.date(2026, int(match.group(3)), int(match.group(4)))
+    except ValueError:
+        return None
+    return (end - start).days
 
 
 def audit_text(text: str, kind: str, expect: str) -> list[str]:
@@ -132,6 +153,20 @@ def audit_text(text: str, kind: str, expect: str) -> list[str]:
         for word in ("建议买入", "保证成交", "买价"):
             if word in body:
                 errors.append(f"出现「{word}」")
+    elif kind == "watchlist_tracking":
+        stale_days = _watchlist_stale_days(text)
+        if stale_days is not None and stale_days > 4:
+            errors.append(
+                f"昨日关注回填跨度 {stale_days} 天，疑似 A-10 断供后拿陈旧名单"
+            )
+    elif kind == "p01":
+        if "题材强度报告" in text and "非入场建议" not in text:
+            errors.append("题材强度报告缺少「非入场建议」")
+        # 已经明确不可成交/没有正式计划时，不得再出现数字竞价参考价。
+        if ("不可成交" in text or "计划: 无" in text) and re.search(
+            r"(竞价参考价|参考价|买价)\s*[:：]\s*[-+]?\d", text
+        ):
+            errors.append("不可成交/无计划仍展示数字参考价")
     elif kind == "intraday_watch":
         for word in ("保证成交", "可执行"):
             if word in text:
@@ -148,6 +183,11 @@ def main() -> int:
     parser.add_argument("--date", required=True)
     parser.add_argument("--expect", choices=("reference", "legacy", "any"), default="any")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument(
+        "--strict-consistency",
+        action="store_true",
+        help="把跨流一致性错误也作为失败（默认仅 reference 模式失败）",
+    )
     args = parser.parse_args()
 
     directory = Path(args.root) / "data" / "push_log" / args.date
@@ -211,7 +251,7 @@ def main() -> int:
             print(f"{item['file']} [{item['kind']}] " + "；".join(item["errors"]))
         if len(failures) > 20:
             print(f"... 其余 {len(failures)-20} 个")
-    if args.expect == "reference" and failures:
+    if (args.expect == "reference" or args.strict_consistency) and failures:
         return 1
     return 0
 
