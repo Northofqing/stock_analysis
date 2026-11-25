@@ -5398,3 +5398,11 @@ batch=`0c69d654…`）。同路径即观察池 15:40 调用；因此 B2 不是�
 - 未决：`memberships_blocking` 内 SQLite 事务为何不返回尚未定位；今日 15:40
   观察池有再次卡死风险。需要给 L2 概念索引/成员查询加硬超时或独立看门狗。
 
+## 2026-11-25 09:06 6.9 连续验收改为 Hermes cron
+
+- launchctl bootstrap 仍被网关禁止；改用 Hermes cron 任务 `6e788acb7863`，
+  每交易日 21:40 跑 `ticket_acceptance_streak.py --days 3`。
+- 包装器 `scripts/ticket_acceptance_streak_cron.sh`：PASS 静默，FAIL/EXTERNAL 输出。
+- 今日实测最近 3 个交易日（11-20/23/24）`all_pass=true`，
+  每日 pass=15、fail=0、pending=6；B2 仍 PENDING（观察池无成分记录）。
+
