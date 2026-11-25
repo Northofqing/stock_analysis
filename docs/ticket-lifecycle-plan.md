@@ -5513,3 +5513,66 @@ P01 = 题材强度报告（非入场建议）；入场判断只在 09:25 竞价�
    R-13 守卫、P01 分轨先落地；再上 actionability 派生维；
    最后才强制 canonical 投影消费。
 
+### 11.11 价格一致性方案：TicketPriceView（2026-11-25）
+
+目标：不是把所有价格统一成一个数，而是统一成一个**带类型、时点、来源**
+的价格状态；所有给价/给动作的模板只读它。
+
+#### 契约
+
+```text
+TicketPriceView {
+  code, business_date,
+  strength: { price, evidence_date, source },        // 涨停/收盘强度价
+  plan:     { low, high, trigger, abandon,
+              as_of, plan_id, provisional },          // 条件计划
+  auction:  { price, evidence_at, fillability },      // 09:25 竞价
+  fill:     { price, account_kind, trade_id },        // paper / 真实成交
+  stop:     { price, basis, price_date },             // 止损
+  actionability: ObserveOnly | PlanPending | Conditional |
+                 Executable | Unfillable | Unknown
+}
+```
+
+挂在现有 `ticket_state_v1` / `DecisionContext` 上做派生，不新建平行日表；
+auction/actionability 是 per-(票,时点)，必须带 `evidence_at` 和新鲜度门。
+
+#### 解析规则
+
+1. 有计划：`plan` 带 `as_of`；旧计划只能标 `provisional/过期`，不能冒充当日。
+2. 09:25 有竞价：算 `fillability`；高于区间上沿 3%+ → `Unfillable`。
+3. `Unfillable` 或 `PlanPending` → 不出现数字买入价，只写
+   “强度确认，当前不可成交/等计划”。
+4. 无正式计划但 `buy_zone` 有临时区 → 标 `provisional=true`，不叫“计划”。
+5. 卖出止损必须带 `basis`（成本/ATR/结构）和 `price_date`；日线陈旧只读展示。
+6. paper 与用户真实成交用 `account_kind` 区分，禁止混写。
+
+#### 实施顺序
+
+- 第 0 步（已开始）：6.9 跨流断言；R-13 守卫部署；P01 文案正名与
+  09:25 可成交性接线。
+- 第 1 步（1–2 天）：在 `ticket_card` 增加 `TicketPriceView` 纯函数，
+  只读现有表；P01/09:25/R-07/持仓/TomorrowWatch 先 shadow 计算，不改输出；
+  行为测试覆盖“计划+高开→Unfillable 无价”“无计划→ObserveOnly”
+  “旧名单不得标昨日”。
+- 第 2 步（2–3 天）：逐个模板切到 `TicketPriceView`，只改真正给价/给动作的
+  约 10 个 renderer，不碰 106 个 dispatch；每切一个跑测试 + push_log 审计；
+  `rendered_content_sha256` 会变，counted binding 必须分批。
+- 第 3 步（1 天 + 观察）：价格一致性验收：
+  - 买入/卖出价缺 `price_kind/evidence_at` → FAIL；
+  - `Unfillable` 带数字价 → FAIL；
+  - 计划 `as_of` 不是当日且未标 provisional → FAIL；
+  - 止损缺 `price_date/basis` → FAIL；
+  - paper 与真实账户混写 → FAIL。
+  观察 1–2 个交易日再删旧路径。
+
+#### 边界
+
+- 不按连板/涨幅硬筛 P01，601188 决策不变；
+- 量比仍不做信号质量门，只做流动性软标签；
+- 不追求所有价格相等：强度价/计划价/竞价价/成交价/止损价本来就不同；
+- 目标是同一 `(票,时点)` 只有一个 `actionability`，每个数字能回答
+  “什么价、什么时候、来自哪里”。
+
+工作量：第 0 步今天收尾；第 1–3 步约 4–6 个工作日。
+
