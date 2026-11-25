@@ -5425,3 +5425,15 @@ batch=`0c69d654…`）。同路径即观察池 15:40 调用；因此 B2 不是�
 - 09:26:25 `AuctionVolume Delivered bytes=1698`，
   `9:25 兜底推送成功 (stage=Final)`，入池 10 只。
 
+### 2026-11-25 09:40 A-10 → R-13 断链根因
+
+- `grpcurl ChainBatch date=2026-11-24` 返回：
+  `题材链 Gateway 不可用: A-10-board-memberships data gateway failed
+  reason_code=provider_transport provider=Some(Tdx) retryable=true: Server disconnected`。
+- 即本地桥 TDX 板块成员连接断开，A-10 无法构建 batch；`catalyst_watchlist_daily`
+  最新仍 11-19；11-24 R-13 因此拿 11-19 名单冒充“昨日关注”。
+- 已加 R-13 新鲜度门：最新快照不是上一交易日就 no_data，
+  记录 `R-13 stale watchlist snapshot ... (A-10 missing)`，不再错配行情；
+  `review::watchlist_tracking` 15/15 通过。
+- 待午休重启 `grpc_market_server` 重连 TDX，再验 ChainBatch 与今晚 A-10。
+

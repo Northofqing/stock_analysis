@@ -12934,6 +12934,27 @@ async fn dispatch_r13_watchlist_tracking_outcome(
                 return crate::review_batch::ReviewTaskOutcome::failed(true, error);
             }
         };
+    // R-13 只允许“上一交易日”的 A-10 名单；若 A-10 断供，latest_watchlist_before
+    // 会拿到更早的快照。继续推送会把 11-19 的名单标成“昨日关注”并错配行情，
+    // 因此宁可 no_data/明确失败，也不拿陈旧名单冒充昨日。
+    let expected_prev = stock_analysis::calendar::verified_prev_a_share_trading_day(today);
+    match expected_prev {
+        Ok(prev) if snapshot.watch_date != prev => {
+            let reason = format!(
+                "R-13 stale watchlist snapshot watch_date={} expected_prev={} (A-10 missing)",
+                snapshot.watch_date, prev
+            );
+            log::warn!("[R-13] {reason}");
+            log_dispatcher_attempt("R-13", false, 0, &reason);
+            return crate::review_batch::ReviewTaskOutcome::no_data(reason);
+        }
+        Err(error) => {
+            let reason = format!("R-13 previous trading day unavailable: {error}");
+            log_dispatcher_attempt("R-13", false, 0, &reason);
+            return crate::review_batch::ReviewTaskOutcome::failed(true, reason);
+        }
+        Ok(_) => {}
+    }
     // clone: 核对在 spawn_blocking 中持有快照, 渲染还需用原快照 (日期/名单)
     let snapshot_for_check = snapshot.clone();
     let (outcomes, skipped) = match tokio::task::spawn_blocking(move || {
