@@ -6316,7 +6316,11 @@ breakout/auction 在触发位成交，RR 回测一直按此模拟。所以不是
   20:34:16；`观测订阅已建立` 20:34:29。迁移成功即证明旧库补列/去重路径可执行。
 - 二进制核对：`idx_ticket_event_occurrence_unique`、`batch deadline exceeded after`
   等新串存在；运行路径仍是运行根，`Desktop/Quant` 0 次。
-- 四列真实写入仍等 11-30 15:40；周一 16:00 一次性核验任务已指向修正版脚本。
+- 四列真实写入仍等 11-30 15:40；周一 16:00 一次性核验任务已指向修正版脚本
+  （Hermes 包装脚本 `~/.hermes/scripts/ticket_d16_verify.sh` 只是 `exec` 仓库脚本）。
+- 22:00 `ticket_outcome_eval_daily` 已用新代码跑成功：
+  `written=372 skipped_no_entry=174 no_bar=74 complete=178`，研究库 372/178；
+  这是纳入 as_of 根、成熟过滤后的口径，不是旧的 378/180。
 
 ### 仍未做（不是今天能凭名字建的）
 
