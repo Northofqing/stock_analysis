@@ -524,6 +524,10 @@ def simulate_trail3(
         if not record["observation"]:
             segments[segment]["trades"] += 1
             segments[segment]["net_pct_sum"] += net
+        # 观察桶独立记账：不占仓位、不动现金，不能挤掉后面的正式桶交易。
+        if record["observation"]:
+            fills.append(record)
+            continue
         cash += net / 100.0 * cash
         fills.append(record)
         position = {"code": trade["code"], "date": trade["date"], "exit_date": result.exit_date}

@@ -157,14 +157,13 @@ def primary_metrics(path: Path) -> dict:
     kinds = payload.get("kinds") or {}
     income = kinds.get("Income") or {}
     balance = kinds.get("Balance") or {}
+    income_period = income.get("report_period") or income.get("announced_on")
+    balance_period = balance.get("report_period") or balance.get("announced_on")
     return {
         "code": str(payload.get("code") or path.stem),
-        "report_date": (
-            income.get("report_period")
-            or balance.get("report_period")
-            or income.get("announced_on")
-            or balance.get("announced_on")
-        ),
+        "report_date": income_period or balance_period,
+        "income_report_date": income_period,
+        "balance_report_date": balance_period,
         "fiscal_period": None,
         "currency": income.get("currency") or balance.get("currency"),
         "revenue": _line_value(income, REVENUE_KEYS),
@@ -197,9 +196,17 @@ def compare(primary: dict, second: dict) -> dict:
         }
     divergent = [name for name, item in fields.items() if item["relative_diff"] is not None and item["relative_diff"] > THRESHOLD]
     missing = [name for name, item in fields.items() if item["relative_diff"] is None]
+    primary_income = primary.get("income_report_date")
+    primary_balance = primary.get("balance_report_date")
+    primary_mismatch = bool(
+        primary_income and primary_balance and primary_income != primary_balance
+    )
     if missing:
         # 四项必须同报告期齐全；缺资产/权益时营收净利吻合也不能叫 MATCH。
         status = "MISSING_VALUES"
+    elif primary_mismatch:
+        # 利润表与资产负债表跨期：即使四项数值相等也不能判 MATCH。
+        status = "PERIOD_MISMATCH"
     elif not primary.get("report_date") or not second.get("report_date"):
         # 报告期无法核对，不能判 MATCH。
         status = "MISSING_VALUES"
@@ -209,7 +216,13 @@ def compare(primary: dict, second: dict) -> dict:
         status = "PERIOD_MISMATCH"
     else:
         status = "MATCH"
-    return {"status": status, "fields": fields, "divergent": divergent, "missing": missing}
+    return {
+        "status": status,
+        "fields": fields,
+        "divergent": divergent,
+        "missing": missing,
+        "primary_period_mismatch": primary_mismatch,
+    }
 
 
 def load_second(second_dir: Path) -> dict[str, dict]:
@@ -399,6 +412,29 @@ def self_test() -> int:
         status, summary = run(base, "2026-11-19", second)
         assert status == 1, summary
         assert summary["non_match"][0]["status"] == "PERIOD_MISMATCH", summary
+
+        # 主源自身跨期：利润表 Q3、资产负债表 Q2；第二源取 Q3，四项全等
+        # 也不能 MATCH。
+        payload["kinds"]["Balance"]["announced_on"] = "2026-06-30"
+        (first / "600396.json").write_text(json.dumps(payload), encoding="utf8")
+        (second / "600396.json").write_text(
+            json.dumps(
+                {
+                    "code": "600396",
+                    "report_date": "2026-10-29",
+                    "currency": "CNY",
+                    "revenue": primary["revenue"],
+                    "net_profit": primary["net_profit"],
+                    "total_assets": primary["total_assets"],
+                    "equity": primary["equity"],
+                }
+            ),
+            encoding="utf8",
+        )
+        status, summary = run(base, "2026-11-19", second)
+        assert status == 1, summary
+        assert summary["non_match"][0]["status"] == "PERIOD_MISMATCH", summary
+        assert summary["non_match"][0]["primary_period_mismatch"] is True, summary
     print("self-test ok")
     return 0
 

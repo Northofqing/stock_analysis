@@ -199,19 +199,25 @@ def main() -> int:
                 auction_missing += 1
             portfolio = bundle.get("portfolio") or {}
             quantity = portfolio.get("position_quantity")
+            position_source = "bundle" if quantity is not None else None
             if quantity is None:
-                # PIT fallback：只统计触发时刻之前已成交的 trades；没有流水
-                # 表示未知，不能 COALESCE 成 0（0 会被误分成 no_position）。
+                # PIT fallback：只统计触发时刻之前已成交的真实成交，排除
+                # source='manual' AND reason='virtual' 的虚拟记录（与
+                # broker_ledger_reconcile 的台账口径一致）。流水净额 >0 只能
+                # 证明“有底仓”，净额 <=0 不能证明“无底仓”（缺期初/缺流水），
+                # 因此后者保持未知，不并入确认样本。
                 # trades.traded_at 是 CST，事件 created_at 是 UTC。
                 pos = conn.execute(
                     "SELECT COUNT(*), "
                     "COALESCE(SUM(CASE WHEN direction='buy' THEN shares ELSE -shares END),0) "
                     "FROM trades WHERE code=? "
+                    "AND (source='manual_broker' OR (source='manual' AND COALESCE(reason,'')<>'virtual')) "
                     "AND datetime(traded_at) <= datetime(?, '+8 hours')",
                     (code, event_created_at),
                 ).fetchone()
-                if pos is not None and pos[0] > 0:
+                if pos is not None and pos[0] > 0 and pos[1] > 0:
                     quantity = int(pos[1])
+                    position_source = "trades_net_positive"
             if quantity is None:
                 position_missing += 1
                 pos_group = None
@@ -226,6 +232,7 @@ def main() -> int:
                     "pre3_pct": round((prev / base - 1.0) * 100.0, 4),
                     "auction_pct": auction_pct,
                     "position_quantity": quantity,
+                    "position_source": position_source,
                     "d1_pct": round((next1 / price - 1.0) * 100.0, 4),
                     "auction_d1_pct": auction_d1,
                     "d3_pct": round((next3 / price - 1.0) * 100.0, 4) if next3 else None,
@@ -243,6 +250,9 @@ def main() -> int:
         f"证据包缺失 {bundle_missing} 条；auction_pct 缺失 {auction_missing} 条；"
         f"position_quantity 缺失 {position_missing} 条"
     )
+    fallback_positive = sum(1 for s in samples if s.get("position_source") == "trades_net_positive")
+    if fallback_positive:
+        print(f"position 由真实流水净额>0 回填 {fallback_positive} 条（仅证明有底仓；净额<=0 保持未知）")
 
     report: dict = {
         "prereg": str(prereg_path),
@@ -254,6 +264,7 @@ def main() -> int:
             "bundle_missing": bundle_missing,
             "auction_pct_missing": auction_missing,
             "position_quantity_missing": position_missing,
+            "position_trades_net_positive": fallback_positive,
         },
         "questions": {},
     }

@@ -69,7 +69,13 @@ def main() -> int:
         bar = bar_on(code, dates[i + offset])
         if bar is None or entry <= 0:
             return None
-        return (bar["close"] / entry - 1.0) * 100.0
+        return (bar["close"] / entry - 1.0) * 100.0 - args.cost
+
+    def same_day_entry(mode: str, p: float, low: float, high: float, trigger: float):
+        """触发时刻已知现价 P；只用 P，不拿当日开盘/最低做前视。"""
+        if mode == "pullback":
+            return p if low <= p <= high else None
+        return p if p >= trigger else None
 
     stats = defaultdict(lambda: {
         "events": 0, "legacy": 0, "actual": 0, "unified": 0, "no_fill": 0,
@@ -99,8 +105,8 @@ def main() -> int:
         decision = None
         if occ.startswith("td-"):
             decision = conn.execute(
-                "SELECT entry_mode, price_low, price_high, trigger_level FROM ticket_decision "
-                "WHERE decision_id=?",
+                "SELECT entry_mode, price_low, price_high, trigger_level, abandon, valid_until "
+                "FROM ticket_decision WHERE decision_id=?",
                 (occ,),
             ).fetchone()
         # 11-16 15:15:40 CST = 07:15:40 UTC 切到 new；之前是 shadow（legacy 实际触发），
@@ -135,17 +141,38 @@ def main() -> int:
         unified = None
         if decision is not None and decision["price_high"] is not None and decision["trigger_level"] is not None:
             mode = decision["entry_mode"]
+            low = decision["price_low"]
             high, trigger = decision["price_high"], decision["trigger_level"]
-            for j in range(0, WINDOW):
-                if i + j >= len(dates):
-                    break
-                cand = bar_on(code, dates[i + j])
-                if cand is None:
-                    continue
-                price = entry_price(mode, cand, high, trigger)
-                if price is not None and price > 0:
-                    unified = (price, dates[i + j])
-                    break
+            abandon = decision["abandon"]
+            valid_until = (decision["valid_until"] or "")[:10]
+            if valid_until and date > valid_until:
+                unified = None
+            else:
+                # 触发日只用事件现价 P；P 已含触发时刻信息，不能拿当日 open/low
+                # 回看触发前价格。P 不在区间/未过触发线就等后续交易日。
+                price = same_day_entry(mode, p, low, high, trigger)
+                if price is not None:
+                    if abandon is not None and price <= abandon:
+                        unified = None
+                    else:
+                        unified = (price, date)
+                else:
+                    for j in range(1, WINDOW):
+                        if i + j >= len(dates):
+                            break
+                        cand_date = dates[i + j]
+                        if valid_until and cand_date > valid_until:
+                            break
+                        cand = bar_on(code, cand_date)
+                        if cand is None:
+                            continue
+                        price = entry_price(mode, cand, low, high, trigger)
+                        if price is None or price <= 0:
+                            continue
+                        if abandon is not None and price <= abandon:
+                            break
+                        unified = (price, cand_date)
+                        break
         if unified is None:
             g["no_fill"] += 1
             continue
@@ -161,9 +188,9 @@ def main() -> int:
                 g["unified_n3"] += 1
     conn.close()
 
-    print(f"触发（带 decision_id）{len(rows)}；跳过 {skipped}；成本 {args.cost}%")
+    print(f"触发（带 decision_id）{len(rows)}；跳过 {skipped}；成本 {args.cost}%（净 = 毛 - 成本）")
     print(f"{'段':<5}{'事件':>5}{'老成交':>7}{'新成交':>7}{'统一成交':>9}{'统一未成交':>11}"
-          f"{'均价老':>8}{'均价新':>8}{'均价统一':>9}{'老D+1':>8}{'新D+1':>8}{'统D+1':>8}{'老D+3':>8}{'新D+3':>8}{'统D+3':>8}")
+          f"{'均价老':>8}{'均价新':>8}{'均价统一':>9}{'老D+1净':>9}{'新D+1净':>9}{'统D+1净':>9}{'老D+3净':>9}{'新D+3净':>9}{'统D+3净':>9}")
     for seg in ("shadow_legacy", "new"):
         g = stats.get(seg)
         if not g or not g["events"]:

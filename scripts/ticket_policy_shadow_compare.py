@@ -64,7 +64,7 @@ def main() -> int:
         "legacy_sum": 0.0, "actual_sum": 0.0, "fixed_sum": 0.0,
         "legacy_ret1": 0.0, "actual_ret1": 0.0, "fixed_ret1": 0.0,
         "legacy_ret3": 0.0, "actual_ret3": 0.0, "fixed_ret3": 0.0,
-        "n1": 0, "n3": 0,
+        "n1": 0, "n3": 0, "legacy_n3": 0, "fixed_n3": 0, "actual_n3": 0,
         "fixed_missing": 0,
     })
     skipped = 0
@@ -90,44 +90,55 @@ def main() -> int:
         decision = None
         if occ.startswith("td-"):
             decision = conn.execute(
-                "SELECT entry_mode, price_low, price_high, trigger_level FROM ticket_decision "
-                "WHERE decision_id=?",
+                "SELECT entry_mode, price_low, price_high, trigger_level, abandon, valid_until "
+                "FROM ticket_decision WHERE decision_id=?",
                 (occ,),
             ).fetchone()
         fixed = None
         if decision is not None:
-            mode, low, high, trigger = decision
-            if high is not None and trigger is not None:
-                fixed = entry_price(mode, day, high, trigger)
+            mode, low, high, trigger, abandon, valid_until = decision
+            valid_until = (valid_until or "")[:10]
+            if high is not None and trigger is not None and not (valid_until and date > valid_until):
+                # 触发日只用现价 P；P 在区间内/已过触发线才算当日可成交。
+                # 不能用当日 open/low 去博触发前的价格。
+                if mode == "pullback":
+                    fixed = p if low is not None and low <= p <= high else None
+                else:
+                    fixed = p if p >= trigger else None
+                if fixed is not None and abandon is not None and fixed <= abandon:
+                    fixed = None
         policy = "new" if created_at >= "2026-11-16 07:15:40" else "shadow_legacy"
         seg = policy
         g = groups[seg]
         g["n"] += 1
         g["actual_sum"] += p
-        g["actual_ret1"] += (n1 / p - 1.0) * 100.0
+        g["actual_ret1"] += (n1 / p - 1.0) * 100.0 - args.cost
         if n3:
-            g["actual_ret3"] += (n3 / p - 1.0) * 100.0
+            g["actual_ret3"] += (n3 / p - 1.0) * 100.0 - args.cost
         g["n1"] += 1
         if n3:
             g["n3"] += 1
+            g["actual_n3"] += 1
         if p >= h and h > 0:
             g["legacy_n"] += 1
             g["legacy_sum"] += h
-            g["legacy_ret1"] += (n1 / h - 1.0) * 100.0
+            g["legacy_ret1"] += (n1 / h - 1.0) * 100.0 - args.cost
             if n3:
-                g["legacy_ret3"] += (n3 / h - 1.0) * 100.0
+                g["legacy_ret3"] += (n3 / h - 1.0) * 100.0 - args.cost
+                g["legacy_n3"] += 1
         if fixed is not None and fixed > 0:
             g["fixed_n"] += 1
             g["fixed_sum"] += fixed
-            g["fixed_ret1"] += (n1 / fixed - 1.0) * 100.0
+            g["fixed_ret1"] += (n1 / fixed - 1.0) * 100.0 - args.cost
             if n3:
-                g["fixed_ret3"] += (n3 / fixed - 1.0) * 100.0
+                g["fixed_ret3"] += (n3 / fixed - 1.0) * 100.0 - args.cost
+                g["fixed_n3"] += 1
         else:
             g["fixed_missing"] += 1
     conn.close()
 
-    print(f"触发（带 decision_id）{len(rows)} 条；跳过 {skipped}；成本 {args.cost}%")
-    print(f"{'段':<5}{'n':>5}{'legacy n':>9}{'fixed n':>8}{'均价H':>8}{'均价P':>8}{'均价fix':>8}{'老D+1':>8}{'新D+1':>8}{'修D+1':>8}{'老D+3':>8}{'新D+3':>8}{'修D+3':>8}")
+    print(f"触发（带 decision_id）{len(rows)} 条；跳过 {skipped}；成本 {args.cost}%（净 = 毛 - 成本）")
+    print(f"{'段':<5}{'n':>5}{'legacy n':>9}{'fixed n':>8}{'均价H':>8}{'均价P':>8}{'均价fix':>8}{'老D+1净':>9}{'新D+1净':>9}{'修D+1净':>9}{'老D+3净':>9}{'新D+3净':>9}{'修D+3净':>9}")
     for seg in ("shadow_legacy", "new"):
         g = groups.get(seg)
         if not g or not g["n1"]:
@@ -135,12 +146,14 @@ def main() -> int:
         ln = g["legacy_n"] or 1
         an = g["n1"] or 1
         fn = g["fixed_n"] or 1
-        n3 = g["n3"] or 1
+        ln3 = g["legacy_n3"] or 1
+        an3 = g["actual_n3"] or 1
+        fn3 = g["fixed_n3"] or 1
         print(
             f"{seg:<5}{g['n']:>5}{g['legacy_n']:>9}{g['fixed_n']:>8}"
             f"{g['legacy_sum'] / ln:>8.2f}{g['actual_sum'] / an:>8.2f}{g['fixed_sum'] / fn:>8.2f}"
             f"{g['legacy_ret1'] / ln:>+8.2f}{g['actual_ret1'] / an:>+8.2f}{g['fixed_ret1'] / fn:>+8.2f}"
-            f"{g['legacy_ret3'] / n3:>+8.2f}{g['actual_ret3'] / n3:>+8.2f}{g['fixed_ret3'] / n3:>+8.2f}"
+            f"{g['legacy_ret3'] / ln3:>+8.2f}{g['actual_ret3'] / an3:>+8.2f}{g['fixed_ret3'] / fn3:>+8.2f}"
         )
     print("\n说明：老=买在昨高 H；新=实际现价 P；修=决策区间/触发位；三者同一 D+1/D+3 收盘出场。")
     print("legacy n = 当天 P>=H、老判据会触发的条数；fixed n = 决策能给出有效入场价的条数。")

@@ -53,7 +53,8 @@ def main() -> int:
     ).fetchall()
 
     buckets = defaultdict(lambda: {
-        "n": 0, "filled": 0, "stop": 0, "target": 0, "time": 0,
+        "n": 0, "filled": 0, "mature": 0, "truncated": 0,
+        "stop": 0, "target": 0, "time": 0,
         "gross": 0.0, "net": 0.0, "win": 0, "loss": 0,
         "win_sum": 0.0, "loss_sum": 0.0, "no_data": 0, "quarantine": 0,
     })
@@ -69,10 +70,14 @@ def main() -> int:
         if ex_rights_blocked(days):
             b["quarantine"] += 1
             continue
-        entry = entry_price(mode, days[0], d["price_high"], d["trigger_level"])
+        entry = entry_price(mode, days[0], d["price_low"], d["price_high"], d["trigger_level"])
         if entry is None or entry <= d["abandon"]:
             continue
         b["filled"] += 1
+        if len(days) < args.hold:
+            b["truncated"] += 1
+            continue
+        b["mature"] += 1
         stop = d["abandon"]
         target = entry + args.k * (entry - stop)
         result = simulate_exit(days, entry, stop, exit="target", k=args.k, hold=args.hold)
@@ -97,9 +102,11 @@ def main() -> int:
 
     summary = {}
     for mode, b in sorted(buckets.items()):
-        f = b["filled"]
+        f = b["mature"]
         summary[mode] = {
-            "n": b["n"], "filled": f, "fill_rate": round(f / b["n"] * 100, 1) if b["n"] else 0.0,
+            "n": b["n"], "filled": b["filled"], "mature": f,
+            "truncated": b["truncated"],
+            "fill_rate": round(b["filled"] / b["n"] * 100, 1) if b["n"] else 0.0,
             "stop": b["stop"], "target": b["target"], "time": b["time"],
             "win": b["win"], "loss": b["loss"],
             "avg_gross": round(b["gross"] / f, 3) if f else 0.0,

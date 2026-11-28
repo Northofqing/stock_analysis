@@ -88,15 +88,15 @@ def main() -> int:
             g["legacy_would"] += 1
         g["p_sum"] += p
         g["h_sum"] += h
-        new1 = (n1 / p - 1.0) * 100.0
-        old1 = (n1 / h - 1.0) * 100.0
+        new1 = (n1 / p - 1.0) * 100.0 - args.cost
+        old1 = (n1 / h - 1.0) * 100.0 - args.cost
         g["new1"] += new1
         g["old1"] += old1
         g["n1"] += 1
         g["diff1_sum"] += old1 - new1
         if n3:
-            new3 = (n3 / p - 1.0) * 100.0
-            old3 = (n3 / h - 1.0) * 100.0
+            new3 = (n3 / p - 1.0) * 100.0 - args.cost
+            old3 = (n3 / h - 1.0) * 100.0 - args.cost
             g["new3"] += new3
             g["old3"] += old3
             g["n3"] += 1

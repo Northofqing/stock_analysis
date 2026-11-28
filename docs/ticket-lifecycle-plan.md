@@ -6138,6 +6138,11 @@ open decision context（13 只未过期），原 new 逻辑会跳过其余 58 �
 实际触发分支已查（`ticket_event.occurrence_identity` 为 decision_id 即 new_ctx，
 为空即 legacy）：
 
+> **2026-11-28 更正**：这里用 `occurrence_identity` 非空判断 `new_ctx` 是错的。
+> shadow 模式在 11-16 15:15:40 CST 之前也会写入 decision_id，实际仍按 legacy
+> 触发；因此下表及后续 pre/post `new_ctx` 表不能用于判据归因，已被文末
+> “2026-11-28 审计更正”一节取代，仅保留作历史记录。
+
 | 段 | legacy | new_ctx |
 |---|---|---|
 | pre-11-16 | 222 | 116 |
@@ -6292,9 +6297,12 @@ breakout/auction 在触发位成交，RR 回测一直按此模拟。所以不是
   `ticket_d16_verify.sh`）：查询失败 exit 2；当日无决策报 PENDING（exit 0，
   不打印 PASS）；有决策时逐行核对 trail_pct=3.0、exit_rule=trail3、
   target/expected_r 成对且 target>high、target 公式、expected_r=1.5；
-  任一不满足 exit 1。已用合成库测过 PASS/FAIL/PENDING/查询失败四态。
+  **price_high > abandon 时 target/expected_r 必填**（生产公式可计算，
+  不能两列都为 NULL 混过）；任一不满足 exit 1。已用合成库测过
+  PASS / 缺两列 FAIL / high<=abandon 允许空 / PENDING / 查询失败五态。
   修正前实测：注入 SQLite 查询失败仍打印 “PASS：四列已开始写入” 并 exit 0；
-  现已改为查询失败 exit 2。
+  另实测 high=10、abandon=9、target/expected_r 同时留空时旧脚本返回 0/PASS；
+  现已分别改为查询失败 exit 2、缺列 exit 1。
 
 #### 第二版（2026-11-28 20:21，审计修正）
 
@@ -6346,18 +6354,24 @@ cargo test --lib round_trip_cost_matches_d4_formula_with_minimum_commission
 - “115 笔提案全部无法成交 / 区间不可达”：错误。旧回放按 `code+as_of`
   找最新提案；313 条带 decision_id 的触发全部可按
   `ticket_event.occurrence_identity = ticket_decision.decision_id` 找到原提案。
-  旧条件 307 条找不到、6 条找错。修正后 fixed 成交 102/124（shadow_legacy）、
-  115/126（new）；unified 成交 113/124、119/127，不是 0。
+  旧条件 307 条找不到、6 条找错。修正后 fixed 成交 89/124（shadow_legacy）、
+  109/126（new）；unified 成交 97/124、113/127，不是 0。fixed 比首版少
+  是因为第二版又去掉了“触发日拿 open/low 博触发前价格”的样本，不是行情缺失。
 - “回踩 -5.34% / 全负”：回踩成交价 bug。旧 `ticket_rr_eval.entry_price`
   在低开时仍记 `price_high`；39 笔回踩中 10 笔入价高于当日最高价
   （301077：区间 20.56–20.97，次日只交易 17.11–18.95，旧记 20.97）。
-  修正为“开盘已在上沿之下按开盘价，否则穿越上沿按上沿”后，39 笔回踩 0 笔
-  不可能价；matrix 371 笔交易 0 笔 `entry > day high`；research 表 32 条
-  pullback 也是 0 条。旧回踩数字全部作废。
+  修正后生产要求价格进入 `[price_low, price_high]`：全天低于下沿且未回到
+  下沿不成交；开盘在下沿之下、盘中回到下沿按下沿；开盘在上沿之上、盘中
+  回到上沿按上沿；开盘在区间内按开盘价。研究库现在 33 笔 pullback，
+  0 笔 `entry > day high`、0 笔 `entry < day_low`；688691 这类次日最高
+  54.20 < 下沿 55.34 的记录不再成交。matrix 已只统计成熟样本（178 笔），
+  不再把 371 笔含截断窗口的结果当收益。旧回踩数字全部作废。
 - 成熟样本重复计数：`data_version` 原覆盖 as_of-7..+10 自然日，补第 6 根 bar
-  会换版本，同一决策留两条 complete。现改为前 3 根 + 恰好 hold 根前向 bar
-  哈希，并在填表前删除同 decision/study 旧行；研究库从 378/180 变为
-  371/177，每决策唯一。合成库实测 5 根=1、6 根=1、窗口内改停牌=0。
+  会换版本，同一决策留两条 complete。现改为前 3 根 + **as_of 根** + 恰好
+  hold 根前向 bar 哈希（提案日收盘变化会改变 pre3，必须进入版本），并在
+  填表前删除同 decision/study 旧行；研究库从 378/180 变为 371/177，
+  再因纳入 as_of 根变为 **372/178**，每决策唯一。合成库实测 5 根=1、
+  6 根=1、提案日收盘改动 data_version 必变、提案前一根停牌 quarantine=1。
 
 ### 修正后的数字（2026-11-28 重跑）
 
@@ -6365,25 +6379,37 @@ cargo test --lib round_trip_cost_matches_d4_formula_with_minimum_commission
   shadow_legacy <=3% +0.54（n=152）、3~10% -0.27（n=121）、>10% -1.92（n=68）；
   new <=3% -3.53（n=70）、3~10% -3.37（n=29）、>10% -1.38（n=26）。
   描述性统计，未做显著性；pre/post 仍受时间/regime 混杂，不能写成“切换导致”。
-- `ticket_policy_same_batch.py`（313 条全部命中）：shadow_legacy n=124、
-  P>=H 124、老 H +0.51 vs 实际 P -0.89（差 +1.40）；new n=126、P>=H 110、
-  老 -2.03 vs 实际 -2.82（差 +0.51）。
-- `ticket_policy_shadow_compare.py` / `ticket_policy_unified.py`：
-  shadow_legacy fixed D+1 +0.65、new fixed -2.14；unified +0.63 / -2.20。
-  fixed 都有成交，不是 0；但 new 仍为负，且没有控制时间和 regime。
-- 回踩：39 笔成交、0 不可能价；matrix trail3 的 pullback 桶
-  （board_rotation <=3% n=9 +1.98、news <=3% n=11 +0.04、
-  board_rotation_pm <=3% n=7 -2.37）是修正后口径。
-- Q3：expert_eval 208 入样，`position_quantity` 缺失 205（未知），仅 3 条
-  可分组；改为按 `created_at` / `trades.traded_at` 触发前截止，无流水不再
-  COALESCE 成 0。
+- `ticket_policy_same_batch.py`（313 条全部命中；表内已扣 0.112% 成本）：
+  shadow_legacy n=124、P>=H 124、老 H +0.40 vs 实际 P -1.00（差 +1.40）；
+  new n=126、P>=H 110、老 -2.43 vs 实际 -2.93（差 +0.51）。
+  毛收益对应老 -2.31 / 实际 -2.82；之前方案写的老 -2.03 是抄数错误，
+  已订正。
+- `ticket_policy_shadow_compare.py`：触发日只允许用事件现价 P（不再拿当日
+  open/low 博触发前价格），并按 fixed/legacy 各自 D+3 分母计算。结果
+  shadow_legacy fixed n=89、D+1 -0.67、new fixed n=109、D+1 -3.32（均净）；
+  legacy D+1 +0.40 / -2.15，actual -1.00 / -2.93。fixed n 下降是去掉
+  “触发前 open/low”样本后的诚实结果，不是行情缺失。
+- `ticket_policy_unified.py`：统一回放尊重触发时刻（j=0 只用 P）、提案
+  `valid_until` 和 `abandon`；结果 shadow_legacy unified 97/124、
+  D+1 -0.50，new 113/127、D+1 -3.35（净）。旧“171 笔取触发前开盘价、
+  18 笔在到期后成交”的口径已废弃。
+- 回踩：matrix 仅成熟样本 178 笔、fill 369、truncated 191；pullback 桶
+  成熟数分别为 news <=3% 1、board_rotation <=3% 7、
+  board_rotation_pm <=3% 3，**都低于 min_n=10，不能据此给正负结论**。
+  旧的 +1.98 / +0.04 / -2.37 是含未成熟样本的错数，已撤回。
+- Q3：expert_eval 208 入样，`position_quantity` 缺失 208；3 条流水回填
+  全部是 `source=manual, reason=virtual` 的 1,000 股虚拟买入（600584/
+  603031/603052），按券商台账口径排除；流水净额 <=0 不能证明“无底仓”，
+  因此 Q3 现在 has_position/no_position 都是 0，确认组不能评估。
 - 因子：涨停/龙虎榜/phase/新闻改为触发日前一交易日；概念数仍是当前快照
   （非 PIT）。PIT 修正后的组合打分：G0 +0.87、G1 -4.34、G2 -6.06，
   只能当线索，不能直接用于早盘排序。
 - 影子：`paper_all_in_shadow` 的 complete 改为必须走完 hold 根；decision
   取 `as_of < trade_date` 且 `created_at <= trade ts`；pre3 用前一交易日收盘。
-  当前 trail3 仍 0 fills（多数 paper buy 没有前一日 ticket_decision），
-  这是真实缺口，不是“样本外通过”。
+  观察桶（news 3~10%）现在独立记账：只进 fills.observation，不占仓位、
+  不动现金；合成回放从“正式交易被挤掉 0 笔”变为 1 笔。当前 trail3 仍
+  0 fills（多数 paper buy 没有前一日 ticket_decision），这是真实缺口，
+  不是“样本外通过”。
 
 ### 6.8 预注册污染记录
 
@@ -6395,26 +6421,39 @@ cargo test --lib round_trip_cost_matches_d4_formula_with_minimum_commission
 
 ### 本轮已补
 
+- D16 验收补 `price_high > abandon` 时 target/expected_r 必填断言；历史
+  620 条提案中 605 条满足该条件，旧脚本对同时留空会误报 PASS，现已 FAIL。
 - 旧库/旧备份升级：`create_schema` 用 `PRAGMA table_info` 检测并 `ALTER TABLE`
   补四列；`ticket_event` 先去重再建唯一索引，失败不再 `.ok()` 吞掉。
   合成旧库测试覆盖补列、去重、索引。
 - L2：增加“请求返回后再次检查截止时间”，避免最后一只跨线后仍安装超时索引；
-  单请求本身的阻塞超时仍未包，最坏仍可拖 35s 才被拒绝。
+  单请求本身的阻塞超时仍未包，最坏仍可拖 35s 才被拒绝。若最后一只在第 120 秒
+  前开始、第一次失败后仍退避 800ms 再试一次，整批最坏约 191 秒才返回；
+  文档不再按 120 秒描述上限。
 - 看护：marker 缺失检查移到 CPU/停滞分支之前，卡死时不会错过唯一重启机会；
   工作日休市（非周末节假日）仍可能误重启，因为脚本还没有交易日历判断。
-- 财务第二源：资产负债表按利润表同一 `report_date` 取；四项缺一返回
-  `MISSING_VALUES`，跨期返回 `PERIOD_MISMATCH`，自测覆盖。
-- Q3：按事件 `created_at` / `trades.traded_at` 截止，无流水保持未知。
+- 财务：第二来源按利润表同一报告期取资产负债表；主源也分别读 Income/
+  Balance 的 `report_period/announced_on`，两者跨期直接 `PERIOD_MISMATCH`。
+  合成样例（Q3 利润 + Q2 资产 + Q3 第二源）已覆盖；11-28 的 302 份缓存
+  两张表同为期，当前批次未命中该缺陷。
+- Q3：按事件 `created_at` / `trades.traded_at` 截止；排除
+  `source='manual' AND reason='virtual'` 与 `snapshot_inferred`；流水净额
+  仅 >0 时才回填“有底仓”，<=0 保持未知。3 条回填全部是虚拟买入，已不再
+  计入；Q3 当前 n=0，确认组不能评估。
 - 因子：涨停/龙虎榜/phase/新闻改前一交易日；概念数仍未 PIT。
 - 6.8 旁路：`ticket_pre3_gain_audit.py` 加 `--n-only`，确认窗口可只报样本量。
+- 观察桶：`paper_all_in_shadow` 的 observation 不再占 `position`/现金，
+  合成回放中正式桶交易从被挤掉变为 1 笔。
 
 ### 本轮仍开放
 
-- L2 单请求阻塞超时未做：最坏仍可能拖 35s 才被整批 deadline 拒绝。
+- L2 单请求阻塞超时未做：单请求最坏 35s，整批最坏约 191s（含一次退避重试）。
 - 新库/旧备份升级只在合成库测试过；生产回滚副本上尚未再跑一次升级演练。
 - 观察池看护的交易日历判断未做：工作日休市可能误判 marker 缺失。
 - gRPC 换版/B7：未提交的 gRPC 改动与两个 B7 测试失败，未处理。
 - 周报读 eval 表、M1–M16、price revision/quarantine 等仍未做。
+- 回放收益只能当口径验证：fixed/unified 已不再用触发前价格，但只有 178
+  笔成熟、pullback 桶成熟数 <10，不能据此评价生产策略的胜率。
 
 ### 复跑命令
 

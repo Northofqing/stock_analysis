@@ -18,6 +18,7 @@ from ticket_rr_eval import (
     ex_rights_blocked,
     next_days,
     pre3_bucket,
+    prior_days,
     simulate_exit,
 )
 
@@ -62,10 +63,20 @@ def main() -> int:
         if not days:
             no_bar += 1
             continue
-        if ex_rights_blocked(days):
+        as_of_bar = src.execute(
+            "SELECT date, open, high, low, close, pct_chg, is_suspended, volume, data_source "
+            "FROM stock_daily WHERE code=? AND date=?",
+            (d["code"], d["as_of"]),
+        ).fetchone()
+        pre_window = list(reversed(prior_days(src, d["code"], d["as_of"], 3)))
+        if as_of_bar is not None:
+            pre_window.append(as_of_bar)
+        if ex_rights_blocked(pre_window + list(days)):
             quarantine += 1
             continue
-        entry = entry_price(d["entry_mode"], days[0], d["price_high"], d["trigger_level"])
+        entry = entry_price(
+            d["entry_mode"], days[0], d["price_low"], d["price_high"], d["trigger_level"]
+        )
         if entry is None or entry <= d["abandon"]:
             skipped += 1
             continue

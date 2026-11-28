@@ -44,6 +44,7 @@ def main() -> int:
             ("2026-11-16", 10, 10.2, 9.8, 10),
             ("2026-11-17", 10, 10.3, 9.9, 10.1),
             ("2026-11-18", 10.1, 10.4, 10, 10.2),
+            ("2026-11-19", 10.2, 10.5, 10.1, 10.3),
             ("2026-11-20", 10.3, 10.8, 10.2, 10.7),
             ("2026-11-23", 10.7, 11, 10.6, 10.9),
             ("2026-11-24", 10.9, 11.2, 10.8, 11.1),
@@ -97,7 +98,31 @@ def main() -> int:
         assert (rows2, complete2) == (1, 1), (rows2, complete2)
         assert version2 == version, (version, version2)
 
+        # 提案日收盘变动：pre3 会变，data_version 必须跟着变，不能复用旧版本。
         con = sqlite3.connect(db)
+        con.execute(
+            "UPDATE stock_daily SET close=11.5 WHERE code='TEST01' AND date='2026-11-19'"
+        )
+        con.commit()
+        con.close()
+        rows4, complete4, version4 = run()
+        assert (rows4, complete4) == (1, 1), (rows4, complete4)
+        assert version4 != version, (version, version4)
+
+        # 提案前一根停牌：隔离窗口必须包含 pre3，不能只查前向 bar。
+        con = sqlite3.connect(db)
+        con.execute(
+            "UPDATE stock_daily SET is_suspended=1 WHERE code='TEST01' AND date='2026-11-18'"
+        )
+        con.commit()
+        con.close()
+        rows5, complete5, _ = run()
+        assert rows5 == 0, (rows5, complete5)
+
+        con = sqlite3.connect(db)
+        con.execute(
+            "UPDATE stock_daily SET is_suspended=0 WHERE code='TEST01' AND date='2026-11-18'"
+        )
         con.execute(
             "UPDATE stock_daily SET is_suspended=1 WHERE code='TEST01' AND date='2026-11-23'"
         )

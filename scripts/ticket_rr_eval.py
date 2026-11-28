@@ -59,13 +59,22 @@ def pre3_bucket(conn: sqlite3.Connection, code: str, as_of: str) -> str:
     return ">10%"
 
 
-def entry_price(mode: str, first, price_high: float, trigger_level: float) -> float | None:
+def entry_price(
+    mode: str, first, price_low: float, price_high: float, trigger_level: float
+) -> float | None:
     if mode == "pullback":
-        # 限价买在 price_high：若开盘已低于上沿，成交价是开盘价（更优），
-        # 不能记成 price_high；只有低开穿越上沿时才是 price_high。
-        if first["open"] <= price_high:
-            return first["open"]
-        return price_high if first["low"] <= price_high else None
+        # 生产要求价格进入 [low, high] 区间；全天在区间外（尤其低于下沿）
+        # 不能成交。开盘在下沿之下但盘中回到下沿，按下沿；开盘在上沿之上
+        # 但盘中回到上沿，按上沿；开盘在区间内按开盘价。
+        if price_low is not None and first["high"] < price_low:
+            return None
+        if price_high is not None and first["low"] > price_high:
+            return None
+        if price_low is not None and first["open"] < price_low:
+            return price_low
+        if price_high is not None and first["open"] > price_high:
+            return price_high
+        return first["open"]
     if mode == "auction_reference":
         return first["open"] if first["open"] >= trigger_level else None
     return max(trigger_level, first["open"]) if first["high"] >= trigger_level else None
@@ -89,22 +98,24 @@ def data_version(
     hold: int = 5,
     include_as_of: bool = False,
 ) -> str:
-    """评估窗口（前 3 根 + 后 hold 根）OHLC + data_source 的内容哈希。
+    """评估窗口（前 3 根 + as_of 根 + 后 hold 根）OHLC + data_source 的内容哈希。
 
     只哈希该决策实际用到的窗口，避免“补第 6 根日线就换 data_version”
     进而把同一决策重复计成熟样本。`include_as_of=True` 用于 as_of 本身
-    是入场日（paper 影子）的场景。
+    是入场日（paper 影子）的场景；`False` 用于 as_of 是提案日、入场在其
+    后一天（trail3 评估）的场景。as_of 根必须纳入，否则提案日收盘变化
+    会改变 pre3 而 data_version 不变。
     """
     prior = list(reversed(prior_days(conn, code, as_of, 3)))
     rows = list(prior)
+    cur = conn.execute(
+        "SELECT date, open, high, low, close, volume, data_source "
+        "FROM stock_daily WHERE code=? AND date=?",
+        (code, as_of),
+    ).fetchone()
+    if cur is not None:
+        rows.append(cur)
     if include_as_of:
-        cur = conn.execute(
-            "SELECT date, open, high, low, close, volume, data_source "
-            "FROM stock_daily WHERE code=? AND date=?",
-            (code, as_of),
-        ).fetchone()
-        if cur is not None:
-            rows.append(cur)
         rows.extend(next_days(conn, code, as_of, max(hold - 1, 0)))
     else:
         rows.extend(next_days(conn, code, as_of, hold))
@@ -194,12 +205,18 @@ def self_test() -> int:
     r = simulate_exit(days, 10, 8.0, exit="trail", trail=3, hold=2)
     assert r.exit_kind == "time" and r.exit_date == "d1", r
 
-    # 回踩限价：低开到上沿之下，成交价是开盘价，不能记成 price_high
-    assert entry_price("pullback", _bar("d0", 18.0, 18.95, 17.11, 18.0), 20.97, 21.0) == 18.0
+    # 回踩必须进入 [low, high]：低开到上沿之下但仍在区间内，成交价是开盘价
+    assert entry_price("pullback", _bar("d0", 18.0, 18.95, 17.11, 18.0), 17.5, 20.97, 21.0) == 18.0
     # 高开后回落到上沿：成交价是上沿
-    assert entry_price("pullback", _bar("d0", 21.0, 21.5, 20.5, 21.0), 20.97, 21.0) == 20.97
+    assert entry_price("pullback", _bar("d0", 21.0, 21.5, 20.5, 21.0), 17.5, 20.97, 21.0) == 20.97
     # 全天没碰到上沿：不成交
-    assert entry_price("pullback", _bar("d0", 22.0, 22.2, 21.5, 22.0), 20.97, 21.0) is None
+    assert entry_price("pullback", _bar("d0", 22.0, 22.2, 21.5, 22.0), 17.5, 20.97, 21.0) is None
+    # 全天低于下沿：不成交（生产要求进入区间）
+    assert entry_price("pullback", _bar("d0", 54.0, 54.2, 53.0, 54.1), 55.34, 56.0, 56.0) is None
+    # 开盘低于下沿、盘中回到下沿：按下沿成交
+    assert entry_price("pullback", _bar("d0", 54.0, 55.5, 53.0, 55.0), 55.34, 56.0, 56.0) == 55.34
+    # 开盘低于下沿、全天没回到下沿：不成交
+    assert entry_price("pullback", _bar("d0", 54.0, 55.0, 53.0, 54.5), 55.34, 56.0, 56.0) is None
 
     # 除权/停牌门
     assert ex_rights_blocked([_bar("d0", 10, 10, 9, 9, pct=-35)]) is True
