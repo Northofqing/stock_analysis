@@ -6288,6 +6288,9 @@ breakout/auction 在触发位成交，RR 回测一直按此模拟。所以不是
   执行各 0.01–0.03s）。注意 `-- --exact` 配部分路径会匹配 0 条（实测），
   复跑命令不带 `--exact`；四列真实写入要等 11-30 15:40 下一批提案，
   不能在 11-28 宣布“已验收”。
+- 11-30 16:00 已建一次性 Hermes cron（job `1de525dfcce9`，脚本
+  `ticket_d16_verify.sh`）：当日无决策报 PENDING，有决策但 `target_price`
+  全 NULL 报 FAIL 并 exit 1。
 
 ### 仍未做（不是今天能凭名字建的）
 
