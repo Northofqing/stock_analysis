@@ -6284,8 +6284,10 @@ breakout/auction 在触发位成交，RR 回测一直按此模拟。所以不是
 - `BuildIdentity` 的 source/binary/contract 漂移是观测告警（不阻断），
   因为运行根源码改动未同步 pin；不是启动失败。
 - 测试：`ticket_lifecycle` occurrence 幂等、`ticket_decision` 四列落库、
-  `ticket_weekly_report` 成本公式三条单测见下；四列真实写入要等 11-30 15:40
-  下一批提案，不能在 11-28 宣布“已验收”。
+  `ticket_weekly_report` 成本公式三条单测全部通过（lib test harness 编译 15m24s，
+  执行各 0.01–0.03s）。注意 `-- --exact` 配部分路径会匹配 0 条（实测），
+  复跑命令不带 `--exact`；四列真实写入要等 11-30 15:40 下一批提案，
+  不能在 11-28 宣布“已验收”。
 
 ### 仍未做（不是今天能凭名字建的）
 
@@ -6305,7 +6307,7 @@ sqlite3 "file:$DB?mode=ro" "SELECT name FROM sqlite_master WHERE type='index' AN
 sqlite3 "file:$RESEARCH?mode=ro" "SELECT eval_rule_version,COUNT(*),SUM(complete) FROM ticket_outcome_eval GROUP BY 1;"
 python3 scripts/ticket_outcome_eval_daily.py   # 成功无 stdout，日志写 logs/ticket_outcome_eval.log
 
-cargo test --lib ticket_lifecycle::tests::append_event_is_idempotent_per_occurrence_identity -- --exact
-cargo test --lib ticket_decision::tests::proposal_roundtrips_and_status_closes_open_window -- --exact
-cargo test --lib ticket_weekly_report::tests::round_trip_cost_matches_d4_formula_with_minimum_commission -- --exact
+cargo test --lib append_event_is_idempotent_per_occurrence_identity
+cargo test --lib proposal_roundtrips_and_status_closes_open_window
+cargo test --lib round_trip_cost_matches_d4_formula_with_minimum_commission
 ```
