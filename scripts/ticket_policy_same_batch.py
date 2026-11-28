@@ -104,7 +104,7 @@ def main() -> int:
     conn.close()
 
     print(f"触发（带 decision_id）{len(rows)} 条；跳过 {skipped}；成本 {args.cost}%（净 = 毛 - 成本）")
-    print(f"{'段':<5}{'n':>5}{'P>=H':>7}{'均价P':>8}{'均价H':>8}{'新D+1':>9}{'老D+1':>9}{'差':>7}{'老-新D+3':>10}")
+    print(f"{'段':<5}{'n':>5}{'P>=H':>7}{'均价P':>8}{'均价H':>8}{'新D+1净':>9}{'老D+1净':>9}{'差':>7}{'老-新D+3净':>11}")
     for seg in ("shadow_legacy", "new"):
         g = groups.get(seg)
         if not g or not g["n1"]:

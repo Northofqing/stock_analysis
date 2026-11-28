@@ -6,12 +6,14 @@ stock_daily，按 entry_mode 回测“入场/止损/目标”的期望，验证�
 收益大于风险。只读，不写库。
 
 入场规则（共享 ticket_rr_eval.entry_price）：
-- pullback        : 开盘 <= price_high 按开盘价；否则最低 <= price_high 按 price_high
+- pullback        : 次日价格进入 [price_low, price_high] 才成交；开盘在区间内
+                    按开盘，低开回到下沿按下沿，高开回到上沿按上沿
 - auction_reference: 次日开盘 >= trigger_level，按开盘价成交
 - breakout        : 次日最高 >= trigger_level，按 max(trigger, 开盘) 成交
 
 止损 = abandon；目标 = entry + k * (entry - abandon)。
 止损优先：同一天先判止损。持有 hold 个交易日，到期按收盘平仓。
+只统计走完 hold 根日线的成熟样本；未满窗口只报 truncated，不计收益。
 """
 from __future__ import annotations
 

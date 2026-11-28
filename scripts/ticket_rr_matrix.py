@@ -8,10 +8,12 @@
 
 入场规则与 ticket_rr_backtest.py 一致；退出默认口径已改为 T+1 / 前一日 peak / 跳空开盘
 （2026-11-26 修正），ticket_rr_backtest.py 仍是旧口径，两者数值不可直接对比：
-- pullback: 开盘 <= price_high 按开盘价；否则最低 <= price_high 按 price_high
+- pullback: 次日价格必须进入 [price_low, price_high]；开盘在区间内按开盘，
+  低开回到下沿按下沿，高开回到上沿按上沿，全天在区间外不成交
 - auction_reference: 次日开盘 >= trigger_level，按开盘价
 - breakout: 次日最高 >= trigger_level，按 max(trigger, 开盘)
 止损 = abandon，目标 = entry + k*(entry-abandon)，止损优先。
+只统计走完 hold 根日线的成熟样本；未满窗口只报 truncated，不计收益。
 只读，不写库。
 """
 from __future__ import annotations
