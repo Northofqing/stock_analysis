@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """多因子组合：连板 × 龙虎榜净买 × 市场 phase。只读。
 
+PIT：涨停池/龙虎榜/市场 phase 取触发日的前一交易日；盘中触发时当日收盘后
+才生成的数据不可见。概念数仍是当前快照（非 PIT），只作线索。
+
 在 ticket_factor_buckets.py 的单因子基础上，测组合与简单打分：
 - A 连板(>=2)
 - B 龙虎榜净买(>0)
@@ -61,17 +64,21 @@ def main() -> int:
         r3 = (n3 / p - 1.0) * 100.0 - COST if n3 else None
         total += 1
         code, d = ev["code"], ev["d"]
+        prev = dates[i - 1] if i > 0 else None
+        if prev is None:
+            continue
 
+        # PIT：盘中触发时当日涨停池/龙虎榜/phase 尚未生成，取前一交易日。
         lu = conn.execute(
-            "SELECT streak FROM limit_up_pool_daily WHERE trade_date=? AND code=?", (d, code)
+            "SELECT streak FROM limit_up_pool_daily WHERE trade_date=? AND code=?", (prev, code)
         ).fetchone()
         streak = lu["streak"] if lu and lu["streak"] is not None else 0
         lhb = conn.execute(
-            "SELECT net_amount FROM lhb_daily WHERE trade_date=? AND code=?", (d, code)
+            "SELECT net_amount FROM lhb_daily WHERE trade_date=? AND code=?", (prev, code)
         ).fetchone()
         net_buy = lhb is not None and (lhb["net_amount"] or 0.0) > 0
         regime = conn.execute(
-            "SELECT phase FROM market_regime_daily WHERE trade_date=?", (d,)
+            "SELECT phase FROM market_regime_daily WHERE trade_date=?", (prev,)
         ).fetchone()
         phase = regime["phase"] if regime and regime["phase"] else ""
         ferment = phase == "ferment"
@@ -102,7 +109,7 @@ def main() -> int:
         m1 = sum(r1) / len(r1)
         m3 = sum(r3) / len(r3) if r3 else 0.0
         print(f"{name:<18}{len(r1):>5}{m1:>+8.2f}%{win:>7.1f}%{m3:>+8.2f}%")
-    print("\n说明：组合样本很小，只用于筛假设；概念/phase 为当前快照或当日值，未做 PIT。")
+    print("\n说明：组合样本很小，只用于筛假设；涨停/龙虎榜/phase/新闻已取触发日前一交易日，概念数仍是当前快照（非 PIT）。")
     return 0
 
 

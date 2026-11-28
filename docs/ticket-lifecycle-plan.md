@@ -6289,8 +6289,12 @@ breakout/auction 在触发位成交，RR 回测一直按此模拟。所以不是
   复跑命令不带 `--exact`；四列真实写入要等 11-30 15:40 下一批提案，
   不能在 11-28 宣布“已验收”。
 - 11-30 16:00 已建一次性 Hermes cron（job `1de525dfcce9`，脚本
-  `ticket_d16_verify.sh`）：当日无决策报 PENDING，有决策但 `target_price`
-  全 NULL 报 FAIL 并 exit 1。
+  `ticket_d16_verify.sh`）：查询失败 exit 2；当日无决策报 PENDING（exit 0，
+  不打印 PASS）；有决策时逐行核对 trail_pct=3.0、exit_rule=trail3、
+  target/expected_r 成对且 target>high、target 公式、expected_r=1.5；
+  任一不满足 exit 1。已用合成库测过 PASS/FAIL/PENDING/查询失败四态。
+  修正前实测：注入 SQLite 查询失败仍打印 “PASS：四列已开始写入” 并 exit 0；
+  现已改为查询失败 exit 2。
 
 ### 仍未做（不是今天能凭名字建的）
 
@@ -6299,8 +6303,9 @@ breakout/auction 在触发位成交，RR 回测一直按此模拟。所以不是
   不建空表。
 - 周报读 `ticket_outcome_eval`：Rust 跨库读取会改 BR-183 hash，留到下一批单独部署。
 - 6.8 确认窗口：11-27 首批 4 条、12-01 17 笔、12-07/12-08 第 20 日；时间门未到。
-- 策略结论未变：新判据在 shadow 阶段已负（pre <=3% -0.26、3~10% -0.61、>10% -2.25；
-  post -4.19/-6.14/-3.16），三臂全负；基础设施上线不改判。
+- 策略结论已撤回并重算：原“新判据在 shadow 阶段已负”是错误归因
+  （11-16 15:15:40 前实际是 shadow/legacy），不能作为切换放大亏损的依据；
+  见下一节 2026-11-28 审计更正。三臂全仓影子全负是另一条独立结论，未在本轮重算。
 
 ### 复跑验证
 
@@ -6313,4 +6318,104 @@ python3 scripts/ticket_outcome_eval_daily.py   # 成功无 stdout，日志写 lo
 cargo test --lib append_event_is_idempotent_per_occurrence_identity
 cargo test --lib proposal_roundtrips_and_status_closes_open_window
 cargo test --lib round_trip_cost_matches_d4_formula_with_minimum_commission
+```
+
+## 2026-11-28 审计更正（策略归因、提案关联、回踩成交、成熟样本）
+
+### 撤回的结论
+
+- “新判据在 shadow 阶段已经亏损”：错误。11-16 15:15:40 CST
+  （07:15:40 UTC）之前 `TICKET_ENTRY_POLICY=shadow`，实际按 legacy 触发，
+  `decision_id` 只是影子上下文；11-16 上午 9 条（`created_at`
+  01:32–02:28 UTC）也早于切换。按 `occurrence_identity` 非空判 `new_ctx`
+  不成立。
+- “115 笔提案全部无法成交 / 区间不可达”：错误。旧回放按 `code+as_of`
+  找最新提案；313 条带 decision_id 的触发全部可按
+  `ticket_event.occurrence_identity = ticket_decision.decision_id` 找到原提案。
+  旧条件 307 条找不到、6 条找错。修正后 fixed 成交 102/124（shadow_legacy）、
+  115/126（new）；unified 成交 113/124、119/127，不是 0。
+- “回踩 -5.34% / 全负”：回踩成交价 bug。旧 `ticket_rr_eval.entry_price`
+  在低开时仍记 `price_high`；39 笔回踩中 10 笔入价高于当日最高价
+  （301077：区间 20.56–20.97，次日只交易 17.11–18.95，旧记 20.97）。
+  修正为“开盘已在上沿之下按开盘价，否则穿越上沿按上沿”后，39 笔 0 笔
+  不可能价；matrix 371 笔交易 0 笔 `entry > day high`。旧回踩数字全部作废。
+- 成熟样本重复计数：`data_version` 原覆盖 as_of-7..+10 自然日，补第 6 根 bar
+  会换版本，同一决策留两条 complete。现改为前 3 根 + 恰好 hold 根前向 bar
+  哈希，并在填表前删除同 decision/study 旧行；研究库从 378/180 变为
+  371/177，每决策唯一。合成库实测 5 根=1、6 根=1、窗口内改停牌=0。
+
+### 修正后的数字（2026-11-28 重跑）
+
+- `ticket_policy_branch_audit.py`（成本 0.112%，事件现价 P，D+1 净）：
+  shadow_legacy <=3% +0.54（n=152）、3~10% -0.27（n=121）、>10% -1.92（n=68）；
+  new <=3% -3.53（n=70）、3~10% -3.37（n=29）、>10% -1.38（n=26）。
+  描述性统计，未做显著性；pre/post 仍受时间/regime 混杂，不能写成“切换导致”。
+- `ticket_policy_same_batch.py`（313 条全部命中）：shadow_legacy n=124、
+  P>=H 124、老 H +0.51 vs 实际 P -0.89（差 +1.40）；new n=126、P>=H 110、
+  老 -2.03 vs 实际 -2.82（差 +0.51）。
+- `ticket_policy_shadow_compare.py` / `ticket_policy_unified.py`：
+  shadow_legacy fixed D+1 +0.65、new fixed -2.14；unified +0.63 / -2.20。
+  fixed 都有成交，不是 0；但 new 仍为负，且没有控制时间和 regime。
+- 回踩：39 笔成交、0 不可能价；matrix trail3 的 pullback 桶
+  （board_rotation <=3% n=9 +1.98、news <=3% n=11 +0.04、
+  board_rotation_pm <=3% n=7 -2.37）是修正后口径。
+- Q3：expert_eval 208 入样，`position_quantity` 缺失 205（未知），仅 3 条
+  可分组；改为按 `created_at` / `trades.traded_at` 触发前截止，无流水不再
+  COALESCE 成 0。
+- 因子：涨停/龙虎榜/phase/新闻改为触发日前一交易日；概念数仍是当前快照
+  （非 PIT）。PIT 修正后的组合打分：G0 +0.87、G1 -4.34、G2 -6.06，
+  只能当线索，不能直接用于早盘排序。
+- 影子：`paper_all_in_shadow` 的 complete 改为必须走完 hold 根；decision
+  取 `as_of < trade_date` 且 `created_at <= trade ts`；pre3 用前一交易日收盘。
+  当前 trail3 仍 0 fills（多数 paper buy 没有前一日 ticket_decision），
+  这是真实缺口，不是“样本外通过”。
+
+### 6.8 预注册污染记录
+
+- 11-16 之后按 pre3 的 D+1 收益已在方案/脚本中公开；
+  `ticket_expert_eval --n-only` 只挡住主脚本，`ticket_pre3_gain_audit`
+  仍默认输出收益。已给后者加 `--n-only`（默认仍输出，研究用途）。
+- 该次提前查看必须写进最终确认报告；6.8 的 Q1 结果不能当作未被查看过的
+  干净确认。
+
+### 本轮已补
+
+- 旧库/旧备份升级：`create_schema` 用 `PRAGMA table_info` 检测并 `ALTER TABLE`
+  补四列；`ticket_event` 先去重再建唯一索引，失败不再 `.ok()` 吞掉。
+  合成旧库测试覆盖补列、去重、索引。
+- L2：增加“请求返回后再次检查截止时间”，避免最后一只跨线后仍安装超时索引；
+  单请求本身的阻塞超时仍未包，最坏仍可拖 35s 才被拒绝。
+- 看护：marker 缺失检查移到 CPU/停滞分支之前，卡死时不会错过唯一重启机会；
+  工作日休市（非周末节假日）仍可能误重启，因为脚本还没有交易日历判断。
+- 财务第二源：资产负债表按利润表同一 `report_date` 取；四项缺一返回
+  `MISSING_VALUES`，跨期返回 `PERIOD_MISMATCH`，自测覆盖。
+- Q3：按事件 `created_at` / `trades.traded_at` 截止，无流水保持未知。
+- 因子：涨停/龙虎榜/phase/新闻改前一交易日；概念数仍未 PIT。
+- 6.8 旁路：`ticket_pre3_gain_audit.py` 加 `--n-only`，确认窗口可只报样本量。
+
+### 本轮仍开放
+
+- L2 单请求阻塞超时未做：最坏仍可能拖 35s 才被整批 deadline 拒绝。
+- 新库/旧备份升级只在合成库测试过；生产回滚副本上尚未再跑一次升级演练。
+- 观察池看护的交易日历判断未做：工作日休市可能误判 marker 缺失。
+- gRPC 换版/B7：未提交的 gRPC 改动与两个 B7 测试失败，未处理。
+- 周报读 eval 表、M1–M16、price revision/quarantine 等仍未做。
+
+### 复跑命令
+
+```bash
+python3 scripts/ticket_policy_branch_audit.py
+python3 scripts/ticket_policy_same_batch.py
+python3 scripts/ticket_policy_shadow_compare.py
+python3 scripts/ticket_policy_unified.py
+python3 scripts/ticket_rr_eval.py                       # self-test
+python3 scripts/ticket_outcome_eval_selftest.py          # 成熟/版本回归
+python3 scripts/financial_second_source_reconcile.py --self-test
+python3 scripts/paper_all_in_shadow.py --self-test
+python3 scripts/ticket_rr_matrix.py --exit trail --trail 3 --json
+python3 scripts/ticket_outcome_eval_fill.py
+python3 scripts/paper_all_in_shadow.py --db "$DB" --since 2026-11-01 --trail3 --json
+python3 scripts/ticket_expert_eval.py --root "$ROOT" --n-only
+cargo test --lib create_schema_backfills_old_ticket_decision_and_dedupes_events
+cargo test --lib br188_concept_index_rejects_batch_that_returns_after_deadline
 ```

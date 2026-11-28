@@ -8,7 +8,7 @@
 
 入场规则与 ticket_rr_backtest.py 一致；退出默认口径已改为 T+1 / 前一日 peak / 跳空开盘
 （2026-11-26 修正），ticket_rr_backtest.py 仍是旧口径，两者数值不可直接对比：
-- pullback: 次日最低 <= price_high，按 price_high
+- pullback: 开盘 <= price_high 按开盘价；否则最低 <= price_high 按 price_high
 - auction_reference: 次日开盘 >= trigger_level，按开盘价
 - breakout: 次日最高 >= trigger_level，按 max(trigger, 开盘)
 止损 = abandon，目标 = entry + k*(entry-abandon)，止损优先。
@@ -25,7 +25,7 @@ from collections import defaultdict
 DB_DEFAULT = "/Users/zhangzhen/.local/share/stock-analysis-runtime/data/stock_analysis.db"
 
 
-from ticket_rr_eval import ex_rights_blocked, next_days, pre3_bucket, prior_days, simulate_exit
+from ticket_rr_eval import entry_price, ex_rights_blocked, next_days, pre3_bucket, prior_days, simulate_exit
 
 
 def simulate(days, entry, stop, args):
@@ -76,16 +76,9 @@ def main() -> int:
             g["quarantine"] += 1
             continue
         first = days[0]
-        entry = None
-        if d["entry_mode"] == "pullback":
-            if first["low"] <= d["price_high"]:
-                entry = d["price_high"]
-        elif d["entry_mode"] == "auction_reference":
-            if first["open"] >= d["trigger_level"]:
-                entry = first["open"]
-        else:
-            if first["high"] >= d["trigger_level"]:
-                entry = max(d["trigger_level"], first["open"])
+        entry = entry_price(
+            d["entry_mode"], first, d["price_high"], d["trigger_level"]
+        )
         if entry is None or entry <= d["abandon"]:
             continue
         g["filled"] += 1

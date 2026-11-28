@@ -37,8 +37,9 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", required=True)
     parser.add_argument("--since", default=None)
-    parser.add_argument("--split", default="2026-11-16", help="分段日（口径切换）")
+    parser.add_argument("--switch-at", default="2026-11-16 07:15:40", help="策略切换时刻（UTC）")
     parser.add_argument("--costs", default="1.1,0.25,0.112", help="成本档 %%，逗号分隔")
+    parser.add_argument("--n-only", action="store_true", help="确认窗口内只看样本量，不看收益")
     args = parser.parse_args()
 
     con = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
@@ -51,9 +52,9 @@ def main() -> int:
             where.append("substr(e.event_at,1,10) >= ?")
             params.append(args.since)
         rows = con.execute(
-            "SELECT l.code, substr(e.event_at,1,10), e.summary "
+            "SELECT l.code, substr(e.event_at,1,10), e.summary, e.created_at "
             "FROM ticket_event e JOIN ticket_lifecycle l ON l.id=e.ticket_id "
-            f"WHERE {' AND '.join(where)} ORDER BY e.event_at",
+            f"WHERE {' AND '.join(where)} ORDER BY e.created_at",
             params,
         ).fetchall()
 
@@ -70,7 +71,7 @@ def main() -> int:
 
         groups: dict[tuple[str, str], list[tuple[float | None, float | None]]] = defaultdict(list)
         skipped = 0
-        for code, date, summary in rows:
+        for code, date, summary, created_at in rows:
             match = PRICE_RE.search(summary or "")
             if not match or date not in index:
                 skipped += 1
@@ -96,7 +97,7 @@ def main() -> int:
                 group = "3~10%"
             else:
                 group = "<=3%"
-            segment = "pre" if date < args.split else "post"
+            segment = "new" if created_at >= args.switch_at else "shadow_legacy"
             groups[(segment, group)].append((fwd1, fwd3))
     finally:
         con.close()
@@ -105,18 +106,24 @@ def main() -> int:
         print("没有 entry_triggered 事件")
         return 0
     print(f"触发事件 {len(rows)} 条；可用 {len(rows) - skipped} 条；跳过 {skipped} 条（缺前 3 日/次日数据）")
+    if args.n_only:
+        for segment in ("shadow_legacy", "new"):
+            for group in ("<=3%", "3~10%", ">10%"):
+                print(f"{segment:<14}{group:<7} n={len(groups.get((segment, group), []))}")
+        print("\nn-only：确认窗口内只报样本量，不报收益")
+        return 0
     costs = [float(value) for value in args.costs.split(",") if value.strip()]
     print(f"口径：零成本毛值 + 成本档 {costs}（paper_100 / real_4_7k / all_in）；D+1/D+3 均扣往返成本")
-    print(f"分段：pre < {args.split} <= post\n")
-    header = f"{'段':<5}{'分组':<8}{'n':>4}{'D+1胜率':>9}{'D+1毛':>9}{'D+1净':>9}{'D+3毛':>9}{'D+3净':>9}"
+    print(f"分段：shadow_legacy < {args.switch_at} <= new\n")
+    header = f"{'策略':<14}{'分组':<8}{'n':>4}{'D+1胜率':>9}{'D+1毛':>9}{'D+1净':>9}{'D+3毛':>9}{'D+3净':>9}"
     print(header)
-    for segment in ("pre", "post"):
+    for segment in ("shadow_legacy", "new"):
         for group in ("<=3%", "3~10%", ">10%"):
             samples = groups.get((segment, group), [])
             fwd1 = [x for x, _ in samples if x is not None]
             fwd3 = [y for _, y in samples if y is not None]
             if not samples:
-                print(f"{segment:<5}{group:<8}{0:>4}")
+                print(f"{segment:<14}{group:<8}{0:>4}")
                 continue
             win = sum(1 for x in fwd1 if x > 0) / len(fwd1) * 100 if fwd1 else 0
             avg1 = sum(fwd1) / len(fwd1) if fwd1 else 0

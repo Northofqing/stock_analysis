@@ -37,10 +37,11 @@ def main() -> int:
     dates = [r[0] for r in conn.execute("SELECT DISTINCT date FROM stock_daily ORDER BY date")]
     idx = {d: i for i, d in enumerate(dates)}
     rows = conn.execute(
-        "SELECT l.code, substr(e.event_at,1,10) AS d, e.occurrence_identity, e.summary "
+        "SELECT l.code, substr(e.event_at,1,10) AS d, e.occurrence_identity, e.summary, "
+        "e.created_at "
         "FROM ticket_event e JOIN ticket_lifecycle l ON l.id=e.ticket_id "
         "WHERE e.event_kind='entry_triggered' AND e.occurrence_identity IS NOT NULL "
-        "AND e.occurrence_identity <> '' ORDER BY e.event_at"
+        "AND e.occurrence_identity <> '' ORDER BY e.created_at"
     ).fetchall()
 
     def bar_on(code: str, date: str):
@@ -67,7 +68,7 @@ def main() -> int:
         "fixed_missing": 0,
     })
     skipped = 0
-    for code, date, occ, summary in rows:
+    for code, date, occ, summary, created_at in rows:
         m = PRICE_RE.search(summary or "")
         if not m or date not in idx:
             skipped += 1
@@ -85,17 +86,21 @@ def main() -> int:
             skipped += 1
             continue
         h = prev_day["high"]
-        decision = conn.execute(
-            "SELECT entry_mode, price_low, price_high, trigger_level FROM ticket_decision "
-            "WHERE code=? AND as_of=? ORDER BY created_at DESC LIMIT 1",
-            (code, date),
-        ).fetchone()
+        # 按事件自带的 decision_id 回原提案；code+as_of 会拿到另一份提案。
+        decision = None
+        if occ.startswith("td-"):
+            decision = conn.execute(
+                "SELECT entry_mode, price_low, price_high, trigger_level FROM ticket_decision "
+                "WHERE decision_id=?",
+                (occ,),
+            ).fetchone()
         fixed = None
         if decision is not None:
             mode, low, high, trigger = decision
             if high is not None and trigger is not None:
                 fixed = entry_price(mode, day, high, trigger)
-        seg = "pre" if date < args.split else "post"
+        policy = "new" if created_at >= "2026-11-16 07:15:40" else "shadow_legacy"
+        seg = policy
         g = groups[seg]
         g["n"] += 1
         g["actual_sum"] += p
@@ -121,9 +126,9 @@ def main() -> int:
             g["fixed_missing"] += 1
     conn.close()
 
-    print(f"new_ctx 触发 {len(rows)} 条；跳过 {skipped}；成本 {args.cost}%")
+    print(f"触发（带 decision_id）{len(rows)} 条；跳过 {skipped}；成本 {args.cost}%")
     print(f"{'段':<5}{'n':>5}{'legacy n':>9}{'fixed n':>8}{'均价H':>8}{'均价P':>8}{'均价fix':>8}{'老D+1':>8}{'新D+1':>8}{'修D+1':>8}{'老D+3':>8}{'新D+3':>8}{'修D+3':>8}")
-    for seg in ("pre", "post"):
+    for seg in ("shadow_legacy", "new"):
         g = groups.get(seg)
         if not g or not g["n1"]:
             continue

@@ -3,6 +3,7 @@
 
 样本：new_ctx 的 entry_triggered 事件（有 decision context）。
 收益：D+1 / D+3 收盘 / 触发日现价 P - 1，扣 0.112% 成本。
+PIT：涨停/龙虎榜/phase/新闻取触发日前一交易日；概念数仍是当前快照，非 PIT。
 每个因子单独分桶，输出 n / 均值 / 胜率；不做多因子组合，不写库。
 """
 from __future__ import annotations
@@ -56,17 +57,22 @@ def main() -> int:
         r3 = (n3 / p - 1.0) * 100.0 - COST if n3 else None
         total += 1
         code, d = ev["code"], ev["d"]
+        prev = dates[i - 1] if i > 0 else None
+        if prev is None:
+            continue
 
+        # PIT：盘中触发时，当日涨停池/龙虎榜/市场 phase 尚未生成；
+        # 一律取触发日的前一交易日，避免用收盘后才知道的信息排序。
         lu = conn.execute(
             "SELECT streak, sealed_amount, break_count FROM limit_up_pool_daily WHERE trade_date=? AND code=?",
-            (d, code),
+            (prev, code),
         ).fetchone()
         streak = lu["streak"] if lu and lu["streak"] is not None else 0
         lu_bucket = "0(未涨停)" if streak <= 0 else "1(首板)" if streak == 1 else "2-3" if streak <= 3 else ">=4"
         buckets[("涨停/连板", lu_bucket)].append((r1, r3))
 
         lhb = conn.execute(
-            "SELECT net_amount FROM lhb_daily WHERE trade_date=? AND code=?", (d, code)
+            "SELECT net_amount FROM lhb_daily WHERE trade_date=? AND code=?", (prev, code)
         ).fetchone()
         if lhb is None:
             lhb_bucket = "未上榜"
@@ -94,14 +100,14 @@ def main() -> int:
         news = conn.execute(
             "SELECT COUNT(*), SUM(impact='positive') FROM news_ai_assessment "
             "WHERE target_code=? AND date(created_at) BETWEEN date(?, '-3 day') AND ?",
-            (code, d, d),
+            (code, prev, prev),
         ).fetchone()
         cnt = news[0] if news and news[0] else 0
         news_bucket = "0" if cnt == 0 else "1-2" if cnt <= 2 else ">=3"
         buckets[("新闻条数(3d)", news_bucket)].append((r1, r3))
 
         regime = conn.execute(
-            "SELECT phase, limit_up_count FROM market_regime_daily WHERE trade_date=?", (d,)
+            "SELECT phase, limit_up_count FROM market_regime_daily WHERE trade_date=?", (prev,)
         ).fetchone()
         phase = regime["phase"] if regime and regime["phase"] else "无数据"
         buckets[("市场phase", phase)].append((r1, r3))

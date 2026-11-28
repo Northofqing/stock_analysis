@@ -27,16 +27,16 @@ def connect(db: str = DB_DEFAULT, readonly: bool = True) -> sqlite3.Connection:
 
 def prior_days(conn: sqlite3.Connection, code: str, as_of: str, n: int):
     return conn.execute(
-        "SELECT date, open, high, low, close, pct_chg, is_suspended FROM stock_daily "
-        "WHERE code=? AND date<? ORDER BY date DESC LIMIT ?",
+        "SELECT date, open, high, low, close, pct_chg, is_suspended, volume, data_source "
+        "FROM stock_daily WHERE code=? AND date<? ORDER BY date DESC LIMIT ?",
         (code, as_of, n),
     ).fetchall()
 
 
 def next_days(conn: sqlite3.Connection, code: str, as_of: str, n: int):
     return conn.execute(
-        "SELECT date, open, high, low, close, pct_chg, is_suspended FROM stock_daily "
-        "WHERE code=? AND date>? ORDER BY date LIMIT ?",
+        "SELECT date, open, high, low, close, pct_chg, is_suspended, volume, data_source "
+        "FROM stock_daily WHERE code=? AND date>? ORDER BY date LIMIT ?",
         (code, as_of, n),
     ).fetchall()
 
@@ -61,6 +61,10 @@ def pre3_bucket(conn: sqlite3.Connection, code: str, as_of: str) -> str:
 
 def entry_price(mode: str, first, price_high: float, trigger_level: float) -> float | None:
     if mode == "pullback":
+        # 限价买在 price_high：若开盘已低于上沿，成交价是开盘价（更优），
+        # 不能记成 price_high；只有低开穿越上沿时才是 price_high。
+        if first["open"] <= price_high:
+            return first["open"]
         return price_high if first["low"] <= price_high else None
     if mode == "auction_reference":
         return first["open"] if first["open"] >= trigger_level else None
@@ -78,14 +82,32 @@ def ex_rights_blocked(days) -> bool:
     return False
 
 
-def data_version(conn: sqlite3.Connection, code: str, as_of: str) -> str:
-    """窗口（as_of-3..as_of+5）OHLC + data_source 的内容哈希。"""
-    rows = conn.execute(
-        "SELECT date, open, high, low, close, volume, data_source FROM stock_daily "
-        "WHERE code=? AND date BETWEEN date(?, '-7 day') AND date(?, '+10 day') "
-        "ORDER BY date",
-        (code, as_of, as_of),
-    ).fetchall()
+def data_version(
+    conn: sqlite3.Connection,
+    code: str,
+    as_of: str,
+    hold: int = 5,
+    include_as_of: bool = False,
+) -> str:
+    """评估窗口（前 3 根 + 后 hold 根）OHLC + data_source 的内容哈希。
+
+    只哈希该决策实际用到的窗口，避免“补第 6 根日线就换 data_version”
+    进而把同一决策重复计成熟样本。`include_as_of=True` 用于 as_of 本身
+    是入场日（paper 影子）的场景。
+    """
+    prior = list(reversed(prior_days(conn, code, as_of, 3)))
+    rows = list(prior)
+    if include_as_of:
+        cur = conn.execute(
+            "SELECT date, open, high, low, close, volume, data_source "
+            "FROM stock_daily WHERE code=? AND date=?",
+            (code, as_of),
+        ).fetchone()
+        if cur is not None:
+            rows.append(cur)
+        rows.extend(next_days(conn, code, as_of, max(hold - 1, 0)))
+    else:
+        rows.extend(next_days(conn, code, as_of, hold))
     payload = "|".join(
         f"{r['date']},{r['open']},{r['high']},{r['low']},{r['close']},{r['volume']},{r['data_source']}"
         for r in rows
@@ -171,6 +193,13 @@ def self_test() -> int:
     days = [_bar("d0", 10, 11, 9.9, 10.5), _bar("d1", 10.8, 11.2, 10.8, 11.0)]
     r = simulate_exit(days, 10, 8.0, exit="trail", trail=3, hold=2)
     assert r.exit_kind == "time" and r.exit_date == "d1", r
+
+    # 回踩限价：低开到上沿之下，成交价是开盘价，不能记成 price_high
+    assert entry_price("pullback", _bar("d0", 18.0, 18.95, 17.11, 18.0), 20.97, 21.0) == 18.0
+    # 高开后回落到上沿：成交价是上沿
+    assert entry_price("pullback", _bar("d0", 21.0, 21.5, 20.5, 21.0), 20.97, 21.0) == 20.97
+    # 全天没碰到上沿：不成交
+    assert entry_price("pullback", _bar("d0", 22.0, 22.2, 21.5, 22.0), 20.97, 21.0) is None
 
     # 除权/停牌门
     assert ex_rights_blocked([_bar("d0", 10, 10, 9, 9, pct=-35)]) is True

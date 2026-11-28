@@ -94,9 +94,19 @@ def fetch_eastmoney(code: str, timeout: float = 10.0) -> dict:
         with urllib.request.urlopen(balance_req, timeout=timeout) as response:
             balance_payload = json.loads(response.read().decode("utf8"))
         balance_rows = ((balance_payload.get("result") or {}).get("data")) or []
-        if balance_rows:
-            assets = balance_rows[0].get("TOTAL_ASSETS")
-            equity = balance_rows[0].get("TOTAL_EQUITY")
+        # 资产负债表必须取与利润表同一报告期；取最新一行会把跨期数据当同期。
+        balance_row = next(
+            (
+                item
+                for item in balance_rows
+                if (item.get("REPORT_DATE") or item.get("REPORTDATE") or "")[:10]
+                == report_date
+            ),
+            None,
+        )
+        if balance_row is not None:
+            assets = balance_row.get("TOTAL_ASSETS")
+            equity = balance_row.get("TOTAL_EQUITY")
     except Exception as error:
         print(f"{code} 资产负债表取数失败: {error}", file=sys.stderr)
     return {
@@ -185,10 +195,13 @@ def compare(primary: dict, second: dict) -> dict:
             "second": second.get(field),
             "relative_diff": diff,
         }
-    comparable = [item for item in fields.values() if item["relative_diff"] is not None]
     divergent = [name for name, item in fields.items() if item["relative_diff"] is not None and item["relative_diff"] > THRESHOLD]
     missing = [name for name, item in fields.items() if item["relative_diff"] is None]
-    if not comparable:
+    if missing:
+        # 四项必须同报告期齐全；缺资产/权益时营收净利吻合也不能叫 MATCH。
+        status = "MISSING_VALUES"
+    elif not primary.get("report_date") or not second.get("report_date"):
+        # 报告期无法核对，不能判 MATCH。
         status = "MISSING_VALUES"
     elif divergent:
         status = "DIVERGENT"
@@ -348,6 +361,44 @@ def self_test() -> int:
         status, summary = run(base, "2026-11-19", second)
         assert status == 1, summary
         assert summary["non_match"][0]["status"] == "DIVERGENT", summary
+
+        # 缺资产/权益：营收净利吻合也不能判 MATCH
+        (second / "600396.json").write_text(
+            json.dumps(
+                {
+                    "code": "600396",
+                    "report_date": "2026-10-29",
+                    "currency": "CNY",
+                    "revenue": primary["revenue"],
+                    "net_profit": primary["net_profit"],
+                    "total_assets": None,
+                    "equity": None,
+                }
+            ),
+            encoding="utf8",
+        )
+        status, summary = run(base, "2026-11-19", second)
+        assert status == 1, summary
+        assert summary["non_match"][0]["status"] == "MISSING_VALUES", summary
+
+        # 四项全等但报告期不同：PERIOD_MISMATCH
+        (second / "600396.json").write_text(
+            json.dumps(
+                {
+                    "code": "600396",
+                    "report_date": "2026-06-30",
+                    "currency": "CNY",
+                    "revenue": primary["revenue"],
+                    "net_profit": primary["net_profit"],
+                    "total_assets": primary["total_assets"],
+                    "equity": primary["equity"],
+                }
+            ),
+            encoding="utf8",
+        )
+        status, summary = run(base, "2026-11-19", second)
+        assert status == 1, summary
+        assert summary["non_match"][0]["status"] == "PERIOD_MISMATCH", summary
     print("self-test ok")
     return 0
 

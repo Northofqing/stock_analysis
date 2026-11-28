@@ -51,6 +51,13 @@ def main() -> int:
     now = dt.datetime.now().astimezone().replace(microsecond=0).isoformat()
     written = skipped = no_bar = quarantine = complete_n = 0
     for d in decisions:
+        # 每个决策在当前 study 下只保留一条“当前有效”评估；旧 data_version /
+        # 旧规则的结果先删除，避免补一根 bar 后同一决策被重复计成熟样本。
+        if not args.dry_run:
+            dst.execute(
+                "DELETE FROM ticket_outcome_eval WHERE decision_id=? AND study_id=?",
+                (d["decision_id"], STUDY_ID),
+            )
         days = next_days(src, d["code"], d["as_of"], args.hold)
         if not days:
             no_bar += 1
@@ -72,7 +79,8 @@ def main() -> int:
         complete_n += complete
         peak = entry * (1.0 + result.mfe_pct / 100.0) if result.mfe_pct is not None else None
         row = (
-            d["decision_id"], STUDY_ID, eval_rule_version, data_version(src, d["code"], d["as_of"]),
+            d["decision_id"], STUDY_ID, eval_rule_version,
+            data_version(src, d["code"], d["as_of"], args.hold),
             d["rule_version"], d["source"], d["entry_mode"], pre3_bucket(src, d["code"], d["as_of"]),
             entry, d["abandon"], peak, result.exit_kind, result.exit_price, result.exit_date,
             gross, args.cost, net, len(days), complete, now,

@@ -451,13 +451,23 @@ def simulate_trail3(
             position = None
         decision = con.execute(
             "SELECT source, abandon, price_low, price_high, trigger_level FROM ticket_decision "
-            "WHERE code=? AND as_of=? ORDER BY created_at DESC LIMIT 1",
-            (trade["code"], trade["date"]),
+            "WHERE code=? AND as_of < ? "
+            "AND datetime(created_at, '+8 hours') <= datetime(?) "
+            "ORDER BY as_of DESC, datetime(created_at) DESC LIMIT 1",
+            (trade["code"], trade["date"], trade["ts"]),
         ).fetchone()
         if decision is None or decision["abandon"] is None:
             skipped.append({**trade, "reason": "no ticket_decision"})
             continue
-        pre3 = pre3_bucket(con, trade["code"], trade["date"])
+        prev_row = con.execute(
+            "SELECT date FROM stock_daily WHERE code=? AND date<? ORDER BY date DESC LIMIT 1",
+            (trade["code"], trade["date"]),
+        ).fetchone()
+        if prev_row is None:
+            skipped.append({**trade, "reason": "no previous bar for pre3"})
+            continue
+        # pre3 只能用成交日前一交易日及更早的收盘；用成交日收盘是未来信息。
+        pre3 = pre3_bucket(con, trade["code"], prev_row["date"])
         bucket = (decision["source"], pre3)
         active = {("p01_preopen", ">10%"), ("board_rotation_pm", ">10%")}
         observe = {("news_catalyst", "3~10%")}
@@ -476,7 +486,8 @@ def simulate_trail3(
         if len(days) < 2:
             skipped.append({**trade, "reason": "no T+1 bar"})
             continue
-        complete = not ex_rights_blocked(days)
+        # 成熟必须走完 hold 根日线；两根 bar 只算观察中，不能 complete。
+        complete = len(days) >= hold and not ex_rights_blocked(days)
         entry = trade["price"]
         stop = float(decision["abandon"])
         if entry <= stop:
@@ -489,7 +500,9 @@ def simulate_trail3(
         record = {
             "study": "rr_trail3_exploratory",
             "rule_version": f"rr_t1_gap_trail3_v1",
-            "data_version": data_version(con, trade["code"], trade["date"]),
+            "data_version": data_version(
+                con, trade["code"], trade["date"], hold, include_as_of=True
+            ),
             "cost_pct": cost_pct,
             "segment": segment,
             "date": trade["date"],

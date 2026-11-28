@@ -29,9 +29,10 @@ def main() -> int:
     dates = [r[0] for r in conn.execute("SELECT DISTINCT date FROM stock_daily ORDER BY date")]
     idx = {d: i for i, d in enumerate(dates)}
     rows = conn.execute(
-        "SELECT l.code, l.source, substr(e.event_at,1,10) AS d, e.occurrence_identity, e.summary "
+        "SELECT l.code, l.source, substr(e.event_at,1,10) AS d, e.occurrence_identity, "
+        "e.summary, e.created_at "
         "FROM ticket_event e JOIN ticket_lifecycle l ON l.id=e.ticket_id "
-        "WHERE e.event_kind='entry_triggered' ORDER BY e.event_at"
+        "WHERE e.event_kind='entry_triggered' ORDER BY e.created_at"
     ).fetchall()
 
     closes: dict[tuple[str, str], float | None] = {}
@@ -45,7 +46,7 @@ def main() -> int:
 
     groups: dict[tuple, list] = defaultdict(list)
     skipped = 0
-    for code, source, date, occ, summary in rows:
+    for code, source, date, occ, summary, created_at in rows:
         m = PRICE_RE.search(summary or "")
         if not m or date not in idx:
             skipped += 1
@@ -65,29 +66,29 @@ def main() -> int:
         n3 = close_on(code, dates[i + 3]) if i + 3 < len(dates) else None
         f1 = (n1 / price - 1.0) * 100.0 if n1 else None
         f3 = (n3 / price - 1.0) * 100.0 if n3 else None
-        branch = "new_ctx" if occ else "legacy"
-        segment = "pre" if date < args.split else "post"
-        groups[(segment, branch, group)].append((f1, f3, source))
+        # 11-16 15:15:40 CST = 07:15:40 UTC 前是 shadow：实际按 legacy 触发，
+        # decision_id 只是影子上下文；不能按 occurrence_identity 非空判成新判据。
+        policy = "new" if created_at >= "2026-11-16 07:15:40" else "shadow_legacy"
+        groups[(policy, group)].append((f1, f3, source))
     conn.close()
 
     print(f"触发 {len(rows)} 条；跳过 {skipped}；成本 {args.cost}%")
-    print(f"{'段':<5}{'分支':<9}{'pre3':<7}{'n':>5}{'D+1毛':>9}{'D+1净':>9}{'D+3毛':>9}")
-    for seg in ("pre", "post"):
-        for branch in ("legacy", "new_ctx"):
-            for group in ("<=3%", "3~10%", ">10%"):
-                vals = groups.get((seg, branch, group), [])
-                f1 = [v[0] for v in vals if v[0] is not None]
-                f3 = [v[1] for v in vals if v[1] is not None]
-                if not f1:
-                    continue
-                m1 = sum(f1) / len(f1)
-                m3 = sum(f3) / len(f3) if f3 else 0.0
-                print(f"{seg:<5}{branch:<9}{group:<7}{len(f1):>5}{m1:>+9.2f}{m1 - args.cost:>+9.2f}{m3:>+9.2f}")
+    print(f"{'策略':<14}{'pre3':<7}{'n':>5}{'D+1毛':>9}{'D+1净':>9}{'D+3毛':>9}")
+    for policy in ("shadow_legacy", "new"):
+        for group in ("<=3%", "3~10%", ">10%"):
+            vals = groups.get((policy, group), [])
+            f1 = [v[0] for v in vals if v[0] is not None]
+            f3 = [v[1] for v in vals if v[1] is not None]
+            if not f1:
+                continue
+            m1 = sum(f1) / len(f1)
+            m3 = sum(f3) / len(f3) if f3 else 0.0
+            print(f"{policy:<14}{group:<7}{len(f1):>5}{m1:>+9.2f}{m1 - args.cost:>+9.2f}{m3:>+9.2f}")
 
-    print("\npost new_ctx 按 source：")
+    print("\nnew 策略按 source：")
     by_src: dict[tuple[str, str], list] = defaultdict(list)
-    for (seg, branch, group), vals in groups.items():
-        if seg == "post" and branch == "new_ctx":
+    for (policy, group), vals in groups.items():
+        if policy == "new":
             for v in vals:
                 if v[0] is not None:
                     by_src[(v[2], group)].append(v[0])

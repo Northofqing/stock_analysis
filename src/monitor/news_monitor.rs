@@ -588,6 +588,13 @@ where
             ));
         }
         let batch = fetch(code)?;
+        // 请求开始于截止前、但在截止后才返回：不能在超时后安装整批索引。
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(format!(
+                "L2 concept index batch deadline exceeded after {}/{total} codes; keep previous index",
+                processed + 1
+            ));
+        }
         let evidence = batch.evidence();
         match &batch {
             GatewayBatch::Available { records, .. } => {
@@ -895,6 +902,27 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.contains("身份不一致"));
+    }
+
+    #[test]
+    fn br188_concept_index_rejects_batch_that_returns_after_deadline() {
+        let codes = std::collections::HashSet::from(["TEST_CODE_000001".to_owned()]);
+        let deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(5));
+        let error = build_concept_index_from_memberships(&codes, deadline, |code| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Ok(membership_batch(
+                "TEST_CODE_late",
+                vec![membership(
+                    code,
+                    "tdx:concept:机器人",
+                    "机器人",
+                    crate::data_gateway::BoardKind::Concept,
+                )],
+            ))
+        })
+        .unwrap_err();
+        assert!(error.contains("batch deadline"), "{error}");
+        assert!(error.contains("1/1"), "{error}");
     }
 
     #[test]

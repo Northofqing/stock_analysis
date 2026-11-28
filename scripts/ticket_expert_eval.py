@@ -127,10 +127,11 @@ def main() -> int:
         dates = [row[0] for row in conn.execute("SELECT DISTINCT date FROM stock_daily ORDER BY date")]
         index = {date: i for i, date in enumerate(dates)}
         rows = conn.execute(
-            "SELECT e.ticket_id, l.code, substr(e.event_at,1,10) AS d, e.event_at, e.summary "
+            "SELECT e.ticket_id, l.code, substr(e.event_at,1,10) AS d, e.event_at, "
+            "e.summary, e.created_at "
             "FROM ticket_event e JOIN ticket_lifecycle l ON l.id=e.ticket_id "
             "WHERE e.event_kind='entry_triggered' AND substr(e.event_at,1,10) BETWEEN ? AND ? "
-            "ORDER BY e.event_at",
+            "ORDER BY e.created_at",
             (start, end),
         ).fetchall()
 
@@ -151,7 +152,7 @@ def main() -> int:
         bundle_missing = 0
         auction_missing = 0
         position_missing = 0
-        for _ticket_id, code, date, _event_at, summary in rows:
+        for _ticket_id, code, date, _event_at, summary, event_created_at in rows:
             if (code, date) in seen:
                 skipped["dedupe"] = skipped.get("dedupe", 0) + 1
                 continue
@@ -199,14 +200,18 @@ def main() -> int:
             portfolio = bundle.get("portfolio") or {}
             quantity = portfolio.get("position_quantity")
             if quantity is None:
-                # PIT fallback：按 trades 的买卖区间重建触发日持仓，不读当前态 stock_position。
+                # PIT fallback：只统计触发时刻之前已成交的 trades；没有流水
+                # 表示未知，不能 COALESCE 成 0（0 会被误分成 no_position）。
+                # trades.traded_at 是 CST，事件 created_at 是 UTC。
                 pos = conn.execute(
-                    "SELECT COALESCE(SUM(CASE WHEN direction='buy' THEN shares ELSE -shares END),0) "
-                    "FROM trades WHERE code=? AND substr(traded_at,1,10) <= ?",
-                    (code, date),
+                    "SELECT COUNT(*), "
+                    "COALESCE(SUM(CASE WHEN direction='buy' THEN shares ELSE -shares END),0) "
+                    "FROM trades WHERE code=? "
+                    "AND datetime(traded_at) <= datetime(?, '+8 hours')",
+                    (code, event_created_at),
                 ).fetchone()
-                if pos is not None and pos[0] is not None:
-                    quantity = int(pos[0])
+                if pos is not None and pos[0] > 0:
+                    quantity = int(pos[1])
             if quantity is None:
                 position_missing += 1
                 pos_group = None

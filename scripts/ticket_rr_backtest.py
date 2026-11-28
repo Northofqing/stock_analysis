@@ -5,8 +5,8 @@
 stock_daily，按 entry_mode 回测“入场/止损/目标”的期望，验证哪个桶真正
 收益大于风险。只读，不写库。
 
-入场规则：
-- pullback        : 次日最低 <= price_high，按 price_high 成交
+入场规则（共享 ticket_rr_eval.entry_price）：
+- pullback        : 开盘 <= price_high 按开盘价；否则最低 <= price_high 按 price_high
 - auction_reference: 次日开盘 >= trigger_level，按开盘价成交
 - breakout        : 次日最高 >= trigger_level，按 max(trigger, 开盘) 成交
 

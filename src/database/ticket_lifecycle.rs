@@ -94,14 +94,24 @@ pub fn create_schema(conn: &mut SqliteConnection) -> Result<(), diesel::result::
     .ok();
     // 2026-11-28 D10：同一 occurrence_identity 只允许一条事件。
     // 部分索引排除 NULL，保留没有 occurrence 的普通事件；写入侧用 INSERT OR IGNORE。
-    // 生产 2026-11-28 已按 (ticket_id,event_kind,occurrence_identity) 去重后建索引。
+    // 旧库/旧备份恢复时先按 (ticket_id,event_kind,occurrence_identity) 去重（保留最新 id），
+    // 再建索引；创建失败不再被 .ok() 吞掉，直接让启动 fail-closed。
+    diesel::sql_query(
+        "DELETE FROM ticket_event \
+         WHERE occurrence_identity IS NOT NULL \
+           AND id NOT IN ( \
+               SELECT MAX(id) FROM ticket_event \
+                WHERE occurrence_identity IS NOT NULL \
+                GROUP BY ticket_id, event_kind, occurrence_identity \
+           )",
+    )
+    .execute(conn)?;
     diesel::sql_query(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_ticket_event_occurrence_unique \
          ON ticket_event(ticket_id, event_kind, occurrence_identity) \
          WHERE occurrence_identity IS NOT NULL",
     )
-    .execute(conn)
-    .ok();
+    .execute(conn)?;
 
     // 2026-10-27: 决策上下文与提案投影。只新增表，不改 ticket_lifecycle /
     // ticket_event 既有列；沿用 create_schema 的幂等建表，避免 schema 版本分叉。
@@ -134,6 +144,36 @@ pub fn create_schema(conn: &mut SqliteConnection) -> Result<(), diesel::result::
          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)",
     )
     .execute(conn)?;
+    // 旧库/旧备份恢复：CREATE TABLE IF NOT EXISTS 不会补列，必须显式 ALTER。
+    #[derive(QueryableByName)]
+    struct ColumnRow {
+        #[diesel(sql_type = Text)]
+        name: String,
+    }
+    let columns: Vec<ColumnRow> =
+        diesel::sql_query("PRAGMA table_info(ticket_decision)").load(conn)?;
+    for (name, ddl) in [
+        (
+            "target_price",
+            "ALTER TABLE ticket_decision ADD COLUMN target_price REAL",
+        ),
+        (
+            "trail_pct",
+            "ALTER TABLE ticket_decision ADD COLUMN trail_pct REAL",
+        ),
+        (
+            "exit_rule",
+            "ALTER TABLE ticket_decision ADD COLUMN exit_rule TEXT",
+        ),
+        (
+            "expected_r",
+            "ALTER TABLE ticket_decision ADD COLUMN expected_r REAL",
+        ),
+    ] {
+        if !columns.iter().any(|column| column.name == name) {
+            diesel::sql_query(ddl).execute(conn)?;
+        }
+    }
     diesel::sql_query(
         "CREATE INDEX IF NOT EXISTS idx_ticket_decision_ticket \
          ON ticket_decision(ticket_id, as_of)",
@@ -1014,6 +1054,73 @@ mod tests {
             ),
             2,
             "NULL occurrence_identity 不受部分唯一索引限制"
+        );
+    }
+
+    #[test]
+    fn create_schema_backfills_old_ticket_decision_and_dedupes_events() {
+        let mut conn = SqliteConnection::establish(":memory:").expect("in-memory sqlite");
+        // 模拟迁移前旧库：无四列、无 occurrence 唯一索引、已有重复事件。
+        diesel::sql_query(
+            "CREATE TABLE ticket_decision (\
+             decision_id TEXT PRIMARY KEY, ticket_id INTEGER NOT NULL, code TEXT NOT NULL, \
+             as_of DATE NOT NULL, source TEXT NOT NULL, regime TEXT NOT NULL, \
+             entry_mode TEXT NOT NULL, price_low REAL, price_high REAL, trigger_level REAL, \
+             abandon REAL, proposal_status TEXT NOT NULL, valid_from TIMESTAMP, \
+             valid_until TIMESTAMP, source_health TEXT NOT NULL, evidence_grade TEXT NOT NULL, \
+             context_json TEXT NOT NULL, rule_version TEXT NOT NULL, supersedes TEXT, \
+             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+        )
+        .execute(&mut conn)
+        .expect("old decision table");
+        diesel::sql_query(
+            "CREATE TABLE ticket_event (\
+             id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, \
+             event_at TIMESTAMP NOT NULL, event_kind TEXT NOT NULL, push_kind TEXT, \
+             occurrence_identity TEXT, summary TEXT, \
+             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+        )
+        .execute(&mut conn)
+        .expect("old event table");
+        for summary in ["v1", "v2"] {
+            diesel::sql_query(
+                "INSERT INTO ticket_event \
+                 (ticket_id, event_at, event_kind, occurrence_identity, summary) \
+                 VALUES (1, '2026-11-28T10:00:00+08:00', 'evidence_bundle', 'evidence:x', ?1)",
+            )
+            .bind::<Text, _>(summary)
+            .execute(&mut conn)
+            .expect("duplicate event");
+        }
+
+        create_schema(&mut conn).expect("upgrade schema");
+
+        assert_eq!(
+            scalar(
+                &mut conn,
+                "SELECT COUNT(*) AS n FROM pragma_table_info('ticket_decision') \
+                 WHERE name IN ('target_price','trail_pct','exit_rule','expected_r')"
+            ),
+            4,
+            "旧表必须补齐四列"
+        );
+        assert_eq!(
+            scalar(
+                &mut conn,
+                "SELECT COUNT(*) AS n FROM ticket_event WHERE occurrence_identity='evidence:x'"
+            ),
+            1,
+            "升级时必须保留最新一条 occurrence 事件"
+        );
+        assert_eq!(
+            scalar(
+                &mut conn,
+                "SELECT COUNT(*) AS n FROM sqlite_master \
+                 WHERE type='index' AND name='idx_ticket_event_occurrence_unique'"
+            ),
+            1,
+            "升级后唯一索引必须存在"
         );
     }
 
