@@ -237,6 +237,16 @@ pub struct DecisionContext {
     pub rule_version: String,
     pub evidence_refs: Vec<EvidenceRef>,
     pub supersedes: Option<String>,
+    /// 退出参数（2026-11-28 schema）。旧 context 反序列化为 None，
+    /// 序列化时跳过，避免改变既有 decision_id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_r: Option<f64>,
 }
 
 impl DecisionContext {
@@ -275,6 +285,10 @@ impl DecisionContext {
             rule_version: RULE_VERSION.to_owned(),
             evidence_refs: Vec::new(),
             supersedes: None,
+            target_price: None,
+            trail_pct: None,
+            exit_rule: None,
+            expected_r: None,
         }
     }
 
@@ -454,8 +468,9 @@ fn persist_proposal_on(
          decision_id, ticket_id, code, as_of, source, regime, entry_mode,\
          price_low, price_high, trigger_level, abandon, proposal_status,\
          valid_from, valid_until, source_health, evidence_grade,\
-         context_json, rule_version, supersedes) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+         context_json, rule_version, supersedes, \
+         target_price, trail_pct, exit_rule, expected_r) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
     )
     .bind::<Text, _>(&context.decision_id)
     .bind::<BigInt, _>(context.ticket_id)
@@ -476,6 +491,10 @@ fn persist_proposal_on(
     .bind::<Text, _>(&context_json)
     .bind::<Text, _>(&context.rule_version)
     .bind::<Nullable<Text>, _>(&context.supersedes)
+    .bind::<Nullable<Double>, _>(context.target_price)
+    .bind::<Nullable<Double>, _>(context.trail_pct)
+    .bind::<Nullable<Text>, _>(&context.exit_rule)
+    .bind::<Nullable<Double>, _>(context.expected_r)
     .execute(conn)
     .map_err(|error| format!("ticket_decision 写入失败: {error}"))?;
     Ok(())
@@ -909,7 +928,12 @@ mod tests {
     fn proposal_roundtrips_and_status_closes_open_window() {
         let mut conn = SqliteConnection::establish(":memory:").expect("in-memory sqlite");
         ticket_lifecycle::create_schema(&mut conn).expect("ticket schema");
-        let context = context(EntryMode::Pullback);
+        let mut context = context(EntryMode::Pullback);
+        context.target_price = Some(12.0);
+        context.trail_pct = Some(3.0);
+        context.exit_rule = Some("trail3".to_owned());
+        context.expected_r = Some(1.5);
+        context.seal();
         persist_proposal_on(&mut conn, &context).expect("persist proposal");
         let loaded = latest_open_proposal(&mut conn, 1)
             .expect("load proposal")
@@ -917,6 +941,33 @@ mod tests {
         assert_eq!(loaded.decision_id, context.decision_id);
         assert_eq!(loaded.entry_mode, EntryMode::Pullback);
         assert_eq!(loaded.price_low, Some(10.0));
+        assert_eq!(loaded.target_price, Some(12.0));
+        assert_eq!(loaded.trail_pct, Some(3.0));
+        assert_eq!(loaded.exit_rule.as_deref(), Some("trail3"));
+        assert_eq!(loaded.expected_r, Some(1.5));
+
+        #[derive(QueryableByName)]
+        struct ExitColumns {
+            #[diesel(sql_type = Nullable<Double>)]
+            target_price: Option<f64>,
+            #[diesel(sql_type = Nullable<Double>)]
+            trail_pct: Option<f64>,
+            #[diesel(sql_type = Nullable<Text>)]
+            exit_rule: Option<String>,
+            #[diesel(sql_type = Nullable<Double>)]
+            expected_r: Option<f64>,
+        }
+        let stored: ExitColumns = diesel::sql_query(
+            "SELECT target_price, trail_pct, exit_rule, expected_r \
+             FROM ticket_decision WHERE decision_id = ?1",
+        )
+        .bind::<Text, _>(&context.decision_id)
+        .get_result(&mut conn)
+        .expect("exit columns");
+        assert_eq!(stored.target_price, Some(12.0));
+        assert_eq!(stored.trail_pct, Some(3.0));
+        assert_eq!(stored.exit_rule.as_deref(), Some("trail3"));
+        assert_eq!(stored.expected_r, Some(1.5));
 
         assert!(
             update_proposal_status(&mut conn, &context.decision_id, ProposalStatus::Triggered)

@@ -37,6 +37,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", required=True)
     parser.add_argument("--since", default=None)
+    parser.add_argument("--split", default="2026-11-16", help="分段日（口径切换）")
+    parser.add_argument("--costs", default="1.1,0.25,0.112", help="成本档 %%，逗号分隔")
     args = parser.parse_args()
 
     con = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
@@ -66,7 +68,7 @@ def main() -> int:
                 closes[key] = row[0] if row else None  # type: ignore[assignment]
             return closes[key]  # type: ignore[return-value]
 
-        groups: dict[str, list[tuple[float | None, float | None]]] = defaultdict(list)
+        groups: dict[tuple[str, str], list[tuple[float | None, float | None]]] = defaultdict(list)
         skipped = 0
         for code, date, summary in rows:
             match = PRICE_RE.search(summary or "")
@@ -94,7 +96,8 @@ def main() -> int:
                 group = "3~10%"
             else:
                 group = "<=3%"
-            groups[group].append((fwd1, fwd3))
+            segment = "pre" if date < args.split else "post"
+            groups[(segment, group)].append((fwd1, fwd3))
     finally:
         con.close()
 
@@ -102,24 +105,28 @@ def main() -> int:
         print("没有 entry_triggered 事件")
         return 0
     print(f"触发事件 {len(rows)} 条；可用 {len(rows) - skipped} 条；跳过 {skipped} 条（缺前 3 日/次日数据）")
-    print("口径：零成本毛值（未扣佣金/印花税/滑点），不代表可实现净收益")
-    header = f"{'分组':<8}{'n':>4}{'D+1胜率':>9}{'D+1均值':>9}{'D+1中位':>9}{'D+3 n':>7}{'D+3均值':>9}{'D+3中位':>9}"
+    costs = [float(value) for value in args.costs.split(",") if value.strip()]
+    print(f"口径：零成本毛值 + 成本档 {costs}（paper_100 / real_4_7k / all_in）；D+1/D+3 均扣往返成本")
+    print(f"分段：pre < {args.split} <= post\n")
+    header = f"{'段':<5}{'分组':<8}{'n':>4}{'D+1胜率':>9}{'D+1毛':>9}{'D+1净':>9}{'D+3毛':>9}{'D+3净':>9}"
     print(header)
-    for group in ("<=3%", "3~10%", ">10%"):
-        samples = groups.get(group, [])
-        fwd1 = [x for x, _ in samples if x is not None]
-        fwd3 = [y for _, y in samples if y is not None]
-        if not samples:
-            print(f"{group:<8}{0:>4}")
-            continue
-        win = sum(1 for x in fwd1 if x > 0) / len(fwd1) * 100 if fwd1 else 0
-        avg1 = sum(fwd1) / len(fwd1) if fwd1 else 0
-        avg3 = sum(fwd3) / len(fwd3) if fwd3 else 0
-        print(
-            f"{group:<8}{len(samples):>4}{win:>8.1f}%{avg1:>+9.2f}%"
-            f"{(median(fwd1) or 0):>+8.2f}%{len(fwd3):>7}{avg3:>+9.2f}%"
-            f"{(median(fwd3) or 0):>+8.2f}%"
-        )
+    for segment in ("pre", "post"):
+        for group in ("<=3%", "3~10%", ">10%"):
+            samples = groups.get((segment, group), [])
+            fwd1 = [x for x, _ in samples if x is not None]
+            fwd3 = [y for _, y in samples if y is not None]
+            if not samples:
+                print(f"{segment:<5}{group:<8}{0:>4}")
+                continue
+            win = sum(1 for x in fwd1 if x > 0) / len(fwd1) * 100 if fwd1 else 0
+            avg1 = sum(fwd1) / len(fwd1) if fwd1 else 0
+            avg3 = sum(fwd3) / len(fwd3) if fwd3 else 0
+            net1 = " ".join(f"{avg1 - cost:+.2f}" for cost in costs) if fwd1 else "-"
+            net3 = " ".join(f"{avg3 - cost:+.2f}" for cost in costs) if fwd3 else "-"
+            print(
+                f"{segment:<5}{group:<8}{len(samples):>4}{win:>8.1f}%{avg1:>+9.2f}%{net1:>11}"
+                f"{avg3:>+9.2f}%{net3:>11}"
+            )
     print("\n说明：描述性统计，未做显著性检验；D+3 样本通常少于 D+1。")
     return 0
 

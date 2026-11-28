@@ -71,6 +71,34 @@ def fetch_eastmoney(code: str, timeout: float = 10.0) -> dict:
         raise RuntimeError("eastmoney returned no rows")
     row = rows[0]
     report_date = (row.get("REPORTDATE") or "")[:10]
+    assets = None
+    equity = None
+    try:
+        balance_params = {
+            "reportName": "RPT_DMSK_FN_BALANCE",
+            "columns": "ALL",
+            "filter": f'(SECURITY_CODE="{code}")',
+            "pageNumber": "1",
+            "pageSize": "5",
+            "sortColumns": "REPORT_DATE",
+            "sortTypes": "-1",
+        }
+        balance_url = EASTMONEY_ENDPOINT + "?" + urllib.parse.urlencode(balance_params)
+        balance_req = urllib.request.Request(
+            balance_url,
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://data.eastmoney.com/",
+            },
+        )
+        with urllib.request.urlopen(balance_req, timeout=timeout) as response:
+            balance_payload = json.loads(response.read().decode("utf8"))
+        balance_rows = ((balance_payload.get("result") or {}).get("data")) or []
+        if balance_rows:
+            assets = balance_rows[0].get("TOTAL_ASSETS")
+            equity = balance_rows[0].get("TOTAL_EQUITY")
+    except Exception as error:
+        print(f"{code} 资产负债表取数失败: {error}", file=sys.stderr)
     return {
         "code": code,
         "report_date": report_date,
@@ -78,8 +106,8 @@ def fetch_eastmoney(code: str, timeout: float = 10.0) -> dict:
         "currency": "CNY",
         "revenue": row.get("TOTAL_OPERATE_INCOME"),
         "net_profit": row.get("PARENT_NETPROFIT"),
-        "total_assets": None,
-        "equity": None,
+        "total_assets": assets,
+        "equity": equity,
         "source": "Eastmoney",
     }
 

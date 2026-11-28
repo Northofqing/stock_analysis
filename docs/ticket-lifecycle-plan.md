@@ -16,6 +16,8 @@
 - 2026-10-24：批 2 补 2.5 概念扩展、2.6 龙虎榜归档接线；批 5 两项探源出结论（5.1 商品源可用、5.2 提案零成交）；2.4 探针证明降级不成立。
 - 2026-10-24（下午）：日线改走**通达信盘后文件**（`tdx_day_import`），6,187,698 行进库、覆盖 5,229 只、2021-08 起（0.11）；桥内补齐 Tencent 7 字段并重启（见 0.12）。
 - 2026-10-26：华瓷股份(001216)案例触发“机制归因不等于判断正确”评审；新增第十一节专家级证据与验证方案（P0 高位门/streak 口径、原始证据包、独立复核、预先登记结果）。
+- 2026-11-25：三视角审计复核后的决策落盘（D1–D12 + 虚拟全仓 D+C + 3 天止血/周六 schema），见文末「2026-11-25 审计后决策与虚拟全仓影子」。
+- 2026-11-26：R:R 回测（478 决策 × 3 入场 × 5 退出）→ 固定目标/纯持有全负，trail 3% 有 4 个正桶；D5 分轨改判为“退出 + 选股收窄”方案，见文末「2026-11-26 R:R 回测与可行方案」。
 
 ## 调整记录
 
@@ -5436,3 +5438,874 @@ batch=`0c69d654…`）。同路径即观察池 15:40 调用；因此 B2 不是�
   记录 `R-13 stale watchlist snapshot ... (A-10 missing)`，不再错配行情；
   `review::watchlist_tracking` 15/15 通过。
 - 待午休重启 `grpc_market_server` 重连 TDX，再验 ChainBatch 与今晚 A-10。
+
+## 2026-11-25 审计后决策与虚拟全仓影子（D+C，记录-only）
+
+本节是 2026-11-25 三视角审计复核后的拍板记录 + 3 天止血 + 虚拟全仓最终结论。
+事实权威顺序：生产库/日志 > 源码 + git > 运行根 `.env`/plist > 架构蓝图 > 本方案 > 被审报告。
+
+### 已拍板决策（D1–D12）
+
+| 编号 | 决策 | 说明 |
+|---|---|---|
+| D1 | B | 策略降级为“推荐审计与复盘基础设施”；观察期不加真实仓；净期望表出来再评估。4 周仍负转 C 或只保留观察。 |
+| D2 | a/b/c | 周预算 30%/板块 15% 二次确认不硬拦；组合回撤 8% 告警 + 手动确认，不自动熔断；持仓雷标强提醒 + 确认，不硬禁。 |
+| D3 | B，仅虚拟 | 虚拟账本现金全仓：用全部可用现金买 1 只，最多 1 只并发；现有持仓按各自规则；真实账户不在输入里。纸账本 policy/数量改动要新 seed/rebind（B），未做。 |
+| D4 | A | 成本统一现行口径：佣金 max(5, 0.03%) 双边 + 印花 0.05% 卖出 + 过户费 0.001%；旧千一保留为历史；输出 paper_100 / real_4_7k / real_all_in。 |
+| D5 | A（2026-11-26 修正） | P01 分轨只保留标签层；分轨不解决筛选。P01 可执行入口改为 `auction_reference >10%`（触发价成交），不再给深回踩区；见文末 D13–D16。 |
+| D6 | — | 新闻跨午夜改滚动 24h + stale 标注；更正稿只 critical 重推。 |
+| D7 | 不限制 | 不设净期望自动暂停门；保留每周净期望告警 + 人工复审。 |
+| D8 | 可以 | 三方对账前 2 周只告警 + 每日飞书摘要；差异 >5,000 元或现金/持仓不一致才暂停新买。 |
+| D9 | — | 全局 Kill-Switch：一条开关停全部推荐/操作推送，保留数据/监控/审计/paper 账本，1 分钟生效。 |
+| D10 | 8 项 | 报告纠错、watchdog/超时、ticket_event 唯一索引、price quarantine/provenance、recovery 预算隔离、产出断言、11-16 分段、parity check。 |
+| D11 | 周六 | 2026-11-28 只做 schema/隔离切片，不做完整 M4。 |
+| D12 | 按流程 | 部署按用户流程；schema 变更走周六窗口，代码修复盘后热部署。 |
+
+### 虚拟全仓：Q1–Q6 与 D+C
+
+- Q1 = A+B：评估全仓是否值得上真实资金 + 验证信号本身能否盈利；C（成本口径）是前置，不是目标。
+- Q2 = A：接受首日 −10% 跌停；只保留 8% 组合告警，不额外加 −6% 持仓止损。paper 自身的卖出信号仍生效（603220 −8.76%、600371 +9.90%），全仓影子沿用。
+- Q3 = A（top vol_ratio）先被采纳，随后被回放否定：见下一节。
+- Q4 = A：清空/新 epoch，32,945.55 现金、0 持仓；现有 5 个 100 股 lot 留在原 paper 账本当基准，未动。
+- D+C：停 B/真实资金；影子只做记录，三臂对照（first / top_vol / group_vol），至少 20 笔再评估；信号修好前不做全仓。
+
+### 三臂回放（2026-11-01 起，5 笔，32,945.55）
+
+| rank | equity | return | fills | skipped | fees |
+|---|---:|---:|---:|---:|---:|
+| first | 32,769.99 | −0.533% | 5 | 26 | 79.56 |
+| top_vol | 30,496.21 | −7.435% | 5 | 26 | 74.34 |
+| group_vol | 32,714.69 | −0.701% | 5 | 26 | 78.86 |
+
+- first：603220 −8.76%、600371 +9.90%、603956 −0.66%。
+- top_vol：11-19 选中 002197（vol_ratio 260.52、price_chg 6.71%，属 3~10% 负组）6.43→5.70，−11.35%；11-23 603948 +4.62%；11-25 603266 0.00%。
+- group_vol：先过滤 price_chg_pct≤3.0；11-19 603985 −4.68%、11-23 603948 +4.62%、11-25 603266 0.00%。
+- 批 9（132 可用/4 跳过）：D+1 ≤3% +0.34%、3~10% −1.45%、>10% −1.27%；D+3 −1.66/−4.97/−4.56%。只有 ≤3% 的 D+1 是正的且很弱；D+3 三组全负。
+- 结论：三臂全负；top_vol 最差；group_vol 只缩小亏损，没有转正；002197 的 −11.35% 已超过 Q2 的 −10% 首日接受度。**不满足 B 的条件**。
+
+### 3 天止血（11-25 盘后 → 11-27）
+
+Day 0（11-25 盘后）
+- 报告/SDD 纠错：13,846 积压→claim 日志 13,805 legacy + pending≈319（上界）；6 行除权→75 行 pct_chg<−30；21h→17h19m（11-23 15:40:04→11-24 08:59:28）；21 表→19；4.4 万→29,397.07；multi_agent/entity_linker 为活链；news_items 有 published_at+fetched_at；11-16 15:15 切换；P01 9d158717f/28922403f。
+- watchdog/15:40 marker：`scripts/monitor_health_watch.sh` 已加 15:50–16:05 marker 缺失 capture+kickstart；11-25 15:45 marker 已写，15:55 cron 未 kickstart；15:55 报 CPU=113%（另开观察）。
+- 成本/影子：`scripts/paper_all_in_shadow.py` 三臂 + `--all-ranks` + `--out`；自测通过；11-26 起每日记录。
+- 备份/integrity：schema 前做 `integrity_check`（不用 quick_check）+ 备份。
+
+Day 1（11-26）
+- `memberships_blocking`：2–5s 超时 + `spawn_blocking`（`board_runtime.rs:346-369` → `grpc_source.rs:4514-4519` 同步 block_on）。
+- 心跳 + 主循环 stall 告警；live/recovery 预算隔离（`news_ai_shadow.rs:368-375/430/505-509/672-681`）。
+- 产出断言：`ticket_fundamentals_prefetch.sh` 式“0 文件/失败即 exit 1”；`watch_pool_perf`/`ticket_weekly_report` 加成本列。
+- 11-16 15:15 切换分段重跑；`ticket_pre3_gain_audit` 分组净期望表。
+
+Day 2（11-27）
+- parity check：`stock_daily` 派生指标 vs 源；`paper` 100 股 vs real_cash_all_in 成本列。
+- 验收：`ticket_acceptance_streak.py --days 3`（pass=15 fail=0 pending=6 基线）、`paper_all_in_shadow --all-ranks`、`integrity_check`、15:40/15:55 看护。
+- 盘后热部署；不碰 schema。
+
+周六 11-28（只做 schema/隔离切片）
+- `price_bar_revision`/`price_bar_quarantine` 列；`ticket_event` 部分唯一索引 + `ON CONFLICT DO NOTHING`；`research_run`/`cost_model`；11-16 分段表。
+- 备份 + `integrity_check`；迁移失败回滚；不做完整 M4/PIT。
+
+### 2 周审计级（M1–M16，摘要）
+
+- 价格：append-only `price_bar_revision` + 单一 projector + `corporate_action`；quarantine/provenance；raw vs adjusted 不自洽隔离。
+- 单一 producer：`derived_metric` + `cost_model` + `policy_version`；每日 parity；禁止多写入口。
+- 跨库：decision id + 幂等 finalizer + reconciliation；不用假原子事务；`reconciliation_run`。
+- 进程：`memberships_blocking` 超时/`spawn_blocking`；心跳；live/recovery 隔离；有界队列。
+- 新闻：gate 持久化；LLM 合同测试；cross-midnight 24h；correction critical only。
+- 研究：`research_run` registry；PIT；pre3 重跑；不做 1,977 全量回测直到数据修复。
+- 不做/未验证：完整 M4、P01 全量、1,977/0/3/12/12/98.5% CPU/consensus 8,566→32（仅报告/记忆，仓库无第二来源）、75 行归因、pending 319 精确值、`memberships_blocking` 根因、滑点 0.2–0.4%。
+
+### 当前事实表（2026-11-25 16:00）
+
+| 指标 | 值 | 权威/查询 |
+|---|---|---|
+| paper 现金 | 26,209.55 | `paper_ledger_head.projection_bytes` |
+| paper 5 lots 市值 | ≈6,736 | 同上，marks 11-25 09:31 execution_quote |
+| paper 权益 | 32,945.55 | 同上 |
+| paper policy | 10%/15%/2% | `paper_ledger_account.manifest_bytes`；`paper_ledger_execution.rs:692-711` |
+| 买入数量 | 100 股硬编码 | `intraday_monitor.rs:301/600/672/814` |
+| 11-25 filled buys | 603956/605222/600722/603206/603266 | `paper_trades status='Filled'`；600814/603030 NotFilled |
+| 批 9 | 132/4；D+1 +0.34/−1.45/−1.27；D+3 −1.66/−4.97/−4.56 | `scripts/ticket_pre3_gain_audit.py --since 2026-11-09` |
+| 三臂影子 | first −0.533%、top_vol −7.435%、group_vol −0.701% | `scripts/paper_all_in_shadow.py --since 2026-11-01 --all-ranks` |
+| monitor | pid 71175；15:40 marker 15:45；15:55 CPU 113%；15:58 CPU 0% | `ps`/`data/watch_pool/2026-11-25`/cron output |
+| 实盘账户 | 29,397.07（11-23 快照，不在虚拟规则输入） | 用户实际账户；真实持仓另开任务 |
+| 表数 | 19/19 | 主库/durable `sqlite_master` |
+| stock_daily | 6.18M 行/5,229 只；最新 11-24；11-25 日线 21:30 后 | 主库 |
+| 运行期 env | `TICKET_ENTRY_POLICY=new`；`.env` mtime 11-16 13:50 | 运行根 `.env`（不在 plist；3 个 provider key 值 [REDACTED]） |
+
+### 下一步
+
+1. 11-26 按 Day 1 做止血；11-28 周六 schema 切片。
+2. 影子 11-26 起每日收盘后手动跑 `--all-ranks --out $ROOT/data/paper_all_in_shadow/$(date +%F).json`，至少 20 笔后看净期望/回撤。
+3. 三条臂都负 → 不重启 B；回到信号/数据修复（3 天止血 + 2 周审计级）。
+4. 15:55 CPU 113% 单独观察：确认是盘后批处理尖峰还是主循环异常；不影响本轮 paper 结论。
+
+## 2026-11-26 R:R 回测与可行方案（D5 执行修正）
+
+### 为什么要修正 D5
+
+2026-11-25 的 D5 是“P01 分轨：只出题材强度报告（非入场），不给入场价”。
+它只把“强度”和“入场”拆成两个标签，没有回答“选谁、什么价进、什么价止损、
+什么价止盈、能不能成交”，因此不是筛选方案。2026-11-26 用生产库 478 条
+`ticket_decision` 做了只读回测，改按“入场—止损—止盈—可成交性—成本”评估。
+
+回测脚本（只读，不写库）：
+- `scripts/ticket_rr_backtest.py`：3 种入场 × 固定 1.0/1.5/2.0R × 5 日持有；
+- `scripts/ticket_rr_matrix.py`：source × entry_mode × pre3 分桶 × 5 种退出
+  （target / d3 / d5 / trail5 / trail3）。
+
+### 结果（原始口径，未修正；修正见下）
+
+固定目标/纯持有（478 快照）：没有任何桶为正。auction_reference -0.77%、breakout -1.94%、
+pullback -2.54%（k=1.0，成本 0.084%）。**2026-11-26 17:30 的 547 快照下 auction 已转
++0.78（n=19，1 个 target）**，但这是截断样本，不构成正期望证据；结论应写成“478 快照
+下无正桶；547 快照的 auction 转正待完整窗口复核”。
+
+trail 3%（高点回撤 3% 止盈，止损用 `abandon`，止损优先），n≥10 的正桶：
+
+| source | mode | pre3 | fill | fill% | stop | avg_net | avg_win | avg_loss | MFE |
+|---|---|---|---|---|---|---|---|---|---|
+| news_catalyst | breakout | 3~10% | 17 | 63.0 | 0 | +3.42 | 7.19 | -5.35 | 7.54 |
+| p01_preopen | auction_reference | >10% | 12 | 66.7 | 1 | +2.49 | 5.09 | -10.02 | 7.23 |
+| board_rotation | breakout | >10% | 22 | 84.6 | 0 | +2.02 | 4.45 | -8.46 | 6.33 |
+| board_rotation_pm | breakout | >10% | 22 | 91.7 | 0 | +1.59 | 4.14 | -6.69 | 5.79 |
+
+同桶换退出（证明“退出决定正负”）：
+- `board_rotation_pm >10%`：target +1.12 / d3 +1.13 / d5 +1.77 / trail5 -0.43 / trail3 +1.59；
+- `news_catalyst 3~10%`：target -1.89 / trail3 +3.42。
+
+负桶（全部暂停）：
+- 所有 `<=3%`：board_rotation_pm -1.04、board_rotation -1.69、news_catalyst -3.69；
+- `pullback` 整体：成交率 22.3%，21 笔中 13 笔止损，avg_net -2.54%。
+
+### 决策（D13–D16，覆盖 D5 的执行部分）
+
+- **D13 退出**：改为“高点回撤 3% 止盈”，止损用 `abandon`，止损优先；不再用固定 R 目标。
+- **D14 选股**：只跑 4 个正桶（上表；2026-11-26 重放修正后 3 个，`board_rotation >10%` 出局，
+  见下节）；`<=3%` 与 `pullback` 暂停成提案；不是永久硬门，20 笔样本后按证据放开。
+- **D15 验证**：虚拟盘 4 桶 + trail3，至少 20 笔；不碰真实资金；同时记录最大回撤与单笔
+  最大亏损（p01 的 avg_loss -10.02% 是重点）。
+- **D16 schema（11-28 周六）**：`ticket_decision` 补 `target_price` / `trail_pct` /
+  `exit_rule` / `expected_r`；历史 478 条只标记“未按新规则”，不回改。
+- **D5 修正**：P01 分轨只保留标签层；P01 的可执行入口回到 `auction_reference >10%`
+  （触发价成交），不再给深回踩区（601188 11-10 的 3.48/3.55 区 0 成交，4.19 触发后
+  11-11 开盘 4.31 可成交）。
+
+### 2026-11-26 重放修正（T+1 / 前日 peak / 跳空）
+
+外部复核发现 `ticket_rr_matrix.py` 原 `simulate()` 有两处结构性乐观偏差：
+从入场当日（days[0]）开始判止损、把当日 high 并入当日 trail 基准，违反 A 股 T+1。
+用修正口径（入场日不退出、trail 用前一日 peak、跳空按开盘价成交）重放同一批
+478 决策、同一成本：
+
+| 桶 | 原文 avg_net | 修正后 | 入场日退出/成交 | 盈转亏 | 截断 |
+|---|---|---|---|---|---|
+| news_catalyst 3~10% | +3.42 | +0.98 | 10/17 | 5 | 17/17 |
+| p01_preopen >10% | +2.49 | +2.08 | 7/12 | 2 | 4/12 |
+| board_rotation >10% | +2.02 | **-1.04** | 11/22 | 7 | 6/22 |
+| board_rotation_pm >10% | +1.59 | +0.97 | 13/22 | 8 | 7/22 |
+| board_rotation_pm 3~10% | -0.38 | -2.09 | 11/26 | 5 | 10/26 |
+| board_rotation_pm <=3% | -1.04 | -1.41 | 14/43 | 9 | 16/43 |
+| board_rotation 3~10% | -1.62 | -2.47 | 16/45 | 8 | 6/45 |
+| board_rotation <=3% | -1.69 | -2.54 | 7/19 | 3 | 3/19 |
+| news_catalyst <=3% | -3.69 | -4.28 | 17/47 | 6 | 47/47 |
+
+修正后仍为正的只剩 3 个，且全部被截断：
+
+- `p01_preopen >10%` +2.08（4/12 截断）；
+- `news_catalyst 3~10%` +0.98（17/17 全部截断，0 条完整 5 日窗口）；
+- `board_rotation_pm >10%` +0.97（7/22 截断）；
+- `board_rotation >10%` 修正后 **-1.04，出局**。
+
+**D14 修正**：不直接进 4 桶影子。先跑 `p01_preopen >10%` 与
+`board_rotation_pm >10%` 两个有部分完整窗口的桶；`news_catalyst 3~10%` 从
+11-26 起只做观察，等 5 日窗口齐了再纳入；`board_rotation >10%` 暂停。
+这 3 个桶仍无一个是“全窗口正期望”，当前证据只能支持“缩小到 2 个桶做冒烟”，
+不能支持“已找到正期望策略”。
+
+**D15 修正**：20 笔是冒烟不是验证。每桶约 5–10 笔、单笔 σ≈6–8% 时均值标准误
+≈2–3%，分辨不了 +1~2% 的期望；改为 pooled + 分桶置信区间（bootstrap 或 t 区间），
+并等 news 的完整 5 日窗口。
+
+**D16 不受影响**：`target_price/trail_pct/exit_rule/expected_r` 四列照旧；
+修正只影响退出计算与样本口径。
+
+**执行第 1 步修正**：影子加 trail3 时，trail 用前一日 peak、跳空按开盘价、
+卖出走 paper 的 T+1 门；不要移植旧 `simulate()`。`scripts/ticket_rr_matrix.py`
+的 `simulate()` 已改为修正口径默认值，可直接复用；`scripts/paper_all_in_shadow.py`
+的接入还没做。
+
+**成本口径**：0.084% 是 33k 仓位的近似；按 D4 公式（佣金万三双边最低 5 + 印花万五 +
+过户费万一双边）33k 约 0.112%。修正表又降 0.028 个点，实际比表中更低。
+
+**样本结构（比偏差更根本）**：
+
+- 截断：全库 187/478（39%）以不足 5 日窗口入样；news 141 条决策 0 条有完整窗口；
+- 日期集中：news 17 笔集中在 3 天（11-20/23/24）；board_rotation 8/22 在 11-04；
+  board_rotation_pm 6/22 在 11-05。有效独立样本≈天数，不是笔数；
+- 多重比较：n≥10 的 9 个桶 × 5 种退出 = 45 格；target 1 正 / d3 2 / d5 1 /
+  trail5 3 / trail3 4。“4 正桶”是矩阵最大值，不是 4 个独立假设。
+
+**状态漂移**：`ticket_decision.proposal_status` 已从文档快照 237/142/65/34 变为
+244/136/65/33（活表，不是错误）；引用时以查询时刻为准。
+
+**证据**：`/tmp/ticket_rr_audit/`（corrected_replay / timing_query / check_601188）
+只读复跑；修正后的 `scripts/ticket_rr_matrix.py` 输出与复核一致（p01 2.08 vs 2.09
+为四舍五入差）。未写库。
+
+### 执行顺序
+
+1. 11-26/27：`scripts/paper_all_in_shadow.py` 增加 trail3（前一日 peak + T+1）与 2 active + 1 观察
+   过滤（p01>10%、pm>10%；news 3~10% 只观察），日线回放；
+2. 11-28：`ticket_decision` 加 4 列 + 迁移；历史只读；
+3. 11-29 起：虚拟盘每日记录 2 个 active 桶（p01>10%、pm>10%）+ 1 个观察桶（news 3~10%）；
+   20 笔只是冒烟，正式评估按 6.8 预注册的 ≥30 成熟样本 + pooled/分桶 95% CI；
+4. 2 周内：审计级 M1–M16 照旧；真实资金必须等 6.8 确认窗口（≥20 交易日）或每桶
+   mature ≥30 + 95% CI 不跨 0 + 回撤可接受；
+5. 验收：净期望 >0、最大回撤、单笔最大亏损、trail 触发率。
+
+### 边界
+
+- 正桶 n=12~22，是样本内；20 笔虚拟盘才是样本外。
+- trail 3% 用日线高低点模拟，盘中会提前触发，收益可能低于回测。
+- `abandon` 是弃单价，不是严格止损；601188 11-19 出现 trigger=abandon=4.57，需先清洗。
+- 478 条中 187 条（39%）截断，news 141 条 0 条完整 5 日窗口；11-25 之后的只是其中一部分；
+  `proposal_status` 未区分 expired/open；成本按 all-in 0.084% 算（D4 公式对 33k 约 0.112%），
+  real_4_7k 0.25%、paper_100 1.1% 下修正后的正桶会进一步缩水。
+- 本节不保证盈利；只保证只跑有正期望证据的桶，并用能锁住利润的退出减少回吐。
+
+### 当前事实表（2026-11-26）
+
+| 指标 | 值 | 权威/查询 |
+|---|---|---|
+| ticket_decision | 478 条；entry/trigger/abandon 全非空 | 主库 |
+| 来源 | board_rotation_pm 158 / board_rotation 143 / news_catalyst 141 / p01_preopen 36 | 主库 |
+| regime | trend 345 / emotion 133 | 主库 |
+| status | 快照 237/142/65/34；现库 244/136/65/33（活表漂移） | 主库 |
+| 正桶 | 3 个（修正口径，n≥10；board_rotation >10% 转 -1.04 出局） | `scripts/ticket_rr_matrix.py --exit trail --trail 3` |
+| stock_daily | 11-25 已入库 | 主库 |
+
+### 2026-11-26 评估表与预注册边界（修正版设计）
+
+#### 1. 预注册优先：6.8 确认窗口不能被探索性规则污染
+
+`docs/research/ticket_expert-preregistration-2026-11-10.json` 已 `signed_frozen`
+（zhangzhen 11-10 10:09 签字），关键条款：
+
+- 确认窗口 11-10 起、目标 20 个交易日（约 12-08 满）、期间不改规则；
+- `interim_peek_policy`：期间只允许看样本量，不看分组收益；
+- 停止规则：`min_group_n=30`、`max_window_days=40`；
+- confirm 需预声明方向 + 95% bootstrap CI 不跨 0 + n≥30；
+- 口径：样本单位是 `ticket_event(entry_triggered).summary` 的现价，主指标 D+1 收盘收益，
+  成本 0.2% 双边，pre3 = close(D-1)/close(D-4)-1。
+
+因此：
+
+- D13 trail3、D14 桶过滤只作为 `rr_trail3_exploratory` 影子/纸面新臂，不进生产触发管线；
+- 评估表用 `study_id` 分开 `6.8_confirmatory` 与 `rr_trail3_exploratory`；
+- 周报对 `6.8_confirmatory` 只报样本量，不报分组收益，直到停止规则满足；
+- “每桶 mature ≥30 谈真实资金”直接继承 6.8 的停止规则，不另立一套。
+
+#### 2. 表结构（DDL）
+
+```sql
+CREATE TABLE ticket_outcome_eval (
+  decision_id TEXT NOT NULL,
+  study_id TEXT NOT NULL,            -- 6.8_confirmatory | rr_trail3_exploratory
+  eval_rule_version TEXT NOT NULL,   -- rr_t1_gap_v1 ...
+  data_version TEXT NOT NULL,        -- sha256(as_of-3..as_of+5 窗口 OHLC)
+  decision_rule_version TEXT,        -- ticket_decision.rule_version（现全 v1）
+  source TEXT, entry_mode TEXT, pre3 TEXT,
+  entry REAL, stop REAL, trail_peak REAL,
+  exit_kind TEXT, exit_price REAL, exit_date TEXT,
+  gross_pct REAL, cost_pct REAL, net_pct REAL,
+  window_days INTEGER, complete INTEGER, evaluated_at TEXT,
+  PRIMARY KEY (decision_id, study_id, eval_rule_version, data_version)
+);
+```
+
+- `pre3` 必须随 `data_version` 物化，不能 join 时现算（日线修订会改桶）；
+- `cost_pct` 必须存（0.084 / 0.112 / 0.2 三套口径不能混比）；
+- `decision_rule_version` 与 `eval_rule_version` 分开记：前者是提案生成版本，
+  后者是退出引擎版本。
+
+#### 3. data_version 用窗口内容哈希，不用 max(date)
+
+- `max(date)` 每天变 → “版本变了才重算”退化成每天全表重算；原位修订
+  （75 行 `pct_chg<-30`、除权）不改 max(date) → 恰恰漏掉要防的情形；
+- `stock_daily.updated_at` 不可用：6,309,393 行 `updated_at > date`，是回填痕迹；
+- 正解：`sha256(as_of-3..as_of+5 窗口的 OHLC 内容)`。修订变、新 bar 成熟也变、
+  不变即跳过；M1 `price_bar_revision` 落地后可换成修订 epoch。
+
+#### 4. 每日任务：launchd + 入库门，不用会话 cron
+
+- `com.stockanalysis.daily-bars-fallback` 是 21:45，固定 21:30 评估会跑在入库前；
+- 会话 cron 在会话退出后消失（本仓库实测）；
+- 正解：独立 launchd plist（参照 `com.stockanalysis.weekly-outcome-review`，周五 20:30、
+  运行根脚本），22:00 触发 + 门控：`max(stock_daily.date) >= 最近交易日` 才跑，
+  否则延后重试；成熟性再按每个 decision 自己的窗口判断。
+
+#### 5. lib 统一范围
+
+仓库已有四套 outcome 口径：matrix 新 `simulate`、backtest 旧 inline、
+`ticket_audit_eval.py`（证据包 T+1/T+3/T+5，只按实际 bar，截断感知）、
+`ticket_expert_eval.py`（D+1/D+3 + 10000 次 bootstrap）。
+
+`scripts/ticket_rr_eval.py` 只统一退出引擎：`entry_price/entry_date/days/stop/params ->
+exit_kind/exit_price`。入场各留各的：影子回放真实 `paper_trades` 成交（费/滑点/T+1 门
+`paper_all_in_shadow.py:281`），eval 模拟触发成交。Rust 周报读表，不 import Python；
+表 schema 即合同。
+
+#### 6. 统计口径
+
+- CI 用 day-block bootstrap：news 17 笔集中在 3 天，iid 重采样会低估方差；
+  `ticket_expert_eval.py` 现版也是 iid，统一时一并改；
+- 成熟定义：按“该票自身后 5 根 bar”（停牌会拉长窗口，`is_suspended` 列存在），
+  写进 `eval_rule_version`；不按自然日；
+- 只统计 `complete=true`；截断样本单列“观察中”。
+
+#### 7. 时间线与纪律
+
+- `full5` 仅 225/478；news 最早完整窗口约 11-27~12-03（视 decision 日期）；
+  按当前成交率 p01 >10% ~0.7 笔/日 → 30 笔成熟约 45 个交易日；
+  board/pm ~1.1 笔/日 → 约 27 个交易日。≥30 门对 p01 是月级等待，属正常。
+- 建表走 11-28 周六窗口（D11/D12），与 D16 四列一起；今天不建，除非用户明确豁免。
+- 周报是 Rust：`src/monitor/ticket_weekly_report.rs` 改动 → BR-183 hash 变 →
+  运行根构建 + 重发 activation + 单实例重启。步骤 1–2（Python + 新表）不触 activation；
+  步骤 3（周报读表）触。
+
+#### 8. 未验证
+
+- `ticket_expert_eval.py` 实跑（确认窗口样本量/是否存在阶段性产出）；
+- `weekly_outcome_review` Rust bin 内部；
+- 13:34:02 批量 `created_at` 来源；
+- 0.084% 与 D4 公式（33k ≈0.112%）的逐笔对账；
+- 预注册“现价”口径与 `ticket_event.summary` 的逐条对账。
+
+## 2026-11-26 效度框架与执行门（修正版）
+
+### 四处事实修正
+
+1. `<=3%` 负期望：按 n≥10，三来源一致——news_catalyst 52 笔/-4.58、board_rotation_pm
+   49 笔/-1.59、board_rotation 27 笔/-3.37；p01_preopen 仅 2 笔/-2.48，方向负但不计入证据。
+   （以上是 source 级、含全部 entry_mode；breakout-only 为 47/43/19，数值略有差异。）
+2. pullback 的 -2.54 是旧引擎 k=1.0 target 口径；修正口径 trail3 下 pullback = -5.34
+   （21 fills、9 stops）。结论更稳，但引用必须带口径标签，新旧不能混用。
+3. 除权行：`pct_chg<-30` 全表 814 行；“75 行”只是某个日期范围的口径。478 条决策的
+   前向 5 bar 与前 3 bar 窗口命中 0 条，所以当前样本结论不受除权污染；门仍要前装。
+4. PIT 缺口比“不能重建”窄：`ticket_decision` 的条款列（abandon/price_low/price_high/
+   trigger_level/regime/rule_version）与 `context_json` 双冻结，创建后不改，决策侧已经是
+   PIT；p01 另有 selection/extension，news 另有 prev_high/selection。缺 PIT 的只有 bar 侧：
+   成交模拟用的未来 OHLC、pre3 用的历史收盘。`data_version` 标记 bar 版本，决策条款无需重建。
+
+### 除权/停牌窗口门（现在就能装）
+
+评估时若窗口（as_of-3..as_of+5）含 `pct_chg<-30` 或 `is_suspended` bar：
+
+- `complete=false`，进 quarantine 单列，不进统计；
+- 当前 478 条命中 0，不影响现有结论；库里有 814 行除权 bar，未来决策会踩到；
+- 这是前视修订偏差里唯一不需要 `price_bar_revision` 就能防的子集；M1 落地后再扩到全量修订。
+
+### 监控阈值（待拍板，候选）
+
+“偏离超过阈值就降级”目前是口号，需要数字。候选二选一，需用户签字：
+
+- A：影子成交率偏离回测 >15pp、实现往返成本 >0.3%（real_4_7k 档）、单笔亏损 >回测
+  `max_loss×1.5` → 暂停该桶；
+- B：前 20 笔只校准不降级，20 笔后按实测分布定阈值。
+
+未签字前默认 B（只校准不降级），避免用未定阈值误杀机会。
+
+### 两处小注
+
+- 预注册停止规则有内部张力：`confirmatory_window.note` 写“20 个交易日或每组 n≥30 后评估”，
+  `stopping_rules` 是 `min_trading_days=20` 且 `min_group_n=30`；文件已冻结，操作门以
+  `decision_rules.confirm`（预声明方向 + 95% CI 不跨 0 + n≥30）为准。
+  算术：11-10 算第 1 天，第 20 个交易日是 12-07，12-08 评估。
+- `stock_daily.data_source` 有两代 TDX 拼写（`tdx_day` 6,193,369 / `Tdx` 121,123）+
+  `Baidu` 121；M2 单一 producer 与 `data_version` 口径都要覆盖 source basis，
+  不能只哈希 OHLC 漏掉来源。
+
+### 其余判定
+
+news +0.98/17 全截断、p01 +2.08/4 截断、pm +0.97/7 截断、board -1.04 出局，与修正引擎
+一致；“不保证这 3 个桶有效，保证它们被预注册、被样本外检验、被持续对账、无效时能被
+及时否定”是这轮唯一稳的方法论结论。
+
+证据：`/tmp/ticket_rr_audit/validity_claims.py` 只读复跑；未写库。监控阈值待签字。
+
+### 2026-11-26 效度执行修正（日历 / 影子时钟 / peek 工具）
+
+**1. news 日历修正（决策点提前）**
+
+现有 17 笔 news 成交的 as_of 分布是 11-20×4、11-23×7、11-24×6：
+
+- 11-20 的 4 笔 → 第 5 根 bar 在 11-27 成熟；
+- 11-23 的 7 笔 → 11-30；
+- 11-24 的 6 笔 → 12-01。
+
+首批 11-27 就能看，全部 17 笔 12-01 收盘完整；12-03 是 11-26 起新决策的成熟日，
+不是“首个”。决策点定 11-27（首批 4 笔）与 12-01（全部 17 笔）。
+
+**2. “旧口径全部作废”过强**
+
+作废的是**退出口径收益**（T+1/当日 peak 污染的那部分）。不依赖退出口径的事实仍有效：
+
+- pullback 成交率 22.3%、601188 零成交、478 条样本构成；
+- `<=3%` 三来源负、pullback 负方向（旧 -2.54 → 修正 -5.34，更稳）。
+
+正确表述：旧退出收益作废；成交率、构成、负桶方向保留。
+
+**3. 影子的样本外时钟**
+
+影子回放的是 `paper_trades` 历史成交（`--since` 可回溯），只有**规则冻结日 11-26 之后**
+的成交才计入 20/30 门。把 11-01–11-25 的回放成交混进去，就是把 478 快照的样本内问题
+搬进 paper。JSON 必须按成交日切分 in-sample 演示段与 out-of-sample 计数段；
+逐笔、append-only、每日归档，字段至少含：`study` / `rule_version` / `data_version` /
+`cost_pct` / `pre3` / `complete` / `exit_kind` / `exit_price`。只存聚合统计，历史不可复现。
+
+**4. study_id 缓建的两条程序护栏**
+
+- 影子输出文件名/路径标 `exploratory`；12-08 前不喂周五 launchd 的
+  `weekly-outcome-review` 管线（常驻，接进去就污染确认样本）；
+- 确认组收益不看；只允许看样本量。
+
+这两条做到，缓建 `study_id` 是安全的。
+
+**5. peek-safe 样本量工具（已补）**
+
+`ticket_expert_eval.py` 原版一跑就打印分组收益，违反 interim peek。已加 `--n-only`：
+只输出窗口交易日、触发/入样/排除数、各组 n，不输出均值/中位/胜率/CI。
+
+当前实跑（confirmatory，11-10 起）：
+
+- 窗口内交易日 12（目标 20）；触发 216、入样 167；排除 no_D+1=19、no_D-4_or_D-1=3、
+  no_trade_date=24、st_or_delisting=3；
+- Q1：pre3_gt_10 n=27、pre3_le_3 n=102；
+- Q2：auction_lt_-2 n=4、auction_2_to_6 n=88；
+- Q3：position_quantity 缺失 167，has_position/no_position 都是 0 —— Q3 当前无法评估，
+  先修证据包的 position 字段。
+
+**6. 措辞修正（支持缓建）**
+
+影子不是“唯一能产生样本外数据的东西”——生产 paper 账本（launchd KeepAlive 常驻）
+在记录成交，影子只是评估透镜。因此手动回放可接受：漏跑几天用 `--since` 补跑，
+每次戳 `data_version`，数据不丢；缓建 launchd 的风险比先前暗示的低。
+
+**未验证**：日历按无节假日推算，11-27/12-01 以实际入库为准；`--n-only` 的 JSON
+输出未接周报；Q3 的 position 缺失根因未查。
+
+### 2026-11-26 代码落地状态（lib / 影子 / 矩阵 / schema 稿）
+
+已完成：
+
+- `scripts/ticket_rr_eval.py`：共享退出引擎（T+1 / 前日 peak / 跳空；target/d3/d5/trail）；
+  `pre3_bucket` / `entry_price` / `ex_rights_blocked` / `data_version`（窗口 OHLC + data_source）；
+  自带 self-test，实跑通过。
+- `ticket_rr_matrix.py`：import 共享引擎；新增 quarantine 列（除权/停牌窗口，当前 0 命中）。
+- `ticket_rr_backtest.py`：import 共享引擎，旧 inline 退出删除。修正后（2026-11-26 17:30
+  快照，live 547 条，stock_daily max=11-26）：auction +0.78（n=19）、breakout -1.45、
+  pullback -4.38；旧 -1.05/-1.93/-5.02 与 -0.77/-1.94/-2.54 均已过期。
+  **注意：547 的增长来自 11-25/26 新决策的截断成交，不是窗口成熟**；as_of 11-20 仍只有
+  4 根前向 bar，首批完整窗口 11-27 才齐。数字必须带 max-date/data_version，否则一天就过期。
+- `paper_all_in_shadow.py --trail3`：只跑 `p01_preopen >10%`、`board_rotation_pm >10%`
+  两个 active 桶 + `news_catalyst 3~10%` 观察；样本外时钟 11-26；每笔带
+  study / rule_version / data_version / cost_pct / pre3 / complete / segment；
+  除权/停牌进 quarantine；同票并发 1、持有到 exit_date。
+  当前 `--since 11-01`：0 in-sample（旧成交不在 active 桶）、0 out-of-sample、5 skipped。
+- `scripts/ticket_outcome_eval.sql`：DDL 稿，未执行；11-28 窗口建独立 research 库。
+
+未完成（日期/决策门控）：
+
+- `ticket_outcome_eval` 建表、launchd、周报读表：等 11-28；监控阈值 A/B 待签字。
+- 6.8 确认窗口：11-27（news 首批 4）、12-01（17 笔）、12-07/12-08（第 20 日）。
+- Q3 `position_quantity` 缺失 167：根因是 `stock_position` 是**当前持仓态**（buy_date/sell_date/
+  status），不是逐触发日的 PIT 快照；expert_eval 按 code 直查当前表，历史触发大多查不到。
+  修法二选一：按 buy/sell 区间重建触发日持仓，或用证据包 `portfolio` 的 PIT 字段。
+- 部署：L2 120s、审计 5s、周报成本列仍未进运行根。
+- 3 天止血剩余：heartbeat/stall、报告 0 产出断言、11-16 分段/parity、`watch_pool_perf` 成本列。
+- 2 周 M1–M16 与原方案缺口（P6 归因、ticket_priority、同 code 多活跃票、position 幂等、
+  明日计划旁路、P3.3 WARN、板块资金流链）未动。
+
+当前数字（2026-11-26 17:30 快照，`ticket_decision` 547、`stock_daily` max=11-26）：
+矩阵 trail3（n≥10）p01 14/+3.38、news 21/+2.78、pm 24/+2.11、board 23/-0.94。
+**上移不是验证**：news 仍 0 条完整 5 日窗口，p01/pm 的完整窗口也在 11-27 之后；
+这些是“旧窗口续一根 bar + 新决策短窗”的截断样本。
+
+### 2026-11-26 因子可用性审计（266 条 new_ctx）
+
+`scripts/ticket_factor_audit.py` 实跑：
+
+| 因子 | 可用 | 覆盖率 | 数据源 | PIT | 建议 |
+|---|---|---|---|---|---|
+| 趋势 | 254 | 95.5% | context.selection(pre20/dist_hi60)/regime | 是 | 保留 |
+| 量能 | 242 | 91.0% | stock_daily.volume_ratio | 是 | 保留，缺失时降级 |
+| 成交额 | 251 | 94.4% | stock_daily.amount | 是 | 辅助 |
+| 新闻 | 75 | 28.2% | news_ai_assessment(target_code, -3d) | 是（需校验） | 保留，先做情绪分桶 |
+| 财报 | 4 | 1.5% | financial_statement(announced_on<=d) | 是（覆盖稀） | 只作过滤 |
+| 预期/估值 | 0 | 0.0% | 无 PE/目标价/一致预期表 | 否 | 淘汰或补数据 |
+| 交易单 | 0 | 0.0% | 无市场盘口/逐笔；order_audit 是券商委托 | 否 | 淘汰 |
+
+按来源：news_catalyst 的新闻覆盖 69/77（90%），board_rotation_pm 4/102、
+board_rotation 2/83、p01_preopen 0/4；财报全来源几乎为 0。
+
+结论：六个因子里，**只有趋势、量能、（仅 news_catalyst 来源的）新闻**在现有数据上可用；
+财报 1.5%、预期 0%、交易单 0% 是数据缺口，不是设计取舍。多因子在当前数据下实际只能是
+“趋势 + 量能 + 新闻来源”，其余先补数据再谈。
+
+未做：趋势/量能/新闻的单因子分桶回测；财报覆盖为何只有 1.5% 的根因（376 行、announced_on
+口径）；估值/一致预期数据源；Level-2/逐笔可行性。
+
+### 2026-11-26 因子全景、数据缺口与分档方案
+
+#### 1. 市场调研：别人看什么、赚不赚钱
+
+| 方向 | 主流做法 | 公开证据 | 对本系统适用性 |
+|---|---|---|---|
+| 趋势/动量 | 美股 12 个月动量 | A 股月度动量不成立，1 个月反转显著 | 不能照搬；短周期反转更贴合 |
+| 涨停/连板 | 首板、一进二、打板 | 首板次日溢价约 2%；首板晋级二板约 16.4%；二板后主升约 57% | 溢价存在，但封板率/T+1/滑点吃掉大半 |
+| 龙虎榜 | 机构席位跟随 | 公开回测 12.1% 年化，修正前视规则后 3.6%；机构净买 5000 万跟随年化 -9.7% | 负期望，不作核心 |
+| 北向 | 持仓比例因子 | 持仓比例因子有显著 alpha；净流入择时不可靠 | 数据可得性差 |
+| 订单流 | 高频 OFI/tick | 1 分钟预测准确率 60-62%；依赖 Level-2 | T+1+散户通道，用不上 |
+| 新闻情绪 | 情绪+反转增强 | 改进后多空 8.1%、多头 14.5%、回撤 -27%；2024-09 后阶段性失效 | 可用，覆盖/相关度/衰减要处理 |
+| 财报质量 | ROE/毛利率/应计/负债 | 长期有效，月/季频 | 对几天持有帮助有限 |
+| 预期/估值 | PE/增速/目标价 | 慢变量，月/季调仓 | 日频 ticket 不适合 |
+| 量化私募 | 多因子+ML+组合 | 2025 年 833 只股票量化多头平均超额 17%+，91% 正超额；2024 小市值回撤时超额大幅回撤 | 机构优势在分散/算力/数据/成本 |
+
+结论：公开策略的盈利数字普遍含规则前视（龙虎榜 12.1→3.6）、幸存者偏差、成本/容量三类水分；
+“散户+日线+公开信息”的稳定超额很薄（920260 的公开研究结论同此）。
+
+#### 2. 挑战“六个因子”的框架
+
+1. “投资不是一天能判断”成立，但本系统按天决策；D+1/D+3 是实际持有期，长期趋势无法解释它。
+2. 六因子高度共线（趋势/量能/新闻/涨停溢价在情绪票上重叠），全加会过拟合。
+3. A 股与美股相反处不能忽略：月度动量不成立、1 月反转显著。
+4. 公开盈利数字有水分：规则前视、幸存者偏差、成本/容量。
+5. 交易单在本系统数据里不存在（无 Level-2/逐笔）。
+6. 最缺的不是因子，是数据质量（财报 23 只、新闻日期坏值、volume_ratio 缺失、无盘口）。
+
+#### 3. 库内因子资产盘点
+
+| 因子族 | 库内表 | 现状 |
+|---|---|---|
+| 价值/质量/规模/流动性 | `factor_snapshot`（pe_ttm/pb/roe/market_cap/turnover_rate） | 表存在，**0 行** |
+| 涨停/连板 | `limit_up_pool_daily` | 1,445 行 |
+| 龙虎榜 | `lhb_daily` | 1,477 行 |
+| 概念/板块 | `stock_concepts` / `board_ranking_daily` / `board_member` | 1,699 / 6,578 / — |
+| 事件（分红/送转等） | `corporate_action` | 75,223 行 / 5,137 只 |
+| 新闻情绪 | `news_ai_assessment` / `news_items` | 1,804 / 45,965 |
+| 新闻评分 | `news_ai_n01_score` | 0 行 |
+| 市场状态 | `market_regime_daily` | 24 行 |
+| 催化剂 | `catalyst_watchlist_daily` | 336 行 |
+| F10 画像 | `stock_f10_profile` | 474 行 / 325 只，文本 |
+| 特征快照 | `selection_feature_snapshots` | 0 行 |
+| 融资融券/北向/解禁/股东户数/增减持/大宗交易/业绩预告/分析师预期/盘口 | 无表 | 缺 |
+
+#### 4. factor_snapshot 为什么填不起来
+
+- 需要输入：股价、**总股本/流通股本**、**资产负债表（净资产）**、净利润、成交量。
+- 现有：`stock_daily` 有股价/成交量/成交额，**无股本**；`financial_statement` 188 利润表+188 现金流、**仅 23 只**、**无资产负债表**；`stock_f10_profile` 是经营分析文本，非结构化股本。
+- 结论：市值/PE/PB/ROE/换手都缺关键输入；补齐成本 = 股本数据源 + 资产负债表 + 覆盖到 5,229 只，不是改公式。
+
+#### 5. 分档方案
+
+**第一档：已有数据，接进回测（不新增数据源）**
+- 涨停池/连板、龙虎榜、概念/板块、公司行动、新闻情绪、市场状态；
+- 先做 join + 单因子分桶，验证在 266 条 new_ctx 上有没有条件期望。
+
+**第二档：有表没数据，补输入**
+- `factor_snapshot`：先补股本（F10 文本抽取或新数据源），市值/换手可先行；PE/PB/ROE 等资产负债表。
+- `news_ai_n01_score`、`selection_feature_snapshots`：确认是否还有生产者，没有就删表或重建。
+
+**第三档：无表，评估后再接**
+- 业绩预告/快报、分析师预期、融资融券、北向、解禁、股东户数、增减持、大宗交易、Level-2。
+
+#### 6. 执行顺序
+
+1. 第一档 join + 分桶回测（现成数据，优先）；
+2. 查 `corporate_action` 真实字段 + F10 股本可抽取性；
+3. 决定是否补资产负债表/股本数据源；
+4. 第二档填充；第三档只做成本评估，不先接。
+
+第一档分桶已跑（`scripts/ticket_factor_buckets.py`，new_ctx 227 条有 D+1，成本 0.112%）：
+
+| 因子 | 桶 | n | D+1 净 | 胜率 | D+3 净 |
+|---|---|---|---|---|---|
+| 涨停/连板 | 未涨停 | 219 | -3.29% | 32.0% | -1.88% |
+| 涨停/连板 | 2-3 板 | 7 | **+10.67%** | 100% | +5.17% |
+| 涨停/连板 | 首板 | 1 | +8.85% | 100% | -6.86% |
+| 龙虎榜 | 未上榜 | 206 | -3.03% | 33.5% | -1.52% |
+| 龙虎榜 | 净卖 | 11 | -2.74% | 36.4% | -4.55% |
+| 龙虎榜 | 净买 | 10 | **+1.79%** | 50.0% | -0.75% |
+| 市场 phase | ebb | 105 | -4.25% | 28.6% | -0.61% |
+| 市场 phase | ferment | 45 | **0.00%** | 51.1% | -0.87% |
+| 市场 phase | repair | 35 | -3.31% | 25.7% | +0.26% |
+| 市场 phase | ice | 35 | -1.79% | 37.1% | -5.61% |
+| 新闻条数(3d) | 0 | 180 | -2.31% | 37.8% | -1.76% |
+| 新闻条数(3d) | 1-2 | 42 | -4.25% | 23.8% | +0.46% |
+| 新闻条数(3d) | >=3 | 5 | **-8.54%** | 0% | — |
+| 概念数 | 0 | 72 | -1.87% | 45.8% | -0.76% |
+| 概念数 | 1-10 | 41 | -3.93% | 22.0% | +0.67% |
+| 概念数 | 11-20 | 71 | -2.75% | 31.0% | -4.15% |
+| 概念数 | >20 | 43 | -3.41% | 32.6% | -0.40% |
+| 公司行动(30d) | 无 | 215 | -2.85% | 33.5% | -1.47% |
+| 公司行动(30d) | 有 | 12 | -2.10% | 50.0% | -3.75% |
+
+可见的候选：**2-3 连板（+10.67，n=7）、龙虎榜净买（+1.79，n=10）、ferment 阶段（0.00，n=45）**；
+反面：**新闻 >=3 条 -8.54（n=5）、ebb 阶段 -4.25（n=105）、概念 11-20/-2.75（n=71）**。
+
+但 n=7/10/5 都太小，且概念是当前快照非 PIT；这只能作为“下一步做多因子组合时优先验证的假设”，
+不能直接进选股。D+3 上 2-3 连板 +5.17、净买 -0.75，说明连板的优势集中在 D+1，不持续。
+
+未做：2-3 连板/净买/ferment 的样本外验证；多因子组合（连板×净买×phase）；概念 PIT 化；
+corporate_action 的 category 拆分；F10 股本抽取；资产负债表数据源。
+
+**多因子组合**（`scripts/ticket_factor_combo.py`，227 条，净收益）：
+
+| 组合 | n | D+1 | 胜率 | D+3 |
+|---|---|---|---|---|
+| A 连板>=2 | 7 | +10.67% | 100% | +5.17% |
+| B 净买 | 10 | +1.79% | 50% | -0.75% |
+| C ferment | 45 | 0.00% | 51% | -0.87% |
+| D 连板+净买 | 3 | +14.29% | 100% | +0.02% |
+| E 连板+ferment | 1 | +2.95% | 100% | +12.89% |
+| F 净买+ferment | 1 | -1.99% | 0% | -1.55% |
+| G 打分0 | 170 | -4.04% | 27.6% | -2.23% |
+| G 打分1 | 52 | +0.10% | 51.9% | -0.76% |
+| G 打分2 | 5 | +8.76% | 80% | +2.28% |
+
+打分 = 连板>=2 + 净买 + ferment，缺一项加 0。结果呈单调：0 分 -4.04%（n=170）→ 1 分
++0.10%（n=52）→ 2 分 +8.76%（n=5）；3 分无样本。方向值得继续验证，但 2 分只有 5 条、
+D 只有 3 条、E/F 各 1 条，不能当规则。
+
+下一步：① 用 11-27 起的完整窗口做样本外复核；② 把打分作为纸面影子的排序字段，不当硬门；
+③ 继续查 Q3 PIT / 11-28 schema。
+
+#### 7. 调研来源（leads，待核）
+
+以下链接是“公开证据”的出处，均未逐条复核口径，按文档权威顺序只能算 leads，不能直接
+驱动分档决策：
+
+- 量化私募 2025 业绩：中证网 https://www.cs.com.cn/tzjj/smjj/202508/t20250814_6506802.html ；
+  每经 https://www.nbd.com.cn/articles/2025-07-24/3956577.html ；
+  证券日报 http://www.zqrb.cn/simu/dongtai/2025-12-17/A1765960308301.html
+- A 股动量/反转：清华五道口 http://cfrc.pbcsf.tsinghua.edu.cn/__local/4/AE/67/89980D797AD790C70C6AD15BEAB_F3C5BFB8_73992.pdf
+- 涨停/连板：淘股吧 https://tgb.cn/a/2vukyfdk79d-1 ；雪球 https://xueqiu.com/9149516451/222410378 ；
+  东方财富 https://caifuhao.eastmoney.com/news/20261101204315414934120 ；
+  https://zpyztech.com/limit-up-next-day-premium-explained
+- 龙虎榜前视偏差：https://juejin.cn/post/7707860963332390962 ；机构跟随
+  https://agents-quant.com/blog/龙虎榜机构接力回测实录-机构净买5000万的票次日接不接/ ；
+  弈衡 https://fanrujin.cloud/quant/strategies/factor_dragontiger
+- 北向：广发/华创，https://v6.bigquant.com/papers/2913af72-35ef-4a52-b881-987208826f4c ；
+  https://v6.bigquant.com/papers/4498f1c6-7e68-4600-81af-6a87fb078be7
+- 订单流：https://zhuanlan.zhihu.com/p/711382937 ；https://blog.csdn.net/qing606/article/details/150015538
+- 新闻情绪：腾讯云 https://developer.cloud.tencent.com/article/2269135 ；
+  BigQuant https://bigquant.com/wiki/doc/Rg1jo3cTQB ；方正
+  https://finance.sina.com.cn/roll/2025-03-13/doc-inepnyni3523740.shtml
+- 质量因子：华泰 https://crm.htsc.com.cn/doc/2018/10750101/1ba488e8-20d3-47c1-96e2-a5129032d378.pdf ；
+  FactorHub https://factorhub.cn/factors/category/quality
+- 散户公开信息难获超额：https://920260.com/research
+- AQR 动量（海外对照）：https://www.aqr.com/Insights/Datasets/Time-Series-Momentum-Factors-Monthly
+
+**这些数字只能当方向线索**；要进方案决策，需逐条核对样本期、成本、容量、前视规则。
+
+### 2026-11-26 11-16 分段结果（pre3 重跑）
+
+`ticket_pre3_gain_audit.py` 新增 `--split`（默认 2026-11-16）与 `--costs`（1.1/0.25/0.112
+三档）；实跑（`--since 2026-10-28`，474 触发、426 可用）：
+
+| 段 | 分组 | n | D+1 胜率 | D+1 毛 | D+1 净（1.1/0.25/0.112） | D+3 毛 |
+|---|---|---|---|---|---|---|
+| pre | <=3% | 148 | 53.1% | +0.62% | -0.48/+0.37/+0.51 | +0.40% |
+| pre | 3~10% | 119 | 49.6% | +0.02% | -1.08/-0.23/-0.09 | -0.19% |
+| pre | >10% | 66 | 36.4% | -1.80% | -2.90/-2.05/-1.92 | -1.78% |
+| post | <=3% | 67 | 23.9% | **-4.19%** | -5.29/-4.44/-4.30 | -2.37% |
+| post | 3~10% | 15 | 33.3% | **-6.14%** | -7.24/-6.39/-6.25 | -11.88% |
+| post | >10% | 11 | 27.3% | **-3.16%** | -4.26/-3.41/-3.27 | -7.52% |
+
+关键结论：**11-16 15:15 口径切换后，三个桶全部转负，且 <=3% 从 +0.62% 掉到 -4.19%。**
+之前“<=3% 是唯一正桶”的结论只在 pre-11-16 成立；post-11-16 样本（<=3% n=67、
+3~10% n=15、>10% n=11）不支持任何桶有正期望。11-16 当天改了什么，需要按这条
+时间线回查；在查清之前，不能把 <=3% 当“正桶”使用。
+
+**11-16 15:15 改的是什么（已回查）**：不是成本，是 **WP8 `TICKET_ENTRY_POLICY=new`**
+加 `145ba6ea5` 的 fallback。runtime `.env` 在 13:50 写入 `TICKET_ENTRY_POLICY=new`
+（备份 `.env.bak-20261116-1340`），15:15:40 重启生效；活跃票 74 只中只有 16 只有
+open decision context（13 只未过期），原 new 逻辑会跳过其余 58 只，`145ba6ea5`
+改为“有 context 用 EntryPolicy、无 context 回退 judge_legacy”。
+
+实际触发分支已查（`ticket_event.occurrence_identity` 为 decision_id 即 new_ctx，
+为空即 legacy）：
+
+| 段 | legacy | new_ctx |
+|---|---|---|
+| pre-11-16 | 222 | 116 |
+| post-11-16 | **0** | **136** |
+
+也就是说 **post-11-16 的触发全部是 new_ctx，没有 legacy**；58 只兜底票在 post 窗口
+没有产生 `entry_triggered`（或没有触发）。之前“mixed 样本”的假设不成立，
+post 的 <=3% -4.19%、3~10% -6.14%、>10% -3.16% 全部来自新判据/带 context 的票。
+
+这仍不能直接判“新判据差”，因为 pre 的 116 条 new_ctx 也在同一张表里；下一步要拆：
+
+1. pre-new_ctx vs post-new_ctx：同一判据在不同时间段的差异（判断 regime）；
+2. pre-legacy vs post-new_ctx：新老判据的差异（判断判据本身）；
+3. post-new_ctx 内部按 source/regime 再分，看是否某一来源拖累。
+
+上述三组已跑（`scripts/ticket_policy_branch_audit.py`，474 触发、48 跳过、成本 0.112%）：
+
+| 段 | 分支 | pre3 | n | D+1 毛 | D+1 净 | D+3 毛 |
+|---|---|---|---|---|---|---|
+| pre | legacy | <=3% | 103 | **+1.00** | +0.89 | +0.63 |
+| pre | legacy | 3~10% | 71 | +0.45 | +0.34 | -0.05 |
+| pre | legacy | >10% | 43 | -1.56 | -1.68 | -1.62 |
+| pre | new_ctx | <=3% | 44 | -0.26 | -0.37 | -0.14 |
+| pre | new_ctx | 3~10% | 48 | -0.61 | -0.72 | -0.40 |
+| pre | new_ctx | >10% | 23 | -2.25 | -2.36 | -2.09 |
+| post | new_ctx | <=3% | 67 | -4.19 | -4.30 | -2.37 |
+| post | new_ctx | 3~10% | 15 | -6.14 | -6.25 | -11.88 |
+| post | new_ctx | >10% | 11 | -3.16 | -3.27 | -7.52 |
+
+post new_ctx 按 source（n≥5）：news_catalyst <=3% 32/-5.68；board_rotation_pm <=3%
+26/-3.14；board_rotation <=3% 9/-1.94；board_rotation 3~10% 7/-5.98；
+board_rotation >10% 5/-1.04；news_catalyst >10% 5/-4.40。
+
+**结论**：唯一的正期望是 **pre-legacy <=3%**（+1.00，n=103）；新判据在 pre 阶段
+（shadow）就已经是负的（<=3% -0.26、3~10% -0.61、>10% -2.25），11-16 全量切 new
+后进一步恶化（-4.19/-6.14/-3.16）。也就是说：**这不是“切完才变差”，而是新判据本身
+在 shadow 阶段就没有正期望；切换放大了亏损。** 之前“<=3% 是唯一正桶”属于 legacy 判据，
+不是新判据。
+
+**同一批票、双判据对照**（`scripts/ticket_policy_same_batch.py`，252 条 new_ctx 触发、
+44 跳过、成本 0.112%）：
+
+| 段 | n | P>=H | 均价 P | 均价 H | 新 D+1 | 老 D+1 | 差（老-新） | 老-新 D+3 |
+|---|---|---|---|---|---|---|---|---|
+| pre | 115 | 115 | 30.14 | 29.54 | -0.80 | **+0.65** | **+1.46** | +1.44 |
+| post | 93 | 84 | 73.95 | 73.34 | -4.38 | -3.74 | +0.65 | -0.31 |
+
+含义：同一只票、同一天、同一出场，如果按老判据买在昨高 H，而不是新判据实际成交价 P：
+
+- pre：老比新便宜约 0.6 元、D+1 多 +1.46pp（+0.65 vs -0.80）；
+- post：老仍比新多 +0.65pp（-3.74 vs -4.38），但两者都是负的；
+- P>=H 比例：pre 115/115、post 84/93——新判据的成交价几乎总在昨高之上，
+  **没有解决“买贵”，反而买得更贵**。
+
+结论：切换不是“修好了买贵”，而是把入场价从 H 抬到 P；同一批票上新判据 D+1 比
+老判据差 +1.46pp（pre）。post 两者都负，说明 11-16 后还有 regime 因素。
+
+**影子对照：legacy / 新判据实际 / 修好的新判据**（`scripts/ticket_policy_shadow_compare.py`，
+252 条 new_ctx、44 跳过、成本 0.112%）：
+
+| 段 | n | legacy n | fixed n | 均价 H | 均价 P | 老 D+1 | 新 D+1 | 修 D+1 | 老 D+3 | 新 D+3 | 修 D+3 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| pre | 115 | 115 | **0** | 29.54 | 30.14 | +0.65 | -0.80 | — | +0.80 | -0.64 | — |
+| post | 93 | 84 | **2** | 78.48 | 73.95 | -3.56 | -4.38 | +1.97 | -3.65 | -5.13 | -0.63 |
+
+关键：**修好的新判据（买在决策区间/触发位）在 115 条 pre 样本里一条都成交不了**
+——因为触发日的最低价已经在区间上沿之上；post 也只有 2 条能成交。也就是说
+新判据的“区间买点”与它的“实际触发价”是脱节的：实际触发时价格早已离开区间。
+
+所以三种口径的真实关系是：
+- 老判据买在昨高 H，pre D+1 +0.65；
+- 新判据实际买在现价 P（比 H 高约 0.6），pre -0.80；
+- 修好的新判据（区间价）pre 直接不成交，等于“不买”，无法用收益比较。
+
+结论：**新判据不是“买贵了”，而是“触发条件与买点区间不匹配”**——先按现价触发，
+再看区间，区间早就被跳过了。修法不是调价，而是把“触发”和“入场”统一：要么在
+区间内才触发（pullback），要么在触发位成交（breakout/auction），不能两套。
+**这层语义其实已编码在 `ticket_decision.entry_mode` 里**——pullback 在区间内成交、
+breakout/auction 在触发位成交，RR 回测一直按此模拟。所以不是新设计，是让生产触发
+尊重已有的 `entry_mode` 合同。
+
+未做：把“触发与入场统一”后的完整回放；区间不可达时的替代入场（突破/竞价）；
+11-16 后市场基准。
+
+## 2026-11-28 D10/D16 落地（schema + 退出参数 + 评估日任务）
+
+事实顺序：生产库 > 运行根二进制/日志 > 源码 + git > 本方案。
+
+### 生产库已执行
+
+- 12:53 主库备份 `data/backup/stock_analysis-20261128-pre-schema.db`（7,318,057,296
+  字节）+ `integrity_check` 通过（`.integrity_20261128.log`）。
+- `ticket_decision` 已加 `target_price` / `trail_pct` / `exit_rule` / `expected_r`
+  四列 + `idx_ticket_decision_target`；620 行历史记录四列全 NULL（旧二进制未写，
+  属预期；不能把“列存在”当功能完成）。
+- `research.sqlite3` 已建 `ticket_outcome_eval`；15:39:31 首跑 378 行，其中
+  `complete=180`，`study_id=rr_trail3_exploratory`，`eval_rule_version=trail3_t1_v1`。
+- `ticket_event` 去重 8,096 → 8,094 行：每组
+  `(ticket_id,event_kind,occurrence_identity)` 保留最大 `id`（最新证据包 hash），
+  然后建部分唯一索引 `idx_ticket_event_occurrence_unique`；去重前整表 dump 到
+  `data/backup/ticket_event-20261128-pre-dedupe.sql`（1,923,614 字节）。
+- 6.6 预取脚本 `ticket_fundamentals_prefetch.sh` 从 zsh 语法改为 bash 3.2 兼容：
+  Hermes cron 用 `/bin/bash` 执行 `.sh`，旧版 `${(f)CODES}` / `${(j:,:)chunk}`
+  直接 bad substitution，11-27 `written=0`。修复后手工全量跑：
+  `prefetch done written=302 expected=301 failed_chunks=0`（18:19:10）。
+
+### 代码（主仓，2026-11-28）
+
+- `DecisionContext` 四字段：`#[serde(default, skip_serializing_if = "Option::is_none")]`，
+  旧 context 反序列化不失败，序列化不改变既有 `decision_id`；`persist_proposal`
+  写 23 列。
+- `propose_for_observing` 写 trail3 参数：`trail_pct=3.0`、`exit_rule=trail3`、
+  `target_price=high+1.5*(high-abandon)`（无 abandon 时 None）、`expected_r` 只在
+  有 target 时给 1.5。
+- `ticket_event` 部分唯一索引 + `INSERT OR IGNORE`；新增单测覆盖重复 occurrence
+  幂等、NULL occurrence 不受限。
+- `ticket_weekly_report` 增加 paper_100 / real_4_7k / all_in 三档净收益与成本列；
+  `round_trip_cost_pct` 按 D4（佣金 max(5,0.03%) 双边 + 印花 0.05% 卖出 +
+  过户 0.001% 双边）加单测。
+- `news_monitor` L2 概念索引 120s 整批 deadline；`data_acquisition_audit`
+  busy_timeout 5s（运行根同批打补丁）。
+- 新增 `scripts/ticket_outcome_eval_daily.py`：入库门（`stock_daily` 最新日期必须
+  到最近交易日）+ 成功静默/失败输出；Hermes cron `ticket_outcome_eval_daily`
+  由 21:35 改为每日 22:00。
+
+### 部署（运行根）
+
+- 构建：`cargo build --release --bin monitor` 在运行根，18:14:44 → 18:37:07
+  （22m22s，仅 21 条既有 dead_code 警告）；二进制 55,993,024 字节，
+  `sha256=f362fcad52a3b83f6eda75a3dcfb1cf77f99c5bae7b58026df066fa46290a602`。
+- 旧二进制备份：`target/release/monitor.bak-20261128-d16`
+  （`sha256=b8d21260259066a4f1548aefa979fc13ae65bf4dd6d524c72cf61a295cf474dd`）。
+- 嵌入路径核对：`strings` 命中运行根、`Desktop/Quant` 0 次；启动行
+  `bound root mode=production path=/Users/zhangzhen/.local/share/stock-analysis-runtime`。
+- 重启：18:38:37 `launchctl kickstart -k gui/501/com.stockanalysis.monitor`，
+  新 PID 15923；`数据库初始化完成` 18:42:43（migrations 241.5s）；
+  `startup_health_check status=degraded` 18:44:03（`perf_recent=false` 为允许的
+  启动态）；`观测订阅已建立` 18:44:15。
+- 去重后 `integrity_check` 18:35:58 返回 `ok`。
+- 观察：18:31/18:36 旧进程在 `integrity_check` 期间出现
+  `BR-159 acquisition audit append: database is locked`；新二进制的
+  `busy_timeout=5s` 只是缩短等待，不等于可与 24 分钟全量校验并发；
+  下次全量 `integrity_check` 仍应避开写路径/盘中。
+- `BuildIdentity` 的 source/binary/contract 漂移是观测告警（不阻断），
+  因为运行根源码改动未同步 pin；不是启动失败。
+- 测试：`ticket_lifecycle` occurrence 幂等、`ticket_decision` 四列落库、
+  `ticket_weekly_report` 成本公式三条单测见下；四列真实写入要等 11-30 15:40
+  下一批提案，不能在 11-28 宣布“已验收”。
+
+### 仍未做（不是今天能凭名字建的）
+
+- `price_bar_revision` / `price_bar_quarantine` / `cost_model` / `research_run` /
+  `reconciliation_run` / 11-16 分段表：方案只给了表名，没有字段、写路径和回滚语义；
+  不建空表。
+- 周报读 `ticket_outcome_eval`：Rust 跨库读取会改 BR-183 hash，留到下一批单独部署。
+- 6.8 确认窗口：11-27 首批 4 条、12-01 17 笔、12-07/12-08 第 20 日；时间门未到。
+- 策略结论未变：新判据在 shadow 阶段已负（pre <=3% -0.26、3~10% -0.61、>10% -2.25；
+  post -4.19/-6.14/-3.16），三臂全负；基础设施上线不改判。
+
+### 复跑验证
+
+```bash
+sqlite3 "file:$DB?mode=ro" "SELECT COUNT(*), SUM(target_price IS NOT NULL) FROM ticket_decision;"
+sqlite3 "file:$DB?mode=ro" "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_ticket_event_occurrence_unique';"
+sqlite3 "file:$RESEARCH?mode=ro" "SELECT eval_rule_version,COUNT(*),SUM(complete) FROM ticket_outcome_eval GROUP BY 1;"
+python3 scripts/ticket_outcome_eval_daily.py   # 成功无 stdout，日志写 logs/ticket_outcome_eval.log
+
+cargo test --lib ticket_lifecycle::tests::append_event_is_idempotent_per_occurrence_identity -- --exact
+cargo test --lib ticket_decision::tests::proposal_roundtrips_and_status_closes_open_window -- --exact
+cargo test --lib ticket_weekly_report::tests::round_trip_cost_matches_d4_formula_with_minimum_commission -- --exact
+```

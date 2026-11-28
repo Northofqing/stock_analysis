@@ -670,3 +670,30 @@ fn missing_tables_and_query_only_connections_are_rejected_without_repair() {
     assert_eq!(catalog(&caller), before_catalog);
     assert_eq!(audit_state(&caller), before_state);
 }
+
+#[test]
+fn record_data_acquisition_honours_five_second_busy_timeout() {
+    let (_root, database) = audit_database();
+    let mut locker = open_caller_connection(&database);
+    let locked = locker
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .expect("TEST_CODE hold audit write lock");
+    let path = database.to_str().expect("TEST_CODE UTF-8 audit path");
+    let mut writer = SqliteConnection::establish(path).expect("TEST_CODE audit writer");
+    let started = std::time::Instant::now();
+    let error = record_data_acquisition_on(&mut writer, &record("available", None))
+        .expect_err("TEST_CODE locked audit write must fail");
+    let elapsed = started.elapsed();
+    assert!(
+        error.contains("locked") || error.contains("busy"),
+        "{error}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(4)
+            && elapsed < std::time::Duration::from_secs(10),
+        "BR-159 audit busy_timeout must be ~5s, got {elapsed:?}"
+    );
+    locked
+        .rollback()
+        .expect("TEST_CODE release audit write lock");
+}

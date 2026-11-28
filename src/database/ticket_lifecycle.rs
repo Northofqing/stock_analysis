@@ -92,6 +92,16 @@ pub fn create_schema(conn: &mut SqliteConnection) -> Result<(), diesel::result::
     )
     .execute(conn)
     .ok();
+    // 2026-11-28 D10：同一 occurrence_identity 只允许一条事件。
+    // 部分索引排除 NULL，保留没有 occurrence 的普通事件；写入侧用 INSERT OR IGNORE。
+    // 生产 2026-11-28 已按 (ticket_id,event_kind,occurrence_identity) 去重后建索引。
+    diesel::sql_query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_ticket_event_occurrence_unique \
+         ON ticket_event(ticket_id, event_kind, occurrence_identity) \
+         WHERE occurrence_identity IS NOT NULL",
+    )
+    .execute(conn)
+    .ok();
 
     // 2026-10-27: 决策上下文与提案投影。只新增表，不改 ticket_lifecycle /
     // ticket_event 既有列；沿用 create_schema 的幂等建表，避免 schema 版本分叉。
@@ -116,6 +126,10 @@ pub fn create_schema(conn: &mut SqliteConnection) -> Result<(), diesel::result::
          context_json TEXT NOT NULL,\
          rule_version TEXT NOT NULL,\
          supersedes TEXT,\
+         target_price REAL,\
+         trail_pct REAL,\
+         exit_rule TEXT,\
+         expected_r REAL,\
          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,\
          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)",
     )
@@ -397,8 +411,10 @@ pub fn append_event(
     occurrence_identity: Option<&str>,
     summary: Option<&str>,
 ) -> Result<(), String> {
+    // occurrence_identity 非空时由部分唯一索引兜底；重复事件（重算/重试）幂等忽略，
+    // 需要更新同一 occurrence 的内容走 replace_event_by_occurrence。
     diesel::sql_query(
-        "INSERT INTO ticket_event \
+        "INSERT OR IGNORE INTO ticket_event \
          (ticket_id, event_at, event_kind, push_kind, occurrence_identity, summary) \
          VALUES (?, ?, ?, ?, ?, ?)",
     )
@@ -926,6 +942,79 @@ mod tests {
         assert!(state.status_conflict, "事件与 decision 状态应暴露冲突");
         assert_eq!(state.latest_event_kind.as_deref(), Some("entry_invalidated"));
         assert_eq!(active_ticket_states(&mut conn).expect("active").len(), 1);
+    }
+
+    #[test]
+    fn append_event_is_idempotent_per_occurrence_identity() {
+        let mut conn = SqliteConnection::establish(":memory:").expect("in-memory sqlite");
+        create_schema(&mut conn).expect("schema");
+        let ticket_id = open_ticket(
+            &mut conn,
+            "600703",
+            "2026-11-17",
+            "entry_proposed",
+            "p01_preopen",
+            None,
+        )
+        .expect("open");
+
+        append_event(
+            &mut conn,
+            ticket_id,
+            "2026-11-17T14:12:43+08:00",
+            "evidence_bundle",
+            None,
+            Some("evidence:2026-11-17:600703:19"),
+            Some("v1"),
+        )
+        .expect("first evidence");
+        append_event(
+            &mut conn,
+            ticket_id,
+            "2026-11-17T14:45:45+08:00",
+            "evidence_bundle",
+            None,
+            Some("evidence:2026-11-17:600703:19"),
+            Some("v2"),
+        )
+        .expect("duplicate evidence");
+        assert_eq!(
+            scalar(
+                &mut conn,
+                "SELECT COUNT(*) AS n FROM ticket_event WHERE event_kind = 'evidence_bundle'"
+            ),
+            1,
+            "同一 occurrence_identity 只能有一条事件"
+        );
+
+        append_event(
+            &mut conn,
+            ticket_id,
+            "2026-11-17T09:30:00+08:00",
+            "push_delivered",
+            None,
+            None,
+            Some("a"),
+        )
+        .expect("first null occurrence");
+        append_event(
+            &mut conn,
+            ticket_id,
+            "2026-11-17T09:31:00+08:00",
+            "push_delivered",
+            None,
+            None,
+            Some("b"),
+        )
+        .expect("second null occurrence");
+        assert_eq!(
+            scalar(
+                &mut conn,
+                "SELECT COUNT(*) AS n FROM ticket_event WHERE event_kind = 'push_delivered'"
+            ),
+            2,
+            "NULL occurrence_identity 不受部分唯一索引限制"
+        );
     }
 
     #[test]

@@ -90,8 +90,17 @@ pub struct WeeklyRow {
     pub source: &'static str,
     pub regime: Regime,
     pub open_date: String,
+    /// 基准价（P01 开盘价，其余收盘价）
+    pub base: f64,
     pub d1: Option<f64>,
     pub d3: Option<f64>,
+    /// 扣往返成本后的 D+1 / D+3（paper_100 / real_4_7k / real_all_in）
+    pub d1_net_paper: Option<f64>,
+    pub d3_net_paper: Option<f64>,
+    pub d1_net_real: Option<f64>,
+    pub d3_net_real: Option<f64>,
+    pub d1_net_all_in: Option<f64>,
+    pub d3_net_all_in: Option<f64>,
     /// 个股 D+1 − 同日全市场等权（样本不足时 None）
     pub excess_d1: Option<f64>,
     /// 60 日 beta（全市场等权为市场组合）
@@ -121,6 +130,13 @@ pub struct SourceStat {
     pub filled: usize,
     pub touched: usize,
     pub missed: usize,
+    /// 扣往返成本后的均值（%）
+    pub mean_net_paper: f64,
+    pub mean_net_real: f64,
+    pub mean_net_all_in: f64,
+    pub cost_paper_100: f64,
+    pub cost_real: f64,
+    pub cost_all_in: f64,
 }
 
 #[derive(Debug, Default)]
@@ -205,6 +221,21 @@ fn market_return(
         return None;
     }
     Some((sum / count as f64 * 100.0, count))
+}
+
+const REAL_4_7K_NOTIONAL: f64 = 5_500.0;
+const REAL_ALL_IN_NOTIONAL: f64 = 29_397.0;
+
+/// 现行成本口径（佣金万三双边、最低 5 元、印花万五卖出、过户费万一双边），
+/// 返回往返成本占名义金额的百分比。
+pub fn round_trip_cost_pct(notional: f64) -> f64 {
+    if notional <= 0.0 {
+        return 0.0;
+    }
+    let commission = 2.0 * (0.0003 * notional).max(5.0);
+    let stamp = 0.0005 * notional;
+    let transfer = 2.0 * 0.00001 * notional;
+    (commission + stamp + transfer) / notional * 100.0
 }
 
 pub fn build(db: &DatabaseManager, week_end: &str) -> Result<WeeklyReport, String> {
@@ -405,8 +436,15 @@ pub fn build(db: &DatabaseManager, week_end: &str) -> Result<WeeklyReport, Strin
             source: source_label(&ticket.source),
             regime: decision.regime,
             open_date: ticket.open_date.clone(),
+            base,
             d1,
             d3,
+            d1_net_paper: d1.map(|v| v - round_trip_cost_pct(base * 100.0)),
+            d3_net_paper: d3.map(|v| v - round_trip_cost_pct(base * 100.0)),
+            d1_net_real: d1.map(|v| v - round_trip_cost_pct(REAL_4_7K_NOTIONAL)),
+            d3_net_real: d3.map(|v| v - round_trip_cost_pct(REAL_4_7K_NOTIONAL)),
+            d1_net_all_in: d1.map(|v| v - round_trip_cost_pct(REAL_ALL_IN_NOTIONAL)),
+            d3_net_all_in: d3.map(|v| v - round_trip_cost_pct(REAL_ALL_IN_NOTIONAL)),
             excess_d1,
             beta,
             alpha_d1,
@@ -465,6 +503,12 @@ pub fn build(db: &DatabaseManager, week_end: &str) -> Result<WeeklyReport, Strin
                     .iter()
                     .filter(|row| row.fill == Some(FillStatus::Missed))
                     .count(),
+                mean_net_paper: mean_of(rows.iter().filter_map(|row| row.d1_net_paper)),
+                mean_net_real: mean_of(rows.iter().filter_map(|row| row.d1_net_real)),
+                mean_net_all_in: mean_of(rows.iter().filter_map(|row| row.d1_net_all_in)),
+                cost_paper_100: mean_of(rows.iter().map(|row| round_trip_cost_pct(row.base * 100.0))),
+                cost_real: round_trip_cost_pct(REAL_4_7K_NOTIONAL),
+                cost_all_in: round_trip_cost_pct(REAL_ALL_IN_NOTIONAL),
             });
         }
     }
@@ -613,6 +657,15 @@ pub(crate) fn bootstrap_ci(values: &[f64]) -> Option<(f64, f64)> {
 }
 
 /// 识别 1% 边际所需样本量；样本 < 2 返回 0（未知）。
+fn mean_of(values: impl Iterator<Item = f64>) -> f64 {
+    let values: Vec<f64> = values.collect();
+    if values.is_empty() {
+        0.0
+    } else {
+        values.iter().sum::<f64>() / values.len() as f64
+    }
+}
+
 pub(crate) fn need_n(values: &[f64]) -> usize {
     if values.len() < 2 {
         return 0;
@@ -654,6 +707,12 @@ impl WeeklyReport {
             out.push_str(&format!(
                 "· {} n={} 胜率{:.0}% 均值{:+.2}% 中位{:+.2}% 超额{}\n",
                 stat.label, stat.n, stat.win_rate, stat.mean, stat.median, excess
+            ));
+            out.push_str(&format!(
+                "    净：paper_100 {:+.2}%（成本{:.2}%）｜real_4_7k {:+.2}%（{:.2}%）｜all_in {:+.2}%（{:.2}%）\n",
+                stat.mean_net_paper, stat.cost_paper_100,
+                stat.mean_net_real, stat.cost_real,
+                stat.mean_net_all_in, stat.cost_all_in
             ));
             let alpha = match (stat.alpha_d1, stat.alpha_d1_ci) {
                 (Some(mean), Some((low, high))) => {
@@ -777,6 +836,14 @@ mod tests {
         );
         let monday = chrono::NaiveDate::from_ymd_opt(2026, 10, 19).unwrap();
         assert_eq!(monday_of(monday), monday);
+    }
+
+    #[test]
+    fn round_trip_cost_matches_d4_formula_with_minimum_commission() {
+        // 佣金 max(5, 万三) 双边 + 印花万五卖出 + 过户费万一双边。
+        assert!((round_trip_cost_pct(10_000.0) - 0.152).abs() < 1e-9);
+        assert!((round_trip_cost_pct(100.0) - 10.052).abs() < 1e-9);
+        assert_eq!(round_trip_cost_pct(0.0), 0.0);
     }
 
     #[test]

@@ -457,6 +457,14 @@ pub fn propose_for_observing(db: &DatabaseManager, as_of: &str) -> Result<Propos
         context.trigger_level = prev_high;
         context.prev_high = prev_high;
         context.abandon = zone.abandon;
+        // 退出参数：与 rr_trail3_exploratory 口径一致，供评估表/周报读取。
+        context.target_price = match zone.abandon {
+            Some(abandon) if high > abandon => Some(high + 1.5 * (high - abandon)),
+            _ => None,
+        };
+        context.trail_pct = Some(3.0);
+        context.exit_rule = Some("trail3".to_owned());
+        context.expected_r = context.target_price.map(|_| 1.5);
         context.confirmation = "price_only".to_owned();
         context.valid_from = Some(as_of.to_owned());
         context.valid_until = valid_until;

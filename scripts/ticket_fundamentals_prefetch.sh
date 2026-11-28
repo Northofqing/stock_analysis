@@ -1,5 +1,6 @@
-#!/bin/zsh
+#!/bin/bash
 # 6.6 财务预取：交易日 08:50 为活跃票 + 当前持仓生成 data/fundamentals/<date>/<code>.json
+# 注意：Hermes cron 用 /bin/bash 执行 .sh（bash 3.2），不能写 zsh 的 ${(f)}/${(j:,:)}。
 set -u
 R="/Users/zhangzhen/.local/share/stock-analysis-runtime"
 cd "$R" || exit 1
@@ -22,15 +23,17 @@ BIN="$R/target/release/ticket_fundamentals"
 echo "[$(date '+%F %T')] prefetch date=$DATE codes=$(echo "$CODES" | wc -l | tr -d ' ')"
 fail=0
 chunk=()
-for code in ${(f)CODES}; do
+for code in $CODES; do
   chunk+=("$code")
   if (( ${#chunk[@]} == 10 )); then
-    "$BIN" --codes "${(j:,:)chunk}" --date "$DATE" 2>&1 || { echo "[warn] chunk failed: ${(j:,:)chunk}"; fail=$((fail+1)); }
+    csv=$(IFS=,; echo "${chunk[*]}")
+    "$BIN" --codes "$csv" --date "$DATE" 2>&1 || { echo "[warn] chunk failed: $csv"; fail=$((fail+1)); }
     chunk=()
   fi
 done
 if (( ${#chunk[@]} > 0 )); then
-  "$BIN" --codes "${(j:,:)chunk}" --date "$DATE" 2>&1 || { echo "[warn] chunk failed: ${(j:,:)chunk}"; fail=$((fail+1)); }
+  csv=$(IFS=,; echo "${chunk[*]}")
+  "$BIN" --codes "$csv" --date "$DATE" 2>&1 || { echo "[warn] chunk failed: $csv"; fail=$((fail+1)); }
 fi
 written=$(find "$R/data/fundamentals/$DATE" -type f -name '*.json' 2>/dev/null | wc -l | tr -d ' ')
 expected=$(echo "$CODES" | wc -l | tr -d ' ')

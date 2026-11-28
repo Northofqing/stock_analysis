@@ -97,6 +97,11 @@ def main() -> int:
     parser.add_argument("--end", default=None)
     parser.add_argument("--bootstrap", type=int, default=CAPITAL)
     parser.add_argument("--json-out", type=Path, default=None)
+    parser.add_argument(
+        "--n-only",
+        action="store_true",
+        help="只输出样本量，不输出分组收益（interim peek 政策允许的最小信息）",
+    )
     args = parser.parse_args()
 
     root = args.root
@@ -194,6 +199,15 @@ def main() -> int:
             portfolio = bundle.get("portfolio") or {}
             quantity = portfolio.get("position_quantity")
             if quantity is None:
+                # PIT fallback：按 trades 的买卖区间重建触发日持仓，不读当前态 stock_position。
+                pos = conn.execute(
+                    "SELECT COALESCE(SUM(CASE WHEN direction='buy' THEN shares ELSE -shares END),0) "
+                    "FROM trades WHERE code=? AND substr(traded_at,1,10) <= ?",
+                    (code, date),
+                ).fetchone()
+                if pos is not None and pos[0] is not None:
+                    quantity = int(pos[0])
+            if quantity is None:
                 position_missing += 1
                 pos_group = None
             else:
@@ -278,6 +292,22 @@ def main() -> int:
         "Q2_low_open": ("auction_group", ["auction_lt_-2", "auction_2_to_6"], "auction_d1_pct"),
         "Q3_position_bias": ("position_group", ["has_position", "no_position"], "d1_pct"),
     }
+    if args.n_only:
+        for question, (field, groups, _metric) in comparisons.items():
+            report["questions"][question] = {
+                group: {"n": sum(1 for s in samples if s.get(field) == group)}
+                for group in groups
+            }
+            print(f"\n{question}（n-only）")
+            for group in groups:
+                print(f"  {group:<16} n={report['questions'][question][group]['n']}")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"\nJSON: {args.json_out}")
+        print("\nn-only：只报样本量，不报分组收益（interim peek 政策）")
+        return 0
+
     for question, (field, groups, metric) in comparisons.items():
         result = by_group(field, groups, metric)
         report["questions"][question] = result

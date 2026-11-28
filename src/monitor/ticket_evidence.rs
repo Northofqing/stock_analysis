@@ -648,6 +648,7 @@ mod tests {
                 price_high REAL, trigger_level REAL, abandon REAL, valid_from TEXT,
                 valid_until TEXT, evidence_grade TEXT, source_health TEXT,
                 context_json TEXT, rule_version TEXT, supersedes TEXT,
+                target_price REAL, trail_pct REAL, exit_rule TEXT, expected_r REAL,
                 created_at TEXT, updated_at TEXT);
              CREATE TABLE stock_daily (
                 code TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL,
@@ -683,7 +684,8 @@ mod tests {
             "INSERT INTO ticket_decision VALUES
              ('d1', 1, '001216', '2026-10-26', 'holding', 'Bullish', 'Pullback',
               'open', 22.0, 23.0, 22.5, NULL, '2026-10-26', NULL, 'L1',
-              'news=available', '{}', 'ticket_decision_v1', NULL, NULL, NULL)",
+              'news=available', '{}', 'ticket_decision_v1', NULL, NULL, NULL,
+              NULL, NULL, NULL, NULL)",
             [],
         )
         .expect("decision");

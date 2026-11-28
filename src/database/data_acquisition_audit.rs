@@ -1144,6 +1144,21 @@ pub(crate) fn append_acquisition_in_transaction(
     })
 }
 
+/// BR-159 审计写：单独收紧 busy_timeout，避免写锁等待把 L2/主循环拖到 15:40。
+/// 事务边界仍由 immediate_transaction 保证；测试可注入独立连接验证 5s 上限。
+fn record_data_acquisition_on(
+    conn: &mut SqliteConnection,
+    record: &DataAcquisitionAuditRecord<'_>,
+) -> Result<DataAcquisitionAuditReceipt, String> {
+    diesel::sql_query("PRAGMA busy_timeout = 5000")
+        .execute(&mut *conn)
+        .map_err(|error| format!("BR-159 acquisition audit busy_timeout: {error}"))?;
+    conn.immediate_transaction::<_, diesel::result::Error, _>(|conn| {
+        insert_acquisition_audit_query(conn, record)
+    })
+    .map_err(|error| format!("BR-159 acquisition audit append: {error}"))
+}
+
 impl DatabaseManager {
     pub fn record_data_acquisition(
         &self,
@@ -1152,10 +1167,7 @@ impl DatabaseManager {
         let mut conn = self
             .get_conn()
             .map_err(|error| format!("BR-159 acquisition audit DB connection: {error}"))?;
-        conn.immediate_transaction::<_, diesel::result::Error, _>(|conn| {
-            insert_acquisition_audit_query(conn, record)
-        })
-        .map_err(|error| format!("BR-159 acquisition audit append: {error}"))
+        record_data_acquisition_on(&mut conn, record)
     }
 
     /// Verify a remotely supplied receipt against the immutable local BR-159

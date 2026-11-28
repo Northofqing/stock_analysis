@@ -528,14 +528,19 @@ fn restore_dedup_on(
 ///
 /// BR-188: 对完整监控代码集合逐证券取得 Magic TDX memberships；任一请求
 /// 失败即拒绝本轮，不能安装部分索引。全体来源确认空是可提交的空索引。
+/// L2 概念索引整批 deadline。超过预算即拒绝本轮、保留上一份索引；
+/// 避免 35s/只 × 全量把 L2 刷新拖到 15:40（观察池/盘后任务窗口）。
+const L2_CONCEPT_INDEX_BATCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
 pub fn refresh_concept_index_blocking(
     our_codes: &std::collections::HashSet<String>,
 ) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
     let gateway = crate::data_gateway::BoardDataGateway::production_tdx();
+    let deadline = Some(std::time::Instant::now() + L2_CONCEPT_INDEX_BATCH_DEADLINE);
     // 2026-10-27：桥的连接池偶发 attestation 失败会让单只票在 35s 后被取消，
     // 而索引是「全体成功才安装」，一次瞬时取消就废掉整轮。
     // 这里对单只票重试一次（800ms 退避），仍失败才按原语义拒绝整批。
-    build_concept_index_from_memberships(our_codes, |code| {
+    build_concept_index_from_memberships(our_codes, deadline, |code| {
         let mut attempt = 0u8;
         loop {
             match gateway.memberships_blocking(code) {
@@ -557,6 +562,7 @@ pub fn refresh_concept_index_blocking(
 
 fn build_concept_index_from_memberships<F>(
     our_codes: &std::collections::HashSet<String>,
+    deadline: Option<std::time::Instant>,
     mut fetch: F,
 ) -> Result<std::collections::HashMap<String, Vec<String>>, String>
 where
@@ -572,9 +578,15 @@ where
 
     let mut codes: Vec<&str> = our_codes.iter().map(String::as_str).collect();
     codes.sort_unstable();
+    let total = codes.len();
     let mut by_board: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    for code in &codes {
+    for (processed, code) in codes.iter().enumerate() {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(format!(
+                "L2 concept index batch deadline exceeded after {processed}/{total} codes; keep previous index"
+            ));
+        }
         let batch = fetch(code)?;
         let evidence = batch.evidence();
         match &batch {
@@ -799,7 +811,7 @@ mod tests {
             "TEST_CODE_000002".to_owned(),
             "TEST_CODE_000001".to_owned(),
         ]);
-        let index = build_concept_index_from_memberships(&codes, |code| {
+        let index = build_concept_index_from_memberships(&codes, None, |code| {
             let records = match code {
                 "TEST_CODE_000001" => vec![
                     membership(code, "tdx:concept:机器人", "机器人", BoardKind::Concept),
@@ -831,7 +843,7 @@ mod tests {
     #[test]
     fn br188_concept_index_accepts_complete_verified_empty_and_rejects_partial_failure() {
         let codes = std::collections::HashSet::from(["TEST_CODE_000001".to_owned()]);
-        let empty = build_concept_index_from_memberships(&codes, |_| {
+        let empty = build_concept_index_from_memberships(&codes, None, |_| {
             Ok(crate::data_gateway::GatewayBatch::VerifiedEmpty(
                 crate::data_gateway::BatchEvidence {
                     provider: crate::market_domain::ProviderId::Tdx,
@@ -849,7 +861,7 @@ mod tests {
             "TEST_CODE_000001".to_owned(),
             "TEST_CODE_000002".to_owned(),
         ]);
-        let error = build_concept_index_from_memberships(&codes, |code| {
+        let error = build_concept_index_from_memberships(&codes, None, |code| {
             if code == "TEST_CODE_000002" {
                 return Err("TEST_CODE provider unavailable".to_owned());
             }
@@ -870,7 +882,7 @@ mod tests {
     #[test]
     fn br188_concept_index_rejects_mismatched_returned_instrument() {
         let codes = std::collections::HashSet::from(["TEST_CODE_000001".to_owned()]);
-        let error = build_concept_index_from_memberships(&codes, |_| {
+        let error = build_concept_index_from_memberships(&codes, None, |_| {
             Ok(membership_batch(
                 "TEST_CODE_mismatch",
                 vec![membership(
@@ -883,6 +895,62 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.contains("身份不一致"));
+    }
+
+    #[test]
+    fn br188_concept_index_batch_deadline_blocks_fetch_when_expired() {
+        let codes = std::collections::HashSet::from([
+            "TEST_CODE_000001".to_owned(),
+            "TEST_CODE_000002".to_owned(),
+        ]);
+        let mut fetched = 0usize;
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let error = build_concept_index_from_memberships(&codes, Some(expired), |code| {
+            fetched += 1;
+            Ok(membership_batch(
+                "TEST_CODE_deadline",
+                vec![membership(
+                    code,
+                    "tdx:concept:机器人",
+                    "机器人",
+                    crate::data_gateway::BoardKind::Concept,
+                )],
+            ))
+        })
+        .unwrap_err();
+        assert!(error.contains("batch deadline"), "{error}");
+        assert!(error.contains("0/2"), "{error}");
+        assert_eq!(
+            fetched, 0,
+            "deadline must be checked before the first fetch"
+        );
+    }
+
+    #[test]
+    fn br188_concept_index_batch_deadline_stops_after_partial_progress() {
+        let codes = std::collections::HashSet::from([
+            "TEST_CODE_000001".to_owned(),
+            "TEST_CODE_000002".to_owned(),
+        ]);
+        let mut fetched = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+        let error = build_concept_index_from_memberships(&codes, Some(deadline), |code| {
+            fetched += 1;
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            Ok(membership_batch(
+                "TEST_CODE_deadline",
+                vec![membership(
+                    code,
+                    "tdx:concept:机器人",
+                    "机器人",
+                    crate::data_gateway::BoardKind::Concept,
+                )],
+            ))
+        })
+        .unwrap_err();
+        assert!(error.contains("batch deadline"), "{error}");
+        assert!(error.contains("1/2"), "{error}");
+        assert_eq!(fetched, 1);
     }
 
     #[test]
