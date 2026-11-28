@@ -6296,6 +6296,20 @@ breakout/auction 在触发位成交，RR 回测一直按此模拟。所以不是
   修正前实测：注入 SQLite 查询失败仍打印 “PASS：四列已开始写入” 并 exit 0；
   现已改为查询失败 exit 2。
 
+#### 第二版（2026-11-28 20:21，审计修正）
+
+- 构建：运行根 `cargo build --release --bin monitor`，19:54:29 → 20:21:37
+  （27m07s，与 lib 测试编译并发，故比首版慢）；二进制 55,985,936 字节，
+  `sha256=f076216e8b16048ac59478dd9b66e2282ade5b9eabf2f97e17402b0e51db1a1f`。
+- 回滚点：`target/release/monitor.bak-20261128-audit`
+  （首版 `f362fcad…a602`）；另有 `monitor.bak-20261128-d16` 为 11-24 构建。
+- 重启：20:23:59，新 PID 93560；`bound root` 20:24:01；
+  `数据库初始化完成` 20:34:04（migrations 592.7s）；`startup_health_check=degraded`
+  20:34:16；`观测订阅已建立` 20:34:29。迁移成功即证明旧库补列/去重路径可执行。
+- 二进制核对：`idx_ticket_event_occurrence_unique`、`batch deadline exceeded after`
+  等新串存在；运行路径仍是运行根，`Desktop/Quant` 0 次。
+- 四列真实写入仍等 11-30 15:40；周一 16:00 一次性核验任务已指向修正版脚本。
+
 ### 仍未做（不是今天能凭名字建的）
 
 - `price_bar_revision` / `price_bar_quarantine` / `cost_model` / `research_run` /
@@ -6337,8 +6351,9 @@ cargo test --lib round_trip_cost_matches_d4_formula_with_minimum_commission
 - “回踩 -5.34% / 全负”：回踩成交价 bug。旧 `ticket_rr_eval.entry_price`
   在低开时仍记 `price_high`；39 笔回踩中 10 笔入价高于当日最高价
   （301077：区间 20.56–20.97，次日只交易 17.11–18.95，旧记 20.97）。
-  修正为“开盘已在上沿之下按开盘价，否则穿越上沿按上沿”后，39 笔 0 笔
-  不可能价；matrix 371 笔交易 0 笔 `entry > day high`。旧回踩数字全部作废。
+  修正为“开盘已在上沿之下按开盘价，否则穿越上沿按上沿”后，39 笔回踩 0 笔
+  不可能价；matrix 371 笔交易 0 笔 `entry > day high`；research 表 32 条
+  pullback 也是 0 条。旧回踩数字全部作废。
 - 成熟样本重复计数：`data_version` 原覆盖 as_of-7..+10 自然日，补第 6 根 bar
   会换版本，同一决策留两条 complete。现改为前 3 根 + 恰好 hold 根前向 bar
   哈希，并在填表前删除同 decision/study 旧行；研究库从 378/180 变为
