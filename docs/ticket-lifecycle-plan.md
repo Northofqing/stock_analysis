@@ -18,7 +18,7 @@
 - 2026-10-26：华瓷股份(001216)案例触发“机制归因不等于判断正确”评审；新增第十一节专家级证据与验证方案（P0 高位门/streak 口径、原始证据包、独立复核、预先登记结果）。
 - 2026-11-25：三视角审计复核后的决策落盘（D1–D12 + 虚拟全仓 D+C + 3 天止血/周六 schema），见文末「2026-11-25 审计后决策与虚拟全仓影子」。
 - 2026-11-26：R:R 回测（478 决策 × 3 入场 × 5 退出）→ 固定目标/纯持有全负，trail 3% 有 4 个正桶；D5 分轨改判为“退出 + 选股收窄”方案，见文末「2026-11-26 R:R 回测与可行方案」。
-- 2026-11-29：按第一性原理重审“证据→决策→订单→成交→持仓→盈亏→归因”闭环，新增「2026-11-29 决策主脊改造」；同日按第二轮审计裁决 Q1–Q6 落定 real 对账、paper-first、context_json、最小 order、不建 position_lot；第三轮对抗式审查补风险登记、PIT 不可变、paper-real 校准、process pilot 与分层验收。只改文档，不改生产行为。
+- 2026-11-29：按第一性原理重审“证据→决策→订单→成交→持仓→盈亏→归因”闭环；同日完成 Q1–Q11：real 对账、paper-first、context_json、最小 order、不建 position_lot；Q7 20 笔校准作为 D1 例外；Q8 主终点改 lot 净 P&L；Q9 冻结以候选策略为前提；Q10 Kill criteria 写死数字；Q11 合并为单一最终版，旧三版降为附录。只改文档，不改生产行为。
 
 ## 调整记录
 
@@ -6479,11 +6479,182 @@ cargo test --lib create_schema_backfills_old_ticket_decision_and_dedupes_events
 cargo test --lib br188_concept_index_rejects_batch_that_returns_after_deadline
 ```
 
-## 2026-11-29 决策主脊改造（第一性原理）
+## 2026-11-29 最终版：决策主脊与风险控制（Q1–Q11）
 
-> **2026-11-29 第二轮裁决（Q1–Q6）见文末**。本节保留为第一版草案；其中
+> 本节是唯一实施口径；同日第一版、第二轮 Q1–Q6、第三轮风险审查只保留在文末
+> “已撤销草案”附录，不再用“以本节为准”的优先级栈。
+
+### 0. 定位与主脊
+
+系统要证明的不是“推过”，而是一条完整链：
+
+```text
+证据 → decision → order/no-fill → fill → lot → outcome → 归因
+```
+
+- D16 四列验收仍是 11-30/12-01 的 schema 门，不等于策略可冻结。
+- 只改文档、不改代码/数据库/monitor；schema 变更按 D11/D12 在副本验证。
+- 不新增 OMS、不建 `decision_input_snapshot`、不建 `position_lot` 权威。
+
+### 1. 三条真理线（依赖关系，不是平行权威）
+
+| 线 | 权威 | 能证明 | 不能证明 | 依赖 |
+|---|---|---|---|---|
+| real | Windows/TDX 导出快照 + 组合层对账 | 现金/持仓/总 P&L 是否对得上 | 单决策归因、成交概率 | 无（外部） |
+| paper | PaperLedgerV1 事件溯源 + 保守成交模型 | 模拟约束下的策略表现 | 真实可执行性、真实滑点 | decision 包 |
+| research | 不可变 decision 包 + lot/exit outcome | 决策→成交/未成交→结果的因果链 | real 盈亏、未来收益 | paper 或 real |
+
+research 不是独立执行权威；它必须依赖 paper 或 real，报告分栏，不能互相替代。
+
+### 2. 决策合同与不可变包
+
+`ticket_decision` 扩展：
+
+- `qty`：计划数量；为空只能 `Reference`，不得 `Executable`。
+- `output_kind`：reference / executable / no_decision。
+- `sizing_model_version`：唯一仓位来源版本（复用 `position_sizing` 风险预算；
+  paper 若保留 100 股，标独立实验）。
+- `config_hash`、`context_schema_version`；不加重复 `context_hash`。
+
+`context_json` 写后不可改：
+
+```sql
+CREATE TRIGGER decision_context_immutable
+BEFORE UPDATE OF context_json ON ticket_decision
+BEGIN
+  SELECT RAISE(ABORT, 'context_json immutable');
+END;
+```
+
+- 修正不改旧行，插入新 decision + `supersedes`；旧行保留。
+- 外部可变引用（概念/板块/持仓/竞价）存 `snapshot_ref = <path/sha256>`；
+  重放只读决策包 + 引用文件，不读当前库。
+- `decision_id` 继续用现有内容哈希；canonicalization 只审计 volatile 字段
+  （created_at/DB id/推送 id），不推翻现有 ID 方案。
+- 篡改测试：改当前表，旧重放不变；改决策包，hash 校验失败。
+
+### 3. 执行账本与 Q7 校准
+
+paper：
+
+- PaperLedgerV1 是唯一权威；成交写入点 `paper_trade.rs` / `paper_engine.rs`
+  必须写 `decision_id`；不另建 position_lot。
+- 成交模型含涨跌停/停牌、可成交量/排队、显式滑点；不能价格触碰即成交。
+- `observation` 桶独立记账，不占正式仓位/现金。
+
+real：
+
+- 本系统无券商接入；real 是 TDX 快照差分 + 组合层对账。
+- 单决策 real 归因仍是 out of scope；能确定性匹配的写 `decision_fill(source=real)`，
+  匹配不上进 `unlinked_fill`（带原因/账龄/owner），不静默按 code+日期猜。
+- `stock_position` 的 `entry_decision_id`/`exit_decision_id` 只接确定性匹配；
+  不强行拆真实快照。
+
+Q7 校准（D1 显式例外）：
+
+- 做 20 笔最小手数真实校准交易，单独标 `source=calibration`；最小手数、预算封顶
+  （总预算上限由 operator 在 Phase 0 写死，未写死不开始）。
+- 不计入生产 P&L、不进入策略评价；只用于校准 paper 成交率/成交价/滑点/未成交原因。
+- `stock_position` 回链列只接 calibration 记录；生产 real 仍走组合对账。
+- 校准失败（见 §6 阈值）→ paper 只标“模拟”，不进入生产结论。
+
+### 4. 结果口径
+
+- `decision_outcome` 按 `lot/exit leg` 记，允许部分止盈/止损；decision 层只做
+  聚合视图；P&L 用 lot，转化率用 decision。
+- `fees` 是实际/估算费用；`slippage` 是模型输出；挂 `cost_model_version`，
+  分 `observed_fill_price` 与 `modeled_slippage`。
+- MFE/MAE 日线近似标 exploratory；有盘中路径才升级。
+- 未成交是样本：no_fill_reason（未触价/失效/到期/用户不执行/资金不足/涨跌停）。
+
+### 5. 评估：主终点与冻结
+
+- 确认性主终点：**完整政策 lot 净 P&L**（含成本、滑点、未成交机会成本）。
+- D+1 只作**信号研究**的 exploratory 指标，单独 study，不进确认窗口；不再
+  在看到 horizon 结果后选主终点。
+- 确认窗口重新预注册，书面承认之前看过 horizon。
+- 样本按 cluster：n_effective = 独立股票/日 cluster 数；目标 n_effective≥30，
+  不是行数；同票同日取主决策或聚类；cluster bootstrap；多重比较校正。
+- Phase 0 吞吐估算作为 Phase 3 的 go/no-go：若 n_effective≥30 需要超过 26 周，
+  不建 efficacy gate 整套，诚实输出“样本不足，不判定”。
+
+### 6. 冻结门与 Kill criteria（数字写死）
+
+冻结门：
+
+1. D16 四列 PASS（process gate）；
+2. process pilot：20 条 paper 决策走完 decision → fill/no-fill → lot → outcome；
+3. 存在探索期非负候选策略；删除“或有明确经济逻辑”的逃生舱。三臂全负时
+   不冻结负期望策略；要么修信号，要么短周期证伪后停用。
+4. 冻结包固定 rule_version/config_hash/universe/cost_model/code commit；
+   行为变更重启；non-behavioral 修复需 byte-identical shadow。
+
+Kill criteria：
+
+- 组合对账：沿用 D8，现金/持仓缺口 >5,000 元或现金/持仓不一致 → 暂停新买。
+- paper-real 校准：成交率差 >20 个百分点，或成交价偏差 >0.5% → paper 只标模拟；
+  20 笔样本 CI 很宽，超线先扩校准，不下统计结论。
+- PIT 篡改测试任一失败 → 停止评估，先修证据链。
+- n_effective 在 26 周窗口上限内 <30 → 报“不判定”，不降门槛。
+- process gate PASS 但扣成本净收益为负 → 不扩面。
+- 确认窗口出现会改变决策输出的变更 → 重启窗口，旧样本标 mixed。
+
+### 6.1 风险 → 控制（最终口径）
+
+| 风险 | 控制 |
+|---|---|
+| paper-first 退化成 paper-only | 20 笔 calibration + 保守成交模型 + 报告分栏；差异超线只标模拟 |
+| PIT 假象 | context_json 写后不可改；外部引用 content-addressed；重放只读决策包；篡改测试 |
+| 用 D16 触发冻结 | D16 只作 process gate；process pilot + 探索期非负候选才冻结 |
+| n≥30 伪重复 | n_effective 按股票/日 cluster；同票同日取主决策；cluster bootstrap |
+| 成交/成本把模型当事实 | observed_fill_price 与 modeled_slippage 分列；cost_model_version |
+| real 归因不可达 | 组合层对账；unlinked_fill 有 owner/账龄/原因；不设 unlinked 比例告警 |
+| 双权威 | PaperLedgerV1 是 paper 权威；stock_position 只作 real 快照 |
+| 迁移/跨库事务 | 副本演练/回滚/双跑；主库 outbox；durable_delivery 异步幂等 |
+| Goodhart | process/evidence/efficacy 三层验收；no_fill_reason 抽样审计 |
+| 选择性偏差 | eligible/excluded/no_decision 漏斗 + 敏感性 |
+| 过拟合/regime | 冻结 + 独立窗口 + 多重比较校正 + 经济逻辑只作必要非充分 |
+| 文档双版本 | 本节唯一口径；旧三版仅附录，不生效 |
+
+### 7. Phase 分支与顺序
+
+**审计分支（当前默认）**：Phase 0–2 即终点，输出探索性监控；没有候选策略就
+不建 Phase 3 机器。
+
+**研究分支**：先修信号，产出探索期非负候选，才进入 Phase 3 冻结。
+
+- Phase 0（现在，不冻结）：基线/备份/回链审计；不可变 trigger 设计与篡改测试；
+  20 笔校准与预算上限；mature 积累率/n_effective 估算；D16 只作 schema 门。
+- Phase 1（paper 单票）：20 条决策走通 decision → fill/no-fill → lot → outcome；
+  paper 写入点接 decision_id；成交模型保守；outcome 按 lot/exit leg。
+- Phase 2（PIT 与校准）：context_json 逐输入元数据；外部引用不可变；paper-real
+  校准报告；real 组合对账 + unlinked owner/账龄；不冻结策略。
+- Phase 3（确认，仅研究分支）：冻结政策 + 抽样框；n_effective≥30；主终点
+  lot 净 P&L；不足则“不判定”。
+- Phase 4（扩面）：闭环稳定后，才扩新规则/来源/板块/L2；不先扩票数。
+
+### 8. 验收分层
+
+1. process gate：写入/回链/未成交原因/事务完整性。
+2. evidence gate：PIT 篡改测试、context 重放、paper-real 校准。
+3. efficacy gate：扣成本 lot 净 P&L、fill rate、mature 比例、机会成本、n_effective。
+
+任何一层 PASS 不能替代另一层；process PASS 不能写成“策略有效”。
+
+### 9. 文档与实施
+
+- 附录 A/B/C 只作历史记录；实施只按本节。
+- 旧 §2.2 DDL 进附录“已撤销设计”；不得按旧表建 snapshot/position_lot。
+- paper 成交写入点、`stock_position` 回链列、calibration 标记在 Phase 1 明确到文件。
+- 本文档只改方案，不改代码/生产；D16 四列验收口径不变。
+
+## 附录：已撤销草案（历史记录，不生效）
+
+### 附录 A：2026-11-29 第一版第一性原理草案
+
+> **历史记录**：本节是第一版草案，已被文首最终版取代；其中
 > `decision_input_snapshot`、`position_lot`、broker 字段、跨库原子等设计
-> 已被第二轮撤销或改写，冲突时以文末第二轮为准。
+> 已撤销，只作追溯，不生效。
 
 ### 0. 结论与定位
 
@@ -6570,7 +6741,7 @@ CREATE TABLE decision_fill (
   fill_id TEXT PRIMARY KEY,
   decision_id TEXT NOT NULL,
   order_id TEXT,
-  source TEXT NOT NULL CHECK (source IN ('real','paper')),
+  source TEXT NOT NULL CHECK (source IN ('real','paper','calibration')),
   trade_id TEXT,                     -- 真实 trades.id 或 paper_trades.id
   filled_at TIMESTAMP NOT NULL,
   qty INTEGER NOT NULL CHECK (qty > 0),
@@ -6585,7 +6756,7 @@ CREATE TABLE decision_fill (
 CREATE TABLE decision_outcome (
   outcome_id TEXT PRIMARY KEY,
   decision_id TEXT NOT NULL,
-  source TEXT NOT NULL CHECK (source IN ('real','paper')),
+  source TEXT NOT NULL CHECK (source IN ('real','paper','calibration')),
   lot_ref TEXT,                      -- PaperLedger lot / position lot ref
   exit_leg INTEGER NOT NULL DEFAULT 1,
   filled_qty INTEGER NOT NULL DEFAULT 0,
@@ -6762,13 +6933,13 @@ Paper 账户：
 - 11.11 给出实施原则；
 - 本节补上它们共同缺的**执行主脊**，并调整顺序：先闭环，后评估，再扩面。
 
-如果本节与前述章节冲突，以本节为准：没有 decision → fill → position → outcome
-的链路，11.9 的组件只是更精致的记录系统；11.10 的证明义务也无法落到真实结果。
+本节为历史草案，不生效：没有 decision → fill → position → outcome
+的链路这一判断仍成立，但具体表/字段/验收以文首最终版为准。
 
-## 2026-11-29 第二轮裁决（Q1–Q6，覆盖同日草案）
+## 附录 B：第二轮裁决（Q1–Q6，历史记录，不生效）
 
-本节是 Q1–Q6 的最终口径。与上一节冲突时，以本节为准；只改文档，不改代码、
-数据库或 monitor 运行状态。
+本节是 Q1–Q6 的历史记录，已被文首最终版取代；只作追溯，不生效。Q7–Q11
+（校准、主终点、冻结门、Kill criteria、合并）见最终版。
 
 ### Q1 real 侧：对账审计，不是订单回链
 
@@ -6911,10 +7082,10 @@ Q1–Q6 全部接受：real 侧降为对账审计，paper-first；不建 OMS、�
 不建 position_lot；主脊改为“最小意图 + 现有账本回链 + context_json 元数据”；
 冻结从 D16 通过后起算，确认窗口内只扩抽样框，不扩规则。
 
-## 2026-11-29 对抗式审查与风险控制（第三轮）
+## 附录 C：第三轮对抗式审查（R1–R12，历史记录，不生效）
 
-> 本节是风险约束的最终口径；与 Q1–Q6 冲突时以本节为准。特别是 Q2 的冻结起点：
-> D16 只是 schema 门，**不能单独触发策略冻结**。
+> 历史记录，已被文首最终版取代；只作追溯。最终版的 R1/R6 已改为组合层口径，
+> 校准、Q7–Q11、Kill criteria 数字以最终版为准。
 
 ### 0. 审查结论
 
