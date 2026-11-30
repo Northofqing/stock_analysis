@@ -18,7 +18,7 @@
 - 2026-10-26：华瓷股份(001216)案例触发“机制归因不等于判断正确”评审；新增第十一节专家级证据与验证方案（P0 高位门/streak 口径、原始证据包、独立复核、预先登记结果）。
 - 2026-11-25：三视角审计复核后的决策落盘（D1–D12 + 虚拟全仓 D+C + 3 天止血/周六 schema），见文末「2026-11-25 审计后决策与虚拟全仓影子」。
 - 2026-11-26：R:R 回测（478 决策 × 3 入场 × 5 退出）→ 固定目标/纯持有全负，trail 3% 有 4 个正桶；D5 分轨改判为“退出 + 选股收窄”方案，见文末「2026-11-26 R:R 回测与可行方案」。
-- 2026-11-29：按第一性原理重审“证据→决策→订单→成交→持仓→盈亏→归因”闭环，新增文末「2026-11-29 决策主脊改造」；本节只定合同、数据模型和实施顺序，不改现有生产行为。
+- 2026-11-29：按第一性原理重审“证据→决策→订单→成交→持仓→盈亏→归因”闭环，新增「2026-11-29 决策主脊改造」；同日按第二轮审计裁决 Q1–Q6 落定 real 对账、paper-first、context_json、最小 order、不建 position_lot。只改文档，不改生产行为。
 
 ## 调整记录
 
@@ -6481,6 +6481,10 @@ cargo test --lib br188_concept_index_rejects_batch_that_returns_after_deadline
 
 ## 2026-11-29 决策主脊改造（第一性原理）
 
+> **2026-11-29 第二轮裁决（Q1–Q6）见文末**。本节保留为第一版草案；其中
+> `decision_input_snapshot`、`position_lot`、broker 字段、跨库原子等设计
+> 已被第二轮撤销或改写，冲突时以文末第二轮为准。
+
 ### 0. 结论与定位
 
 本节不是新增功能，也不是再写一版架构；它回答一个更基础的问题：
@@ -6510,8 +6514,9 @@ cargo test --lib br188_concept_index_rejects_batch_that_returns_after_deadline
   但没有一条完整闭环到结果。
 - 6.8 预注册（11-10 起）之后仍发生 D13–D16 入场/退出改动和 11-28 四列 schema；
   确认窗口的处理不是稳定的，当前样本只能算 exploratory。
-- `ticket_event` 是 best-effort 追加，多个入口写；事件重复/状态漂移只能靠脚本兜。
-  状态不变量没有在存储或单写者上强制。
+- `ticket_event` 的幂等/唯一性已由 D10 部分唯一索引 + `INSERT OR IGNORE` 补上，
+  `append_event` 集中在单模块，decision+event 已有事务；剩余缺口是逐输入新鲜度
+  元数据和外部引用不可变性，不是“无约束追加”。
 - 概念索引、持仓、板块、竞价等输入仍有“当前快照”进入回放；`data_version`
   直到 11-28 才纳入 as_of 根，PIT 并未闭环。
 
@@ -6524,8 +6529,8 @@ cargo test --lib br188_concept_index_rejects_batch_that_returns_after_deadline
 | Instrument | 股票 | 现有证券主数据 |
 | Ticket | 一只票在一段时间内的问题案卷 | `ticket_lifecycle`（只做案卷） |
 | Decision | 某时点的条件决策 | `ticket_decision`（扩展） |
-| Order/Fill | 决策对应的订单与成交 | 新增 `decision_order` / `decision_fill` |
-| Position/Outcome | 真实或模拟持仓、结果 | `position_lot` / `decision_outcome` |
+| Order/Fill | 决策对应的最小意图与成交 | 新增 `decision_order`（最小）/ `decision_fill`；paper 成交仍走 PaperLedgerV1 |
+| Position/Outcome | 真实或模拟持仓、结果 | 现有 `stock_position`/PaperLedgerV1 补回链；不建 `position_lot` 权威 |
 
 `ticket` 只表达 observing / active / closed；`holding` 不再是 ticket 的权威状态，
 持仓由 position 账本推导。这样 Q3、复盘、归因不再靠 `code + 日期` 猜。
@@ -6536,8 +6541,10 @@ cargo test --lib br188_concept_index_rejects_batch_that_returns_after_deadline
 
 - `qty`：计划数量；为空表示只允许 `Reference`，不得标 `Executable`。
 - `output_kind`：`reference` / `executable` / `no_decision`。
+- `sizing_model_version`：仓位来源版本（见 F8；不能出现第三套 sizing）。
 - `config_hash`：规则配置哈希（与 `rule_version` 分开）。
-- `context_hash`：决策输入的稳定哈希（PIT snapshot）。
+- `context_schema_version`：context_json 的 schema 版本；不再新增重复的
+  `context_hash`，`decision_id` 本身已是内容寻址 ID（见第二轮 Q5）。
 
 `qty` 为空不是“待补”，而是明确的“参考级输出”；这样不会再把“价格区间”
 误当成“可执行买价”。
@@ -6545,18 +6552,15 @@ cargo test --lib br188_concept_index_rejects_batch_that_returns_after_deadline
 ### 2.2 新增表（草案；实施前在副本验证）
 
 ```sql
--- 订单意图：一个 decision 可以有多个订单（分批/重试）
+-- 订单意图：一个 decision 可以有多个订单（分批/重试）；不建 OMS
 CREATE TABLE decision_order (
   order_id TEXT PRIMARY KEY,
   decision_id TEXT NOT NULL,
   side TEXT NOT NULL CHECK (side IN ('buy','sell')),
   qty INTEGER NOT NULL CHECK (qty > 0),
-  order_type TEXT NOT NULL,          -- limit / market / auction
   limit_price REAL,
-  submitted_at TIMESTAMP,
   valid_until TIMESTAMP,
-  status TEXT NOT NULL,              -- pending/submitted/partial/filled/cancelled/rejected/expired
-  broker_order_id TEXT,
+  terminal_status TEXT NOT NULL,     -- filled/partial/cancelled/rejected/expired/no_fill
   no_fill_reason TEXT,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -6570,16 +6574,20 @@ CREATE TABLE decision_fill (
   trade_id TEXT,                     -- 真实 trades.id 或 paper_trades.id
   filled_at TIMESTAMP NOT NULL,
   qty INTEGER NOT NULL CHECK (qty > 0),
-  price REAL NOT NULL CHECK (price > 0),
-  fees REAL NOT NULL DEFAULT 0,
-  slippage REAL NOT NULL DEFAULT 0,
+  price REAL NOT NULL CHECK (price > 0),  -- observed fill price
+  fees REAL NOT NULL DEFAULT 0,           -- actual/estimated fees, not slippage
+  cost_model_version TEXT,
+  modeled_slippage_bps REAL,             -- model output, not observation
   UNIQUE (source, trade_id)
 );
 
--- 结果：一条 decision 一条当前有效结果；actual/paper 分开
+-- 结果：按 lot/exit leg 记，允许部分止盈/止损；decision 层做聚合视图
 CREATE TABLE decision_outcome (
+  outcome_id TEXT PRIMARY KEY,
   decision_id TEXT NOT NULL,
   source TEXT NOT NULL CHECK (source IN ('real','paper')),
+  lot_ref TEXT,                      -- PaperLedger lot / position lot ref
+  exit_leg INTEGER NOT NULL DEFAULT 1,
   filled_qty INTEGER NOT NULL DEFAULT 0,
   avg_entry REAL,
   exit_kind TEXT,                    -- stop/target/trail/time/no_fill/invalidated/expired
@@ -6595,25 +6603,17 @@ CREATE TABLE decision_outcome (
   no_fill_reason TEXT,
   evaluated_at TIMESTAMP,
   data_version TEXT,
-  PRIMARY KEY (decision_id, source)
+  UNIQUE (decision_id, source, lot_ref, exit_leg)
 );
 
--- PIT 输入快照：每个 decision 至少一行，禁止拿当前快照回放
-CREATE TABLE decision_input_snapshot (
-  decision_id TEXT NOT NULL,
-  input_name TEXT NOT NULL,          -- quote/auction/concept/position/board/announcement/financial
-  source_at TIMESTAMP,
-  observed_at TIMESTAMP NOT NULL,
-  payload_hash TEXT NOT NULL,
-  payload_uri TEXT,                  -- 原始文件/行引用
-  payload_json TEXT,
-  captured_at TIMESTAMP NOT NULL,
-  PRIMARY KEY (decision_id, input_name)
-);
+-- PIT 元数据：不建新快照表；扩展现有 context_json（见第二轮 Q5）
+-- 每个 input 在 context_json 内带 source_at/observed_at/snapshot_ref/health；
+-- 外部可变引用（概念索引/板块/持仓快照）另存不可变快照引用，不重复 payload。
 ```
 
-`position_lot` 如果暂不新增，至少在 `stock_position`/`paper_position` 上补
-`entry_decision_id`、`exit_decision_id`；否则 Q3 和归因仍无法闭环。
+不建 `position_lot` 权威表；至少在 `stock_position`/PaperLedgerV1 的成交/持仓库上补
+`entry_decision_id`、`exit_decision_id`，lot 继续由现有账本推导；否则 Q3 和归因
+仍无法闭环。真实快照拆不出的部分标 `unlinked`，不强行拆。
 
 > 本节 schema 是目标形态草案，不是立即执行的 DDL：实施按 D11/D12 在数据库副本
 > 验证、备份并保留回滚；不改变 11-30 15:40 的 D16 四列验收口径。
@@ -6641,16 +6641,18 @@ Ticket 状态只保留：`observing -> active -> closed`；持仓由 position �
 3. `triggered` 必须落在 `valid_from..valid_until`。
 4. `fill` 必须有对应 `order`；`filled_qty <= order.qty`。
 5. 一个真实 `trade_id` 只能链一条 `decision_fill`（或进入 `unlinked_fill` 队列）。
-6. 平仓的 `position_lot` 必须有 `decision_outcome`。
-7. 所有状态变化在一个事务内写 decision + order/fill + event/outbox；事件只是审计，
-   不是状态权威。
+6. 平仓的 lot 必须有 outcome；lot 从现有 PaperLedgerV1/持仓账本推导，不新建权威表。
+7. 主库内状态变化在一个事务内写 decision + order/fill + 主库 outbox；事件只是审计，
+   不是状态权威。`durable_delivery` 是另一个物理库，跨库只允许异步幂等复制，
+   不假装跨库原子事务。
 
 ### 4. PIT 与来源健康
 
-- 每个 decision 写 `decision_input_snapshot`；概念、持仓、板块、竞价、公告、财务
-  都按 `source_at/observed_at` 记录。当前表只能标 `current_snapshot`，不得进回放。
+- 每个 decision 扩展现有 `context_json`：每个输入带 `source_at/observed_at/
+  snapshot_ref/health`；概念、持仓、板块、竞价、公告、财务都按 as-of 记录。
+  当前表只能标 `current_snapshot`，不得进回放；不另建 `decision_input_snapshot`。
 - 输入缺失就 `unknown`，输出 `reference` 或 `no_decision`；禁止补 0、补价、补映射。
-- `data_version` = 所有输入快照哈希 + rule_version + config_hash，不再只哈希日线。
+- `data_version` = context_json 输入哈希 + rule_version + config_hash，不再只哈希日线。
 - L2 概念索引按“输入源”治理，不按“每次全量”治理：先定新鲜度 SLO（例如开盘前
   必须有一次成功），再决定减池、缓存、增量或并发。38 只串行在 120 秒内只能完成
   13–16 只，是吞吐量不足，不是超时参数问题；失败只允许降级概念关联，不能升级为
@@ -6660,8 +6662,10 @@ Ticket 状态只保留：`observing -> active -> closed`；持仓由 position �
 
 真实账户：
 
-- 每日导入券商成交；能确定性匹配到 decision 的写 `decision_fill(source=real)`；
-- 匹配不上的进 `unlinked_fill` 队列，人工/规则处理，不静默按 code+日期猜；
+- 本系统没有券商接入；real 数据来自 Windows TDX 导出快照差分，单决策 real 归因
+  不可达。real 侧只做组合层对账审计（D8 三方对账），不写“每日导入券商成交”。
+- 能确定性匹配到 decision 的快照差分写 `decision_fill(source=real)`；
+  匹配不上的进 `unlinked_fill` 队列，带原因/对账状态，不静默按 code+日期猜。
 - 未成交也要记录：未触价、失效、到期、用户不执行、资金不足、涨跌停/停牌。
 
 Paper 账户：
@@ -6698,43 +6702,49 @@ Paper 账户：
 
 ### 8. 实施顺序（最小切片）
 
-**Phase 0：冻结与基线（现在）**
+**Phase 0：基线（现在，不冻结政策）**
 
-- 当前 rule_version 标 `legacy_mixed`；停止改入场/退出。
+- 现在只做只读基线/备份/回链审计，不改入场/退出；D16 验收通过后的首个交易日
+  才进入政策冻结（见第二轮 Q2）。
+- 当前 rule_version 标 `legacy_mixed`，仅用于区分历史样本，不作为确认基线。
 - 备份/只读副本；记录哪些历史样本不可用于确认。
 - 统计并标注 561 笔 trades 中可确定性回链的比例；不能回链的统一 `unlinked`。
+- 实测 mature 积累率，估算 n≥30 需要的时间；不足则先扩抽样框，不降门槛。
 
 **Phase 1：决策主脊（1 只票、1 个来源、5–20 条决策）**
 
-- 加 `qty/output_kind/config_hash/context_hash`；建 order/fill/outcome/snapshot 表。
-- 新决策全部走链；先跑通一只票：决策 → 订单 → 成交/未成交 → 持仓 → 盈亏 → 归因。
-- 验收：0 条 fill 无 decision；0 条 executable 无 qty；未成交 100% 有原因。
+- 加 `qty/output_kind/sizing_model_version/config_hash/context_schema_version`；
+  建最小 order/fill/outcome；不建 snapshot 表/position_lot。
+- 新决策全部走链；先跑通一只票：决策 → 成交/未成交 → lot → 盈亏 → 归因。
+- 验收：0 条 paper fill 无 decision；0 条 executable 无 qty；未成交 100% 有原因。
 
 **Phase 2：PIT 与结果**
 
-- 新决策写 input_snapshot；概念/持仓/竞价/板块按 as-of；当前快照标非 PIT。
-- 每日导入真实成交；paper 走同一 schema；20–30 条闭环后复核。
-- 验收：同一 decision 重放出同一 context_hash；0 个 unknown→0。
+- 新决策扩 `context_json` 逐输入元数据；概念/持仓/竞价/板块按 as-of；当前快照
+  标非 PIT；不建 `decision_input_snapshot`。
+- paper 走同一 schema；real 只做组合对账 + unlinked 队列；20–30 条闭环后复核。
+- 验收：从 context_json 重跑决策函数得到同一输出；0 个 unknown→0。
 
 **Phase 3：确认性评估**
 
-- 冻结 rule/config/universe；新建 `study_id`，从冻结日起算窗口。
-- 只报 filled/mature 的净收益 + 未成交原因 + 机会成本；确认窗口 0 规则变更。
+- 冻结政策 + 预注册抽样框；在抽样框内扩横截面积累 n≥30；窗口内 0 规则变更。
+- 只报 filled/mature 的净收益 + 未成交原因 + 机会成本；不足则“不判定”，不降门槛。
 
 **Phase 4：扩面**
 
-- 闭环指标稳定后再扩来源、规则、板块轮动、L2；不先扩票数。
+- 闭环指标稳定后，才扩新规则、新来源、板块轮动、L2；不把扩抽样框当 Phase 4。
 
 ### 9. 验收门（第一性版）
 
 - 0 条 decision 没有 qty 却标 `executable`。
-- 0 条 fill 没有 decision_id（或明确 unlinked 队列）。
-- 0 个 closed position 没有 outcome。
+- paper：0 条 fill 没有 `decision_id`；real：0 条 fill 被静默分配，未链上 100% 进
+  `unlinked_fill`。
+- 0 个 closed lot 没有 outcome；outcome 允许按 exit leg 多行。
 - 0 个 unknown 被写成 0/补价。
 - 0 条成交使用触发前价格、到期后价格、区间外价格。
 - 0 条未成熟样本进入收益。
-- 100% 未成交有原因；100% 决策可重放出同一 context_hash。
-- 确认窗口内 0 次规则变更。
+- 100% 未成交有原因；从 context_json 重跑决策函数 100% 同输出。
+- 确认窗口内 0 次规则变更；non-behavioral 修复必须有 byte-identical shadow 证据。
 - 报告同时有 filled、mature、no-fill、机会成本，不能只报一个平均收益。
 
 ### 10. 非目标
@@ -6754,3 +6764,145 @@ Paper 账户：
 
 如果本节与前述章节冲突，以本节为准：没有 decision → fill → position → outcome
 的链路，11.9 的组件只是更精致的记录系统；11.10 的证明义务也无法落到真实结果。
+
+## 2026-11-29 第二轮裁决（Q1–Q6，覆盖同日草案）
+
+本节是 Q1–Q6 的最终口径。与上一节冲突时，以本节为准；只改文档，不改代码、
+数据库或 monitor 运行状态。
+
+### Q1 real 侧：对账审计，不是订单回链
+
+- 本系统没有券商接入；real 数据实际是 Windows TDX 导出快照的差分反推
+  （`holdings_bridge_sync.rs`、`trade_ledger.rs`），同一票同日多条决策无法靠快照
+  确定性区分。
+- 因此 real 侧的主脊是**组合层对账审计**，不是单决策成交归因；与 D8 三方对账
+  合流。单决策 real 归因明确列为 out of scope，不写成“每日导入券商成交”。
+- `unlinked_fill` 是**归因终态**，不是缺陷：必须带原因、对账状态、人工处理标记；
+  不允许静默按 code+日期分配。
+- 验收门拆开：
+  - paper：0 条 fill 无 `decision_id`；
+  - real：0 条 fill 被静默分配；未链上的 100% 进 `unlinked_fill` 且有原因/状态；
+  - real 组合层 P&L 仍须对账，但不要求每条决策都有 real fill。
+
+### Q2 冻结时机与 bug fix
+
+- 冻结起点：D16 四列验收通过后的首个交易日（不是现在，也不是四列尚未写入时）。
+- 会改变决策输出的都算规则变更，重启确认窗口：入场/退出/选股/仓位/输出合同/
+  成本模型/数据定义。
+- 纯非行为修复（日志、崩溃、性能）只有同时满足以下两条才允许不重启：
+  1. 预登记为 non-behavioral；
+  2. shadow 重放对冻结样本输出 byte-identical。
+  否则一样重启。这个例外不能事后解释。
+
+### Q3 样本吞吐与 Phase 3/4
+
+- 先实测积累率：eligible decisions/day → fill rate → mature rate → 每个待检验组
+  的周产出；用这个估算 n≥30 需要多少周。
+- 冻结的是**政策 + 抽样框**（universe 定义）；在预注册 universe 内扩横截面，
+  属于功效需求，不算 Phase 4 的“功能扩张”。
+- Phase 3 改为“冻结政策下扩样本框、积累 mature 样本”；Phase 4 才是新规则/
+  新来源。若窗口上限内仍不足 n≥30，结论只能是“样本不足，不判定”，不能降门槛
+  或提前看分组收益。
+
+### Q4 持仓权威：不建 position_lot
+
+- 不新建 `position_lot` 权威表；主路径是给现有持仓/成交补回链：
+  - `stock_position` 补 `entry_decision_id` / `exit_decision_id`；
+  - paper 成交事件补 `decision_id`；lot 继续由 PaperLedgerV1 的事件溯源 + FIFO
+    推导。
+- 真实持仓只做组合层对账，不强行拆到单决策；拆不出的标 `unlinked`。
+- 现有 PaperLedgerV1 的单写者/事件溯源已经是方案想要的性质，不再造第二套。
+
+### Q5 PIT：扩 context_json，不建新快照表
+
+- 不建 `decision_input_snapshot`；620/620 决策已有 `context_json` 全量 payload，
+  再加一张表会双份存 payload。
+- 扩展 `context_json`：
+  - 每个输入加 `source_at`、`observed_at`、`snapshot_ref/hash`、`health`；
+  - 仅对外部可变引用（概念索引、板块成分、持仓快照等）做不可变快照引用；
+  - 加大 payload 的 URI/hash 引用，不重复整份内容。
+- `decision_id` 已是内容寻址 ID（`td-sha256`），不再加重复 `context_hash`；
+  只加 `context_schema_version`。
+- 定义 canonicalization：排除 `created_at`、DB 自增 id、推送 id 等非决策字段；
+  否则“同一输入”不可复现。若现有 `decision_id` 含 volatile 字段，拆出
+  `record_id` 与 `decision_hash`，不沿用旧哈希。
+- 主库已有 343 万审计行的容量压力；快照引用必须可清理/可压缩。
+
+### Q6 order 最小化
+
+- 不建 OMS。order 只留：`decision_id`、`side`、`qty`、`limit/zone`、
+  `valid_until`、`terminal_status`、`no_fill_reason`。
+- 砍掉 `broker_order_id`、`submitted_at`、7 态状态机；paper 侧已有成交事件账本，
+  不再建平行订单权威。等真有券商接入再加 broker 字段。
+- `fees` 是实际费用；`slippage` 是模型输出，不能同列当事实。用
+  `cost_model_version` 引用 11-28 已建的 cost_model 表，分开
+  `observed_fill_price` / `modeled_slippage`。
+
+### F4–F9 的文本修正
+
+- F4：删掉“ticket_event best-effort、不变量未强制”的过时描述。D10 的部分唯一
+  索引 + `INSERT OR IGNORE`、`append_event` 单模块、decision+event 事务已落地；
+  真正缺口是逐输入新鲜度元数据和外部引用不可变性。
+- F5：`decision_order` 按 Q6 最小化；不写 broker 字段。
+- F6：删除 `position_lot` 新权威；Q4 的回链列是主路径。
+- F7：验收门改写：
+  - 重放 = 从 `context_json` payload 重跑决策函数 → 同一 decision_id/输出，
+    不是“重读快照再哈希”；
+  - 事务 = 主库内 decision + order/fill + 主库 outbox 原子；
+    `durable_delivery` 是另一个物理库，明确异步、幂等复制，不假装跨库原子。
+- F8：补 `sizing_model_version`，明确复用 `position_sizing` 的风险预算为唯一
+  权威；paper 若保留 100 股，标为独立实验，不进主脊。
+- F9：outcome 按 `lot/exit leg` 记，允许部分止盈/止损；decision 层只做聚合视图。
+  样本单位明确：P&L 用 lot，转化率用 decision。MFE/MAE 日线近似标 exploratory，
+  有盘中路径才升级。
+
+### 修正后的 Phase 0–4
+
+**Phase 0：冻结与基线**
+
+- D16 验收通过后首个交易日冻结政策；之前只做只读基线、备份、回链审计。
+- 统计 561 笔 trades 可确定性回链比例；不能回链的统一 `unlinked`。
+- 实测 mature 积累率，给出 n≥30 的时间估算；不足则先扩抽样框，不降门槛。
+
+**Phase 1：paper 单票闭环**
+
+- 扩展 `ticket_decision` 的 `qty/output_kind/context_schema_version/sizing_model_version`；
+  不建新快照表/position_lot。
+- 新决策写 context_json 元数据；paper 成交/持仓补 decision_id；order 只留最小意图。
+- 先跑通一只票 5–20 条决策：决策 → 成交/未成交 → lot → 盈亏 → 归因。
+
+**Phase 2：PIT 与 paper 结果**
+
+- 外部可变引用做不可变快照；概念/持仓/竞价/板块按 as-of；当前快照标非 PIT。
+- paper 走同一 decision_id 主脊；真实侧只做组合对账 + unlinked 队列。
+- 验收：从 context_json 重跑决策函数得到同一输出；0 个 unknown→0。
+
+**Phase 3：确认性评估**
+
+- 冻结政策 + 预注册抽样框；扩横截面积累 n≥30；窗口内 0 规则变更。
+- 只报 filled/mature 净收益 + 未成交原因 + 机会成本；不足则“不判定”。
+
+**Phase 4：扩面**
+
+- 闭环指标稳定后，才扩新规则、新来源、板块轮动、L2。
+
+### 修正后的验收门
+
+- paper：0 条 fill 无 `decision_id`；real：0 条 fill 被静默分配，未链上 100% 进
+  `unlinked_fill`。
+- 0 条 decision 没有 qty 却标 `executable`。
+- 0 个 closed lot 没有 outcome；outcome 允许按 exit leg 多行。
+- 0 个 unknown 被写成 0/补价。
+- 0 条成交使用触发前价格、到期后价格、区间外价格。
+- 0 条未成熟样本进入收益。
+- 100% 未成交有原因；从 context_json 重跑决策函数 100% 同输出。
+- 主库事务不跨 `durable_delivery`；跨库只允许异步幂等复制。
+- 确认窗口内 0 次会改变决策输出的规则变更；non-behavioral 修复必须有
+  byte-identical shadow 证据。
+- 报告同时有 filled、mature、no-fill、机会成本，不能只报平均收益。
+
+### 一句话
+
+Q1–Q6 全部接受：real 侧降为对账审计，paper-first；不建 OMS、不建快照表、
+不建 position_lot；主脊改为“最小意图 + 现有账本回链 + context_json 元数据”；
+冻结从 D16 通过后起算，确认窗口内只扩抽样框，不扩规则。
