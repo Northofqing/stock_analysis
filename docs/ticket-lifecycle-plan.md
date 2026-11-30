@@ -6492,7 +6492,8 @@ cargo test --lib br188_concept_index_rejects_batch_that_returns_after_deadline
 证据 → decision → order/no-fill → fill → lot → outcome → 归因
 ```
 
-- D16 四列验收仍是 11-30/12-01 的 schema 门，不等于策略可冻结。
+- D16 四列验收是 **2026-11-30 15:40（今天）** 的 schema 门，16:00 跑脚本；
+  不等于策略可冻结。
 - 只改文档、不改代码/数据库/monitor；schema 变更按 D11/D12 在副本验证。
 - 不新增 OMS、不建 `decision_input_snapshot`、不建 `position_lot` 权威。
 
