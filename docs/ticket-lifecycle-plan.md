@@ -6317,7 +6317,8 @@ breakout/auction 在触发位成交，RR 回测一直按此模拟。所以不是
   20:34:16；`观测订阅已建立` 20:34:29。迁移成功即证明旧库补列/去重路径可执行。
 - 二进制核对：`idx_ticket_event_occurrence_unique`、`batch deadline exceeded after`
   等新串存在；运行路径仍是运行根，`Desktop/Quant` 0 次。
-- 四列真实写入仍等 11-30 15:40；周一 16:00 一次性核验任务已指向修正版脚本
+- 四列真实写入：11-30 15:40 新提案 19 条，16:00 D16 **PASS**（19/19 非空，
+  `target_missing=0`）；周一 16:00 一次性核验任务已改为历史记录。
   （Hermes 包装脚本 `~/.hermes/scripts/ticket_d16_verify.sh` 只是 `exec` 仓库脚本）。
 - 22:00 `ticket_outcome_eval_daily` 已用新代码跑成功：
   `written=372 skipped_no_entry=174 no_bar=74 complete=178`，研究库 372/178；
@@ -6494,6 +6495,9 @@ cargo test --lib br188_concept_index_rejects_batch_that_returns_after_deadline
 
 - D16 四列验收是 **2026-11-30 15:40（今天）** 的 schema 门，16:00 跑脚本；
   不等于策略可冻结。
+  - 2026-11-30 15:40 新提案 19 条；15:45 预检四列 19/19；16:00 D16 **PASS**：
+    `target/trail/exit/expected` 各 19 条非空，`target_missing=0`。
+  - 这只证明写入规则成立，不是策略有效；下一步只进 process pilot。
 - 只改文档、不改代码/数据库/monitor；schema 变更按 D11/D12 在副本验证。
 - 不新增 OMS、不建 `decision_input_snapshot`、不建 `position_lot` 权威。
 
