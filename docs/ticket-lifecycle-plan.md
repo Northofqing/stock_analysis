@@ -6552,8 +6552,12 @@ real：
 
 Q7 校准（D1 显式例外）：
 
-- 做 20 笔最小手数真实校准交易，单独标 `source=calibration`；最小手数、预算封顶
-  （总预算上限由 operator 在 Phase 0 写死，未写死不开始）。
+- 做 20 笔最小手数真实校准交易，单独标 `source=calibration`。
+- 总预算上限 **200,000 元**（含费用；这是总投入上限，不是允许亏损 20 万，
+  不加杠杆）。
+- 单笔按最小手数；单笔名义金额上限 **20,000 元**；若该票最小手数金额超过
+  2 万，跳过并记录原因，不缩小到不足一手。
+- 累计投入达到 20 万或完成 20 笔即停止；未达 20 笔不得用“预算没用完”继续加。
 - 不计入生产 P&L、不进入策略评价；只用于校准 paper 成交率/成交价/滑点/未成交原因。
 - `stock_position` 回链列只接 calibration 记录；生产 real 仍走组合对账。
 - 校准失败（见 §6 阈值）→ paper 只标“模拟”，不进入生产结论。
@@ -6624,7 +6628,8 @@ Kill criteria：
 **研究分支**：先修信号，产出探索期非负候选，才进入 Phase 3 冻结。
 
 - Phase 0（现在，不冻结）：基线/备份/回链审计；不可变 trigger 设计与篡改测试；
-  20 笔校准与预算上限；mature 积累率/n_effective 估算；D16 只作 schema 门。
+  20 笔校准（总预算 200,000 元、单笔名义上限 20,000 元）；mature 积累率/
+  n_effective 估算；D16 只作 schema 门。
 - Phase 1（paper 单票）：20 条决策走通 decision → fill/no-fill → lot → outcome；
   paper 写入点接 decision_id；成交模型保守；outcome 按 lot/exit leg。
 - Phase 2（PIT 与校准）：context_json 逐输入元数据；外部引用不可变；paper-real
