@@ -18,7 +18,7 @@
 - 2026-10-26：华瓷股份(001216)案例触发“机制归因不等于判断正确”评审；新增第十一节专家级证据与验证方案（P0 高位门/streak 口径、原始证据包、独立复核、预先登记结果）。
 - 2026-11-25：三视角审计复核后的决策落盘（D1–D12 + 虚拟全仓 D+C + 3 天止血/周六 schema），见文末「2026-11-25 审计后决策与虚拟全仓影子」。
 - 2026-11-26：R:R 回测（478 决策 × 3 入场 × 5 退出）→ 固定目标/纯持有全负，trail 3% 有 4 个正桶；D5 分轨改判为“退出 + 选股收窄”方案，见文末「2026-11-26 R:R 回测与可行方案」。
-- 2026-11-29：按第一性原理重审“证据→决策→订单→成交→持仓→盈亏→归因”闭环，新增「2026-11-29 决策主脊改造」；同日按第二轮审计裁决 Q1–Q6 落定 real 对账、paper-first、context_json、最小 order、不建 position_lot。只改文档，不改生产行为。
+- 2026-11-29：按第一性原理重审“证据→决策→订单→成交→持仓→盈亏→归因”闭环，新增「2026-11-29 决策主脊改造」；同日按第二轮审计裁决 Q1–Q6 落定 real 对账、paper-first、context_json、最小 order、不建 position_lot；第三轮对抗式审查补风险登记、PIT 不可变、paper-real 校准、process pilot 与分层验收。只改文档，不改生产行为。
 
 ## 调整记录
 
@@ -6786,7 +6786,9 @@ Paper 账户：
 
 ### Q2 冻结时机与 bug fix
 
-- 冻结起点：D16 四列验收通过后的首个交易日（不是现在，也不是四列尚未写入时）。
+- 冻结起点：D16 四列验收通过后的首个交易日，**且**通过第三轮的 process pilot
+  （20 条 paper 决策走完 decision → fill/no-fill → lot → outcome）与探索期
+  非负/短周期证伪条件；D16 单独只算 schema 门，不足以触发冻结。
 - 会改变决策输出的都算规则变更，重启确认窗口：入场/退出/选股/仓位/输出合同/
   成本模型/数据定义。
 - 纯非行为修复（日志、崩溃、性能）只有同时满足以下两条才允许不重启：
@@ -6858,9 +6860,11 @@ Paper 账户：
 
 ### 修正后的 Phase 0–4
 
-**Phase 0：冻结与基线**
+**Phase 0：基线与校准（不冻结）**
 
-- D16 验收通过后首个交易日冻结政策；之前只做只读基线、备份、回链审计。
+- D16 验收通过后仅进入 process pilot；pilot 通过且探索期非负/短周期证伪条件成立
+  才冻结政策（见第三轮）。之前只做只读基线、备份、回链审计、PIT 篡改测试和
+  paper-real 校准，不冻结策略。
 - 统计 561 笔 trades 可确定性回链比例；不能回链的统一 `unlinked`。
 - 实测 mature 积累率，给出 n≥30 的时间估算；不足则先扩抽样框，不降门槛。
 
@@ -6906,3 +6910,154 @@ Paper 账户：
 Q1–Q6 全部接受：real 侧降为对账审计，paper-first；不建 OMS、不建快照表、
 不建 position_lot；主脊改为“最小意图 + 现有账本回链 + context_json 元数据”；
 冻结从 D16 通过后起算，确认窗口内只扩抽样框，不扩规则。
+
+## 2026-11-29 对抗式审查与风险控制（第三轮）
+
+> 本节是风险约束的最终口径；与 Q1–Q6 冲突时以本节为准。特别是 Q2 的冻结起点：
+> D16 只是 schema 门，**不能单独触发策略冻结**。
+
+### 0. 审查结论
+
+方案目前最大的风险不是“功能没做完”，而是：
+
+> 闭环看起来成立，但证据仍然不可信。
+
+具体表现为三条假闭环：
+
+1. paper 闭环被当成 real 闭环；
+2. context_json 写了元数据，但输入仍可变、重放仍读当前库；
+3. 用 D16 的 schema PASS 当作策略可冻结的证据。
+
+三条都必须拆开验证，否则文档越完整，错误越自信。
+
+### 1. 三条真理线（不可混）
+
+| 线 | 权威 | 能证明什么 | 不能证明什么 |
+|---|---|---|---|
+| real | Windows/TDX 导出快照 + 组合层对账 | 现金/持仓/总 P&L 是否对得上 | 单决策归因、成交概率 |
+| paper | PaperLedgerV1 事件溯源 + 保守成交模型 | 策略在模拟约束下的表现 | 真实可执行性、真实滑点 |
+| research | 不可变 decision 包 + lot/exit outcome | 决策→成交/未成交→结果的因果链 | real 盈亏、未来收益 |
+
+报告必须分栏；任何一栏都不能替代另一栏。
+
+### 2. P0 风险（会让结论失效）
+
+R1 · paper-first 变成 paper-only
+- 触发信号：paper fill rate 远高于 real；paper 收益好但真实账户不跟；unlinked 比例持续上升；paper 成交价总在区间边界。
+- 后果：系统只在模拟里盈利，真实证据永远缺失。
+- 控制：20 条 paper-real 校准；paper 成交模型含涨跌停/停牌/成交量/排队/滑点；报告分栏；差异超阈值时 paper 结论只标“模拟”。
+
+R2 · PIT 假象
+- 触发信号：改当前概念/持仓/行情后旧 decision 重放结果变化；context_json 更新后 decision_id 不变；重放脚本仍读当前 stock_daily。
+- 后果：审计变成“用今天解释昨天”。
+- 控制：context_json 写后不可改；外部可变引用存内容寻址文件；重放只读 decision 包；加篡改测试。
+
+R3 · 用 D16 触发冻结
+- 触发信号：D16 PASS 但 paper 0 fills；三臂影子仍全负；冻结日期被反复推迟。
+- 后果：冻结一个未验证/负期望策略，确认性研究只是精确确认亏损。
+- 控制：D16 只进 process pilot；pilot 20 条闭环 + 探索期非负或短周期证伪条件；否则不冻结。
+
+R4 · n≥30 的伪重复
+- 触发信号：n=30 但只来自 3 只票/5 个交易日；n_effective 远小于 n；CI 异常窄。
+- 后果：统计显著来自同一事件重复计数。
+- 控制：同票同日只取主决策或聚类；n_effective = 独立 cluster 数；cluster bootstrap；报告 n 与 n_effective。
+
+### 3. P1 风险（会让系统有闭环但不可运营）
+
+R5 · 成交/成本把模型当事实
+- `fees` 与 `slippage` 分列；`observed_fill_price` 与 `modeled_slippage` 分开；挂 `cost_model_version`；paper 100 股硬编码标为独立实验。
+
+R6 · unlinked 垃圾场
+- 必须有 owner、账龄、原因、每周对账；unlinked 比例超预注册阈值就停止宣称 real 已对账；组合层 P&L 必须闭合。
+
+R7 · stock_position 与 PaperLedger 双权威
+- PaperLedgerV1 是 paper 权威；`stock_position` 只是 real 快照，不写派生 lot；回链列只在能确定性匹配时填；outcome 按 lot/exit leg。
+
+R8 · 迁移/部署/跨库事务
+- 副本演练、备份、回滚、双跑；盘中不改 schema；主库 outbox 明确消费者/重试；durable_delivery 异步幂等，不假装跨库原子。
+
+### 4. P2 风险（会让验收绿但没用）
+
+R9 · Goodhart
+- “0 fill 无 decision / 0 unknown / 100% no_fill 原因”都可刷；必须抽样审计原因真实性，unknown 与 no_decision 分开统计。
+
+R10 · 选择性偏差
+- 只评估数据完整的决策会高估；报告 eligible/excluded/no_decision 漏斗和敏感性。
+
+R11 · 过拟合/regime
+- D13–D16 同段行情、6.8 已偷看、多桶多退出；确认性冻结 + 独立窗口 + 多重比较校正 + 经济逻辑 + kill criteria。
+
+R12 · 文档双版本
+- 第一性原理草案、Q1–Q6 裁决、第三轮并存，实现者可能照旧表建 snapshot/position_lot；最终必须合并成单一版本，旧设计只放“已撤销”附录。
+
+### 5. 解决原则 → 具体动作
+
+#### 5.1 决策包不可变（解决 R2）
+
+```sql
+CREATE TRIGGER decision_context_immutable
+BEFORE UPDATE OF context_json ON ticket_decision
+BEGIN
+  SELECT RAISE(ABORT, 'context_json immutable');
+END;
+```
+
+- 修正不 UPDATE 旧行，插入新 decision + `supersedes`；旧行保留。
+- 外部可变引用（概念/板块/持仓/竞价）存 `snapshot_ref = <path/sha256>`；
+  决策包只存 hash；重放只读文件，不读当前库。
+- `decision_id` canonical JSON 哈希，排除 `created_at`、DB id、推送 id；
+  加 `context_schema_version`；若旧 ID 含波动字段，拆 `record_id`/`decision_hash`。
+- 篡改测试：改当前表，旧重放不变；改决策包，hash 校验失败。
+
+#### 5.2 paper 可校准（解决 R1/R5）
+
+- 20 条用户真实执行/手动确认的决策，记录实际成交价、数量、费用、未成交原因。
+- 对比 paper 成交率、价格偏差、滑点、未成交原因；差异超阈值 → paper 只算模拟。
+- paper 成交模型：涨跌停/停牌不成交、按可成交量/排队、显式滑点；不能价格触碰即成交。
+- 报告分 paper / real 组合两栏。
+
+#### 5.3 冻结有过程试点（解决 R3）
+
+- D16 PASS → process pilot（20 条 paper 闭环），不是直接冻结。
+- pilot 通过标准：链路完整、未成交原因真实、PIT 重放通过、lot/outcome 对账通过。
+- 策略侧：探索期非负，或有明确经济逻辑；三臂影子全负时不冻结负期望策略；
+  若要做证伪，设短周期和 kill criteria，不占用 3–6 个月确认窗口。
+- 冻结包：rule_version/config_hash/universe/cost_model/code commit；行为变更重启。
+
+#### 5.4 样本按 cluster（解决 R4/R11）
+
+- 转化率单位 decision；P&L 单位 lot/exit leg；同票同日取主决策或聚类。
+- n_effective = 独立股票/日 cluster 数；目标 n_effective≥30，不是行数。
+- 先算 eligible/day → fill → mature → cluster/week；不足就扩预注册抽样框或“不判定”。
+- 主要终点只留 D+1 净收益；其余 exploratory；多重比较校正；cluster bootstrap。
+
+#### 5.5 验收分层（解决 R9）
+
+1. process gate：写入/回链/未成交原因/事务完整性；
+2. evidence gate：PIT 篡改测试、context 重放、paper-real 校准；
+3. efficacy gate：扣成本净收益、fill rate、mature 比例、机会成本、n_effective。
+
+任何一层 PASS 不能替代另一层；process PASS 不能写成“策略有效”。
+
+### 6. 立即执行（Phase 0，不冻结）
+
+1. 先做只读基线/备份/回链审计；统计 561 笔 trades 可确定性回链比例。
+2. 写不可变 trigger 设计 + 篡改测试；不先建新表。
+3. 做 20 条 paper-real 校准（可先手工记录），算 paper/real 差异。
+4. 算 mature 积累率与 n_effective，给 n≥30 的时间估算。
+5. 文档合并为单一最终版；旧设计进“已撤销”附录。
+6. D16 仍按原计划验证四列，但只作为 process gate。
+
+### 7. Kill criteria（预注册，超线即停/降级）
+
+- real unlinked 比例超阈值且无下降趋势 → 停止宣称 real 对账。
+- paper-real 成交率/价格差异超阈值 → paper 只算模拟，不进生产结论。
+- PIT 篡改测试失败 → 停止评估，先修证据链。
+- n_effective 在窗口上限内不足 → 报“不判定”，不降门槛。
+- process gate PASS 但扣成本净收益为负 → 不扩面；先改策略或停用。
+- 确认窗口内出现会改变决策输出的变更 → 重启窗口，旧样本标 mixed。
+
+### 8. 一句话
+
+先让决策包不可变、paper 可校准、冻结有过程试点、样本按 cluster 算；
+这四件事不做，闭环越完整，越容易把 paper 的假象当成 real 的事实。
