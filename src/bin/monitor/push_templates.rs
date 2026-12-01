@@ -18701,10 +18701,16 @@ pub fn render_bound_preopen_news_hot(
     let hhmm = input.captured_observed_at.format("%H:%M");
     let mut text = match mode {
         crate::p01::P01RenderMode::Scheduled => {
-            format!("📰 盘前热点（{hhmm}）｜{}只样本观察\n", input.heads.len())
+            format!(
+                "📰 盘前热点（{hhmm}）｜{}只样本观察\n仅观察，不追高；不构成买入建议\n",
+                input.heads.len()
+            )
         }
         crate::p01::P01RenderMode::Compensation => {
-            format!("📰 盘前热点补发｜{}只样本观察\n", input.heads.len())
+            format!(
+                "📰 盘前热点补发｜{}只样本观察\n仅观察，不追高；不构成买入建议\n",
+                input.heads.len()
+            )
         }
     };
     text.push_str(&format!("业务日 {}\n", input.context.business_date));
@@ -23991,6 +23997,7 @@ mod tests {
             render_bound_preopen_news_hot(crate::p01::P01RenderMode::Scheduled, &input).unwrap();
 
         assert!(text.starts_with("📰 盘前热点（15:30）"));
+        assert!(text.contains("仅观察，不追高；不构成买入建议"));
         assert!(!text.contains("补发"));
         assert!(text.contains("样本分类: TEST_CODE_AI_CHAIN"));
         assert!(text.contains("TEST_CODE_PROVIDER_HEADLINE"));
