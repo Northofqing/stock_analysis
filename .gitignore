@@ -26,6 +26,7 @@
 !/docs/research/*
 !/docs/research/
 !/docs/ticket-lifecycle-plan.md
+!/docs/push-tech-indicators.md
 !/docs/paper-ledger-execution-gap.md
 !/docs/ticket-data-gap-plan.md
 !/docs/broker-ledger-status.md
