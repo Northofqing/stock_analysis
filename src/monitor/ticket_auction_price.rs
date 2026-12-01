@@ -387,9 +387,6 @@ impl AuctionPriceReport {
         } else {
             out.push_str(&format!("【{as_of} 09:25 竞价买价】\n"));
         }
-        out.push_str(
-            "图例：5日量比=最后日线量/前5日均量；≥1.8放量，≤0.8缩量；均为前一交易日日线\n",
-        );
         if self.emotion > 0 {
             out.push_str(&format!(
                 "情绪型 {} 只（趋势型走 ma 回踩，见明日计划）\n",
@@ -618,49 +615,6 @@ fn classify_fillability(auction_price: f64, low: f64, high: f64) -> (String, Str
     }
 }
 
-/// 日线指标 + 量价形态 + 竞价量比，拼成一行；09:25 只展示，不参与给价。
-fn daily_note(
-    auction_volume_ratio: Option<f64>,
-    tech: &ticket_card::TechView,
-    volume_price: &ticket_card::VolumePriceView,
-) -> String {
-    let mut parts = Vec::new();
-    parts.push(match auction_volume_ratio {
-        Some(value) => format!("竞价量比 {value:.2}（未参与触发）"),
-        None => "竞价量比 N/A（未参与触发）".to_owned(),
-    });
-    if tech.as_of.is_empty() {
-        parts.push("日线：N/A（K线不足）".to_owned());
-    } else {
-        let date = tech.as_of.get(5..).unwrap_or(tech.as_of.as_str());
-        parts.push(format!(
-            "日线({date})：MACD {} 柱{}｜KDJ {}｜SKDJ {}｜RSI {}",
-            tech.macd_cross.unwrap_or("N/A"),
-            tech.macd_hist
-                .map(|value| format!("{value:.2}"))
-                .unwrap_or_else(|| "N/A".to_owned()),
-            fmt_triplet(tech.kdj),
-            fmt_triplet(tech.skdj),
-            fmt_triplet(tech.rsi),
-        ));
-    }
-    match volume_price.ratio_5d {
-        Some(ratio) => parts.push(format!(
-            "量价 {}｜5日量比 {ratio:.2}",
-            volume_price.tags.join("+")
-        )),
-        None => parts.push("量价 N/A".to_owned()),
-    }
-    parts.join("｜")
-}
-
-fn fmt_triplet(value: Option<(f64, f64, f64)>) -> String {
-    match value {
-        Some((a, b, c)) => format!("{a:.0}/{b:.0}/{c:.0}"),
-        None => "N/A".to_owned(),
-    }
-}
-
 fn proposal_status_label(status: &str) -> &'static str {
     match status {
         "triggered" => "触发",
@@ -835,20 +789,13 @@ pub fn build(
                 report.no_price += 1;
                 continue;
             };
-            let (daily_tech, volume_price) = ticket_card::daily_tech_before(
-                &mut conn,
-                &row.code,
-                as_of,
-            )
-            .unwrap_or_else(|error| {
-                report
-                    .errors
-                    .push(format!("{} 日线指标失败: {error}", row.code));
-                (
-                    ticket_card::TechView::default(),
-                    ticket_card::VolumePriceView::default(),
-                )
-            });
+            let volume_price = ticket_card::volume_price_before(&mut conn, &row.code, as_of)
+                .unwrap_or_else(|error| {
+                    report
+                        .errors
+                        .push(format!("{} 日线量价失败: {error}", row.code));
+                    ticket_card::VolumePriceView::default()
+                });
             let position_note = match &positions_error {
                 Some(error) => format!("持仓：读取失败（{error}）"),
                 None => match positions.get(&row.code) {
@@ -866,11 +813,7 @@ pub fn build(
                 auction_pct,
                 position_note,
                 auction_volume_ratio: row.auction_volume_ratio,
-                tech_note: Some(daily_note(
-                    row.auction_volume_ratio,
-                    &daily_tech,
-                    &volume_price,
-                )),
+                tech_note: ticket_card::volume_description(&volume_price),
                 plan_note,
             });
             continue;
@@ -952,21 +895,14 @@ pub fn build(
             },
         };
         let risk_note = risk_notes.get(&row.code).cloned();
-        let (daily_tech, volume_price) =
-            ticket_card::daily_tech_before(&mut conn, &row.code, as_of).unwrap_or_else(|error| {
+        let volume_price = ticket_card::volume_price_before(&mut conn, &row.code, as_of)
+            .unwrap_or_else(|error| {
                 report
                     .errors
-                    .push(format!("{} 日线指标失败: {error}", row.code));
-                (
-                    ticket_card::TechView::default(),
-                    ticket_card::VolumePriceView::default(),
-                )
+                    .push(format!("{} 日线量价失败: {error}", row.code));
+                ticket_card::VolumePriceView::default()
             });
-        let tech_note = Some(daily_note(
-            row.auction_volume_ratio,
-            &daily_tech,
-            &volume_price,
-        ));
+        let tech_note = ticket_card::volume_description(&volume_price);
         let plan_note = plan_note_on(&mut conn, ticket.id, auction_price);
         let line_for_skip = || PriceLine {
             code: row.code.clone(),

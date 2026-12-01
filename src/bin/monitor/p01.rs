@@ -1637,7 +1637,7 @@ fn enrich_p01_plans(input: &mut P01InputBinding) {
     let as_of = input.context.evidence_date.format("%Y-%m-%d").to_string();
     let before = input.context.business_date.format("%Y-%m-%d").to_string();
     for head in &mut input.heads {
-        head.tech_note = stock_analysis::monitor::ticket_card::daily_note_before(
+        head.tech_note = stock_analysis::monitor::ticket_card::daily_description_before(
             &mut conn,
             &head.code,
             &before,

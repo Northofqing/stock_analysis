@@ -444,6 +444,21 @@ pub(crate) fn volume_price_before(
     Ok(compute_volume_price(code, &bars))
 }
 
+pub fn daily_description_before(
+    conn: &mut SqliteConnection,
+    code: &str,
+    before: &str,
+) -> Result<Option<String>, String> {
+    let volume_price = volume_price_before(conn, code, before)?;
+    Ok(volume_description(&volume_price))
+}
+
+/// 主推送只展示量价描述，不展示 MACD/KDJ/RSI 等分析数值。
+pub fn volume_description(view: &VolumePriceView) -> Option<String> {
+    view.ratio_5d
+        .map(|_| format!("量价 {}", view.tags.join("+")))
+}
+
 /// P01/R-07 等推送用的一行日线摘要（截至 `before`，不含）。
 /// 没有任何已入库日线时返回 `None`，不补 0、不冒充盘中指标。
 pub fn daily_note_before(
