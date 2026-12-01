@@ -1,8 +1,8 @@
-# 推送里的技术指标口径（量价标签）
+# 推送里的技术指标口径
 
 适用：盘前热点、09:25 竞价参考、持仓摘要里的
 `日线(…)：…｜量价 …｜5日量比 …`。
-**这些标签只做展示，不参与触发，不是买入/卖出信号。**
+**这些指标只做展示，不参与触发，不是买入/卖出信号。**
 
 ## 1. 数据口径
 
@@ -14,7 +14,31 @@
   - 放量滞涨的“价格没动”：`|涨跌幅| <= 1%`
   - 放量滞涨的“有振幅”：`振幅 >= 3%`
 
-## 2. 标签定义
+## 2. 推送实际包含的技术字段
+
+当前盘前热点/09:25 的一行摘要里，实际可能出现：
+
+| 字段 | 参数/口径 | 推送里的含义 | 参与触发？ |
+|---|---|---|---|
+| 竞价量比 | 竞价首段量比；09:25 前可能只有首段，缺失为 N/A | 只作参考列 | 否 |
+| MACD | EMA6 − EMA13；DEA=EMA5；柱=`2×(DIF−DEA)`；金叉/死叉检测最近 3 根 | `金叉/死叉/无交叉 + 柱值` | 否 |
+| KDJ | RSV 9；K/D 平滑 3；J=`3K−2D` | `K/D/J` 三个数 | 否 |
+| SKDJ | RSV 40；K/D EMA 5；J=`3K−2D`；少于 40 根日线不输出 | `K/D/J` 三个数 | 否 |
+| RSI | 6/12/24 周期 | `RSI6/RSI12/RSI24` 三个数 | 否 |
+| 形态 / 量价 | 最后一根日线的量价标签，见下表 | 如 `放量上涨`、`缩量涨停` | 否 |
+| 5日量比 | 最后一根日线量 / 前 5 个交易日均量 | 量能倍数 | 否 |
+| MA20 | 20 日均线；仅持仓技术退出参考 | 现价在上方/下方 | 否 |
+| ATR14 | 14 日真实波幅；仅持仓技术退出参考 | `ATR14` 与 `1.5×ATR` | 否 |
+| 振幅 | `(high−low)/前收×100`；仅 ticket card 渲染 | 日振幅 | 否 |
+
+补充：
+
+- `MACD 金叉/死叉` 是最近 3 根日线内的交叉，不是“今天刚交叉”的保证。
+- `KDJ/RSI/SKDJ` 只给原始数值，推送没有定义超买/超卖阈值，也没有用它们做触发。
+- `MA20/ATR14` 只在持仓技术退出参考里出现，不在盘前热点/09:25 的日线摘要里。
+- `竞价量比` 不是 `5日量比`；两者不要混用。
+
+## 3. 量价标签定义
 
 | 标签 | 判定 |
 |---|---|
@@ -31,7 +55,7 @@
 
 涨停阈值按板块分档，来自 `ticket_regime::limit_up_pct(code)`，不是统一 10%。
 
-## 3. 容易误读的点
+## 4. 容易误读的点
 
 - `放量上涨` 只表示“昨天涨 + 昨天成交量至少是前 5 日均量的 1.8 倍”，
   不表示突破、不表示主力流入、不表示今天还能涨。
@@ -43,9 +67,16 @@
 - 因此不能用“放量上涨”单独解释买入推送；真正的 paper 买入还需要
   `PaperRiskContext`、触发、成交和 `PaperBuy` 投递。
 
-## 4. 代码位置
+## 5. 代码位置
 
-- 计算：`src/monitor/ticket_card.rs:573-655`（`compute_volume_price`）
-- 渲染到日线摘要：`src/monitor/ticket_card.rs` 的 `daily_note_before`
+- 量价标签计算：`src/monitor/ticket_card.rs:573-655`（`compute_volume_price`）
+- 日线指标计算：`src/monitor/ticket_card.rs:505-570`（`compute_tech`）
+  - MACD：`src/indicators/macd.rs:20`，参数 `6/13/5`，交叉检测 `detect_cross(...,3)`
+  - KDJ：`src/indicators/kdj.rs:21`，参数 `9/3/3`
+  - SKDJ：`src/indicators/skdj.rs:29`，参数 `40/5`，少于 40 根不输出
+  - RSI：`src/indicators/rsi.rs:18`，周期 `6/12/24`
+- 渲染到日线摘要：`src/monitor/ticket_card.rs` 的 `daily_note_before` / `format_daily_note`
 - 盘前热点展示：`src/bin/monitor/push_templates.rs:18794-18796`
-- 竞价参考展示：`src/monitor/ticket_auction_price.rs:646`
+- 竞价参考展示：`src/monitor/ticket_auction_price.rs:621-652`
+- 持仓 MA20/ATR14：`src/monitor/ticket_card.rs:458-481`（`holding_tech_note`）
+- 振幅：`src/monitor/ticket_card.rs:295-303`（ticket card 渲染，不在盘前热点/09:25 行）
