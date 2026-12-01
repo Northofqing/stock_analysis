@@ -123,3 +123,42 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 - 178 笔成熟样本上先做只读分层，每臂 n≥30；不显著不上生产。
 - 财务数据暂不进入 ticket 选股；单季同比噪声大、当前覆盖率不足。
 - 优化方案的具体执行状态写在本文件；未实施前不得在推送里写成“已确认”。
+
+## 8. 市场级指标（创业板/北向/南向）
+
+市场级指标只作为**环境/风险预算**，不替代个股价格触发，也不直接决定选股。
+
+| 指标 | 代码/数据位置 | 现状 | 是否参与 ticket |
+|---|---|---|---|
+| 创业板指涨幅 | `MarketAnalyzer::MAIN_INDICES_LIST` 的 `sz399006`；`src/market_analyzer/indices.rs` 走 `IndexDataGateway::realtime_quotes` | 有实时指数行情；R-02 盘面展示；`market_stage_confidence` 有 `chinext_chg` 打分但未接到 monitor | 否 |
+| 上证/科创涨幅 | 同上：`sh000001`、`sh000688` | 有实时指数行情，R-02 展示 | 否 |
+| 北向净流入 | `CapitalDataGateway::northbound_daily`（HKEX 日频） | 只有 `total_turnover`/`quota_balance`/Top10，**没有净买入**；`MarketAnalyzer` 明确 `north_flow=None`（BR-164） | 否 |
+| 南向资金 | 无 | **未实现，无代码/数据** | 否 |
+| 两市成交额/涨跌家数/涨跌停 | `MarketAnalyzer::get_market_statistics`；`MarketOverview` | 有盘面统计，R-02 展示 | 否 |
+
+关键边界：
+
+- 北向“成交额”不是“净流入”，不能把 `total_turnover` 当资金方向；这是当前代码主动拒绝的伪数据。
+- 如果接入盘中北向/南向净流入，必须先有明确的上游合同字段和时间戳；不能用估算或跨源拼接。
+- 创业板指可以作为市场风险层的输入，但阈值必须先在成熟样本上验证；不能因为指数涨跌就直接改个股买点。
+- 盘中指数行情必须带 `observed_at`/批次证据；过期行情不能当作当前市场状态。
+
+建议位置：
+
+```text
+MarketRegimeContext
+  chinext_chg_pct
+  sh_chg_pct
+  star_chg_pct
+  up_count / down_count / limit_up_count / limit_down_count
+  total_amount
+  north_net_flow: Option<f64>   // 只有拿到净流入合同才填
+  south_net_flow: Option<f64>   // 当前无源，保持 None
+  observed_at / source_health
+```
+
+用途顺序：
+
+1. 先只记录到 `ticket_decision.context_json` 和 shadow 分析，不参与触发。
+2. 验证“创业板弱 + 跌停扩散”是否真的降低突破胜率；有分层再加入场权限/仓位折扣。
+3. 北向/南向没有可靠净流入前，一律 `None`，不补 0、不猜方向。
