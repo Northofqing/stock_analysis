@@ -107,3 +107,133 @@ launchctl bootstrap gui/501 /Users/zhangzhen/Library/LaunchAgents/com.stockanaly
 - 不把 seed 库存伪造成买入流水；
 - 不直接改 `paper_ledger` 的 projection 或 `paper_trades` 来“补”买卖；
 - 不在 ticket 生命周期方案里把 paper 执行当作 ticket 的一部分——两者是独立合同。
+
+## 2026-12-01 后续：虚拟下单只记录数据
+
+> 只写 paper 账本，不接券商、不写真实账户、不下真实委托。
+> 这是数据采集口径，不是生产策略切换；实现前需单独批准。
+
+### 结论
+
+可以走虚拟下单，只记录数据。但要区分两种“只记录”：
+
+- **A. 只记信号/结果**：写 `ticket_decision`、`pushed_stocks`、`ticket_outcome_eval`，不产生模拟成交。
+  能评估选股、入场时点和前向收益；不能评估仓位、滑点、费用、止损执行。
+- **B. 虚拟成交**：走 `paper_ledger`，写 `paper_trades`、`paper_ledger_event`、`order_audit`、账户/持仓快照。
+  能评估成交价、数量、费用、T+1、止损卖出。
+
+要回答“仓位/止损是否有效”，必须走 **B**；只做 A 得不到执行层数据。
+
+### 当前实况（只读核对）
+
+- `paper_trades`：`buy Filled 1449` 笔，全部 `quantity=100`；`sell Filled 896` 笔；
+  最近买入 `2026-11-25 09:31`，最近卖出 `2026-11-26 09:52`。
+- `paper_ledger_event`：当前账本 `paper-actual-20261102-154611-687e69a6`，
+  120 条事件（82 条非 terminal，38 条 terminal）；最近 terminal 是 11-26 的
+  `paper-sell-605222-2026-11-26`。
+- `pushed_stocks`：2,774 行，1,392 行未消费，最后推送 `2026-11-27 09:25:45`。
+- 当前日志持续报：
+  - `paper ledger integrity failure: paper book owner requires CatalogV4/V5 or an unchanged legacy V1 catalog`
+  - `paper risk context unavailable: BR-134 complete account metrics are unavailable`
+- 结论：虚拟成交链存在，但当前被账本完整性检查挡住，今天没有新的 paper 买入/卖出。
+  这不是“没有代码”，而是“执行入口当前不可用”。
+
+### 现有代码位置
+
+- 买入消费：`src/decision/intraday_monitor.rs`
+  - 扫 `pushed_stocks`（`consumed_at IS NULL`，1 小时窗口）
+  - `PaperSignal { quantity: 100, .. }`：`intraday_monitor.rs:301`
+  - `paper_ledger_runtime::execute`：`intraday_monitor.rs:209`
+- 虚拟账本：`src/trading/paper_ledger_runtime.rs`
+  - `require_active_v1_owner`：`:486`
+  - `execute_checked_on`：`:468`
+- 虚拟卖出：`src/trading/paper_sell.rs`
+  - 盘中扫描：`:619`
+  - 卖出规则：`src/pipeline/position_tracker.rs:211-248`
+- 仓位建议：`src/monitor/position_sizing.rs`
+  - 单笔风险 2%、单票上限 30%、止损距离 3%~10%：`:45-51`
+  - 当前消费方只有展示/排序：`buy_zone_dispatch.rs:698`、`ticket_priority.rs:222`
+- 旧执行链：`paper_engine` 已在生产循环中 disabled（`src/bin/monitor/main.rs:10665-10677`）。
+
+### 目标数据合同
+
+每笔虚拟交易至少记录：
+
+| 字段 | 来源/要求 |
+|---|---|
+| `decision_id` / `ticket_id` | 当前缺失；必须能从成交回溯到选股与入场提案 |
+| `code` / `name` | 已有 |
+| `direction` | buy / sell |
+| `requested_price` | 触发时报价 |
+| `fill_price` / `not_fill_reason` | 成交或拒单原因 |
+| `quantity` | 由建议仓位算出，不再固定 100 |
+| `suggested_pct` / `max_pct` | 记录当时的仓位建议，便于对照 |
+| `abandon` | 买点放弃价，作为初始止损参考 |
+| `exit_rule` / `exit_kind` | ATR / 三级止损 / MA5 / 时间 / 布林+MACD |
+| `account_mode` / `data_mode` | 已有 |
+| `quote_observed_at` | 报价时点，防未来函数 |
+| `fees` / `slippage` | 账本费用模型；必须可对账 |
+
+账本侧要求：
+
+- `paper_ledger_event` 有对应 `Executed`，并能投影到 `paper_trades`；
+- `order_audit` 记录通过/拒绝原因；
+- 现金、持仓、成本、已实现/未实现 PnL 可 replay 对账；
+- `command_id` / `plan_id` 幂等，重复执行不重复成交。
+
+### 必须补的五个缺口
+
+1. **账本完整性**
+   - 先修复 `CatalogV4/V5 or unchanged legacy V1 catalog` 失败；
+   - 在 `paper_ledger_event` 与 `paper_trades` 对账通过前，不开始采集。
+
+2. **仓位进入数量**
+   - 现在 `IntradayMonitor` 固定 `quantity: 100`；
+   - 改为：`suggested_pct × total_assets / price`，向下取整到 100 股，最低 100 股；
+   - 同时记录“建议仓位”和“实际下单数量”，否则无法判断仓位规则是否有效。
+
+3. **ticket 与 paper 的关联**
+   - ticket 侧 `entry_triggered` 只写事件/决策；
+   - paper 侧消费的是 `pushed_stocks`；
+   - 必须在成交上挂 `decision_id`，否则选股来源、入场模式、触发质量无法归因。
+
+4. **买入与卖出的止损口径统一**
+   - 买点 `abandon` 是“不买/失效”；
+   - 持仓 `cost*0.92` 是推送核查线；
+   - `paper_sell` 的 ATR/三级止损才是执行规则；
+   - 三者不能混写成一个“止损”，报告中要分列。
+
+5. **卖出时段**
+   - 盘中 30s 扫描已有；
+   - 盘后卖出默认关闭（需 `PAPER_POST_CLOSE_SELL=1`）；
+   - 若只采集盘中，报告必须写“未覆盖盘后”；若要完整，需补收盘价执行合同。
+
+### 验收标准
+
+一笔完整的 paper shadow 记录必须满足：
+
+- 选股 → 入场提案 → 触发 → 虚拟委托 → 成交/拒单 → 卖出 → 日终估值，
+  每一步都能用 `decision_id` / `plan_id` 串起来；
+- `paper_trades` 有对应行，`paper_ledger_event` 有 terminal `Executed`；
+- 数量来自 `suggested_pct`，实际数量与建议仓位同时可查；
+- 卖出原因能落到具体规则（ATR/三级/MA5/时间/布林+MACD）；
+- 重放不重复成交，现金/持仓可对账；
+- 全程没有真实券商委托。
+
+### 明确不做
+
+- 不接券商下单接口；
+- 不写真实账户；
+- 不把 seed 库存伪造成买入流水；
+- 不把虚拟成交收益当真实收益；
+- 不在未修复账本完整性前打开采集；
+- 不把“固定 100 股”的记录当作仓位策略数据。
+
+### 实施顺序
+
+1. 修复 paper ledger 完整性，确认 `paper_ledger_event` / `paper_trades` 对账；
+2. 给 `PaperSignal` 增加 `decision_id`、`suggested_pct`、`abandon`、`exit_rule` 元数据；
+3. 用 `position_sizing` 计算数量，替换固定 100；
+4. 统一买入、持仓、paper 卖出的止损字段与报告口径；
+5. 先跑 5 个交易日 shadow，只观察数据完整性，不评价收益；
+6. 再按规则预注册评估仓位/止损/退出臂。
