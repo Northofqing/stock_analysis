@@ -464,8 +464,8 @@ impl BuyZone {
             _ => "20日区间未知".to_string(),
         };
         let volume_text = match self.volume_ratio {
-            Some(value) => format!("量比 {value}"),
-            None => "量比未知".to_string(),
+            Some(value) => format!("量比(含当日) {value}"),
+            None => "量比(含当日)未知".to_string(),
         };
         lines.push(format!("  参考：{band_text} · {volume_text}"));
 

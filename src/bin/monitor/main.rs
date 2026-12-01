@@ -16009,9 +16009,9 @@ async fn watch_pool_monitor_loop() {
                                         hit.action.as_str(),
                                         hit.basis()
                                     );
-                                    // 7.3：盘中触发附一行日线指标；读不到就省略，不阻断推送。
+                                    // 7.3：盘中触发附一行量价描述；读不到就省略，不阻断推送。
                                     let daily_note = db.get_conn().ok().and_then(|mut conn| {
-                                        stock_analysis::monitor::ticket_card::daily_note_before(
+                                        stock_analysis::monitor::ticket_card::daily_description_before(
                                             &mut conn,
                                             &hit.code,
                                             &date_text,

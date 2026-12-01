@@ -2872,7 +2872,7 @@ pub struct WatchItem<'a> {
     pub hi: f64,
     pub stop: f64,
     pub reason: &'a str,
-    /// 逐票日线摘要（`ticket_card::daily_note_before`）；无日线时为 None，不输出该行。
+    /// 逐票量价描述（`ticket_card::daily_description_before`）；无日线时为 None，不输出该行。
     pub note: Option<&'a str>,
 }
 
@@ -2897,7 +2897,7 @@ pub fn render_tomorrow_watch(date: &str, items: &[WatchItem<'_>]) -> String {
             it.reason,
         ));
         if let Some(note) = it.note {
-            out.push_str(&format!("\n   指标: {note}"));
+            out.push_str(&format!("\n   日线: {note}"));
         }
         out.push_str("\n─────");
     }
@@ -11187,14 +11187,15 @@ async fn dispatch_tomorrow_watch_after_preflight(
     .await
 }
 
-/// R-07 逐票日线摘要：返回 `code -> 指标行`。
+/// R-07 逐票日线摘要：返回 `code -> 量价描述`。
+/// 主推送只保留量价描述；MACD/KDJ/RSI 等数值留在技术卡/分析层。
 /// 只读展示；数据库未初始化/取连接失败/单票查询失败都只跳过该行，不让 R-07 失败。
 async fn load_r07_daily_notes(
     items: &[stock_analysis::review::tomorrow_watchlist::WatchItem],
     trading_date: chrono::NaiveDate,
 ) -> std::collections::HashMap<String, String> {
     let codes: Vec<String> = items.iter().map(|item| item.code.clone()).collect();
-    // `daily_note_before` 是排他上界，+1 天表示“含当日”。21:00 当日日线尚未入库时
+    // `daily_description_before` 是排他上界，+1 天表示“含当日”。21:00 当日日线尚未入库时
     // 会自然落到最近一根，行内自带日期，不用旧值冒充当日。
     let before = (trading_date + chrono::Duration::days(1))
         .format("%Y-%m-%d")
@@ -11210,8 +11211,11 @@ async fn load_r07_daily_notes(
             return notes;
         };
         for code in codes {
-            match stock_analysis::monitor::ticket_card::daily_note_before(&mut conn, &code, &before)
-            {
+            match stock_analysis::monitor::ticket_card::daily_description_before(
+                &mut conn,
+                &code,
+                &before,
+            ) {
                 Ok(Some(note)) => {
                     notes.insert(code, note);
                 }
@@ -11597,8 +11601,8 @@ where
         );
     }
 
-    // 2026-11-14（7.3 R-07 明日观察池）：逐票附日线摘要（指标/量价），只展示、不参与给价。
-    // R-07 21:00 时当日日线可能尚未入库，`daily_note_before` 取最近一根并自带日期，
+    // 2026-11-14（7.3 R-07 明日观察池）：逐票附量价描述，只展示、不参与给价。
+    // R-07 21:00 时当日日线可能尚未入库，`daily_description_before` 取最近一根并自带日期，
     // 不用旧值冒充当日；DB 不可用只是少这一行，不让 R-07 失败。
     let daily_notes = load_r07_daily_notes(&items, trading_date).await;
 
@@ -18798,7 +18802,7 @@ pub fn render_bound_preopen_news_hot(
             text.push_str("  计划: 无（等 15:40 生成）\n");
         }
         if let Some(note) = &head.tech_note {
-            text.push_str(&format!("  指标: {note}\n"));
+            text.push_str(&format!("  日线: {note}\n"));
         }
     }
     text.push_str("辅助建议, 非下单指令");
@@ -23834,11 +23838,11 @@ mod tests {
             hi: 50.3,
             stop: 48.5,
             reason: "板块共振",
-            note: Some("日线(11-13)：MACD 金叉 柱0.41｜形态 放量上涨｜5日量比 1.84"),
+            note: Some("量价 放量上涨"),
         }];
         let s = render_tomorrow_watch("2026-07-05", &items);
-        assert!(s.contains("   理由: 板块共振\n   指标: 日线(11-13)：MACD 金叉"));
-        assert_eq!(s.matches("指标:").count(), 1);
+        assert!(s.contains("   理由: 板块共振\n   日线: 量价 放量上涨"));
+        assert_eq!(s.matches("日线:").count(), 1);
         assert_no_actionable_reference_wording(&s);
     }
 
@@ -24015,16 +24019,11 @@ mod tests {
         head.plan_trigger = Some(10.85);
         head.plan_abandon = Some(9.21);
         head.plan_as_of = Some("2026-08-17".to_owned());
-        head.tech_note = Some(
-            "日线(08-17)：MACD 金叉 柱0.05｜KDJ 70/60/90｜SKDJ 40/35/45｜RSI 62/55/48｜量价 放量上涨｜5日量比 2.50"
-                .to_owned(),
-        );
+        head.tech_note = Some("量价 放量上涨".to_owned());
         let text =
             render_bound_preopen_news_hot(crate::p01::P01RenderMode::Scheduled, &input).unwrap();
         assert!(text.contains("计划: 区间 10.25~10.40｜突破 10.85｜放弃 9.21（2026-08-17 提案）"));
-        assert!(text.contains(
-            "指标: 日线(08-17)：MACD 金叉 柱0.05｜KDJ 70/60/90｜SKDJ 40/35/45｜RSI 62/55/48｜量价 放量上涨｜5日量比 2.50"
-        ));
+        assert!(text.contains("日线: 量价 放量上涨"));
     }
 
     #[test]

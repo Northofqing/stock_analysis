@@ -278,7 +278,7 @@ impl Card {
         };
         let kind = if self.holding { "持仓" } else { "观察" };
         let mut out = format!(
-            "【{kind}】{label} {}｜日线 {} 收 {} 量比 {}",
+            "【{kind}】{label} {}｜日线 {} 收 {} 量比(含当日) {}",
             self.stage,
             empty_dash(&self.tech.as_of),
             fmt_opt(self.tech.close, 2),
@@ -579,8 +579,10 @@ fn compute_tech(code: &str, bars: &[Bar]) -> TechView {
             view.skdj = Some((point.k, point.d, point.j));
         }
     }
-    if let Some(point) = calc_rsi(&closes).last() {
-        view.rsi = Some((point.rsi6, point.rsi12, point.rsi24));
+    if bars.len() >= 25 {
+        if let Some(point) = calc_rsi(&closes).last() {
+            view.rsi = Some((point.rsi6, point.rsi12, point.rsi24));
+        }
     }
     view
 }
@@ -681,6 +683,9 @@ fn tech_missing(tech: &TechView, bar_count: usize) -> Vec<String> {
     }
     if bar_count < 40 {
         missing.push("skdj_bars<40".to_owned());
+    }
+    if bar_count >= 20 && bar_count < 25 {
+        missing.push("rsi24_bars<25".to_owned());
     }
     if tech.volume_ratio.is_none() {
         missing.push("volume_ratio".to_owned());
@@ -938,6 +943,26 @@ mod tests {
         assert!(tech.atr14.is_some());
         assert!(tech.limit_up);
         assert_eq!(tech.volume_ratio, Some(1.2));
+    }
+
+    #[test]
+    fn compute_tech_does_not_fake_rsi24_before_25_bars() {
+        let bars: Vec<Bar> = (0..24)
+            .map(|index| Bar {
+                date: format!("2026-09-{:02}", index + 1),
+                high: 10.0,
+                low: 9.5,
+                close: 10.0,
+                volume: 1000.0,
+                pct_chg: Some(0.0),
+                volume_ratio: Some(1.0),
+            })
+            .collect();
+        let tech = compute_tech("600000", &bars);
+        assert!(tech.rsi.is_none());
+        assert!(tech_missing(&tech, bars.len())
+            .iter()
+            .any(|item| item == "rsi24_bars<25"));
     }
 
     fn flat_bar(volume: f64) -> Bar {

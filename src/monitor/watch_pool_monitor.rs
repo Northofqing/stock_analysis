@@ -326,9 +326,8 @@ fn enrich_alerts(db: &DatabaseManager, alerts: &mut [WatchAlert]) {
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     for alert in alerts {
         if let Ok(view) = ticket_card::volume_price_before(&mut conn, &alert.code, &today) {
-            if let Some(ratio) = view.ratio_5d {
-                alert.volume_price_note =
-                    Some(format!("{}｜5日量比 {ratio:.2}", view.tags.join("+")));
+            if let Some(note) = ticket_card::volume_description(&view) {
+                alert.volume_price_note = Some(note);
             }
         }
         let (note, state) = plan_state_for(&mut conn, &alert.code, alert.price);
@@ -768,14 +767,14 @@ mod tests {
             price: 10.10,
             change_percent: -1.20,
             reason: "较上次 -1.20%".to_string(),
-            volume_price_note: Some("缩量回调｜5日量比 0.73".to_string()),
+            volume_price_note: Some("量价 缩量回调".to_string()),
             plan_note: Some("区间 10.25~10.85｜低于下沿".to_string()),
             state_key: "below".to_string(),
             limit_up: false,
         };
         let text = alert.render();
         assert!(text.contains("量价 缩量回调"));
-        assert!(text.contains("5日量比 0.73"));
+        assert!(!text.contains("5日量比"));
         assert!(text.contains("提案 区间 10.25~10.85"));
         assert!(text.contains("低于下沿"));
     }
