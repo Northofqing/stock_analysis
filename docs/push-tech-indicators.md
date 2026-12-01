@@ -9,7 +9,7 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 
 - 取该股票**最后一根前复权日线**，不是当日盘中量比。
 - `5日量比 = 最后一根成交量 / 前 5 个交易日平均成交量`（不含最后一根）。
-- 阈值常量在 `src/monitor/ticket_card.rs:573-578`：
+- 阈值常量在 `src/monitor/ticket_card.rs:588-593`：
   - 放量：`ratio >= 1.8`
   - 缩量：`ratio <= 0.8`
   - 放量滞涨的“价格没动”：`|涨跌幅| <= 1%`
@@ -82,3 +82,44 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 - 竞价参考展示：`src/monitor/ticket_auction_price.rs:621-652`
 - 持仓 MA20/ATR14：`src/monitor/ticket_card.rs:458-481`（`holding_tech_note`）
 - 振幅：`src/monitor/ticket_card.rs:295-303`（ticket card 渲染，不在盘前热点/09:25 行）
+
+## 6. VOL / 指标实现状态（2026-12-01）
+
+这一节只记录现状，不代表这些指标参与买卖决策。
+
+| 项目 | 代码/数据位置 | 现状 | 是否参与 ticket 决策 |
+|---|---|---|---|
+| 原始 VOL | `stock_daily.volume`；`src/monitor/ticket_card.rs:397` 读取 | 有日线成交量 | 否 |
+| VOL MA5/10/20 | 无实现、无字段 | **没有均量线指标** | 否 |
+| 5日量比 | `src/monitor/ticket_card.rs:597` `compute_volume_price`；`:607-620` 计算 | 最后一根日线量 / 前 5 日均量 | 否，只展示 |
+| 日线量比 | `stock_daily.volume_ratio` | 数据库字段，`buy_zone.rs:216` 读取 | 否 |
+| 竞价量比 | `src/monitor/auction_watch.rs` 的 `auction_volume_ratio` | 首段参考，缺失 N/A | 否 |
+| 换手率 | 行情模型 `turnover_rate` | 旧分析/筹码/多因子使用 | 否，ticket 不读 |
+| OBV | 无模块、无数据 | **未实现** | 否 |
+| BOLL | `src/strategy/boll_macd.rs` | 旧分析、paper 卖出使用 | 否 |
+| MACD | `src/indicators/macd.rs`；`ticket_card` 展示 | 技术卡/分析层；旧策略和 paper 卖出用 | 否 |
+| KDJ/SKDJ/RSI | `src/indicators/` | 技术卡/旧策略/分析 | 否 |
+| MA5/10/20 | `src/monitor/buy_zone.rs` | 趋势分类、回踩区间、放弃价 | **是** |
+| MA60 | `src/trading/paper_sell.rs`、旧分析 | 卖出/旧分析 | 否 |
+
+关键边界：
+
+- ticket 入场当前是 `confirmation = price_only`；`ticket_entry_proposal.rs` 把 `volume_ratio` 放进 `missing_fields`，没有量能确认。
+- `buy_zone.rs` 文案明确写“量比未校验（自行确认）”。
+- 量价标签、MACD/KDJ/RSI 等只解释“昨天发生了什么”，不能单独解释买入推送。
+- 不能用当天收盘成交量回填当天入场，否则是未来函数；日线量比只能作为入场前已知的背景。
+
+## 7. 后续优化方案（未实施）
+
+方向：四层拆分，不做“多指标全 AND”。
+
+1. **选票层**：维持新闻/板块/P01 入口；先评估 `board_rotation` 是否降级，不新增财务硬门。
+2. **盘前结构层**：用 `buy_zone` 已有的 MA5/10/20、close vs MA20、前一日 `volume_ratio`、超买门，形成 0~3 分 `SetupQuality`，只降级不硬丢。
+3. **盘中触发层**：价格触发不变；新增 `confirmation=price_only|price+auction_volume`，第一版只记录不拦截；没有分时累计量就不伪装成完整量能确认。
+4. **退出层**：优先对照现有 `paper_sell` 的 ATR/三级止损/布林+MACD 顶部减仓与 `rr_trail3_exploratory`，先修止损，再谈入场指标。
+
+验证要求：
+
+- 178 笔成熟样本上先做只读分层，每臂 n≥30；不显著不上生产。
+- 财务数据暂不进入 ticket 选股；单季同比噪声大、当前覆盖率不足。
+- 优化方案的具体执行状态写在本文件；未实施前不得在推送里写成“已确认”。
