@@ -6637,6 +6637,9 @@ Kill criteria：
   n_effective 估算；D16 只作 schema 门。
 - Phase 1（paper 单票）：20 条决策走通 decision → fill/no-fill → lot → outcome；
   paper 写入点接 decision_id；成交模型保守；outcome 按 lot/exit leg。
+  - 2026-11-30 生产 schema 副本演练：647 条 `ticket_decision` 迁移成功，
+    `output_kind=reference` 647 条，context 不可变 trigger 生效，rollback 通过；
+    尚未上生产，等 12-05 周六窗口。
 - Phase 2（PIT 与校准）：context_json 逐输入元数据；外部引用不可变；paper-real
   校准报告；real 组合对账 + unlinked owner/账龄；不冻结策略。
 - Phase 3（确认，仅研究分支）：冻结政策 + 抽样框；n_effective≥30；主终点
