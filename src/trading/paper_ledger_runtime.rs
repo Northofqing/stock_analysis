@@ -121,13 +121,21 @@ pub(crate) fn account_metrics_on(
         // ledger read, so allow up to 10s total processing time; otherwise a
         // 1-code batch that takes 6s to fetch fails every 30s tick even though
         // the quote was fresh when acquired.
-        if marks.values().any(|mark| {
+        let mut max_age_ms = 0_i64;
+        let mut invalid = false;
+        for mark in marks.values() {
             let age = completed_at
                 .signed_duration_since(mark.observed_at)
                 .num_milliseconds();
-            mark.price <= Money::ZERO || !(0..=10_000).contains(&age)
-        }) {
-            return Err("paper account valuation requires complete fresh qualified quotes".into());
+            max_age_ms = max_age_ms.max(age);
+            if mark.price <= Money::ZERO || !(0..=10_000).contains(&age) {
+                invalid = true;
+            }
+        }
+        if invalid {
+            return Err(format!(
+                "paper account valuation requires complete fresh qualified quotes (max_age_ms={max_age_ms})"
+            ));
         }
         // Quote acquisition occurs outside the storage lock. A concurrent fill
         // must force a retry rather than combine new prices with old funds.
