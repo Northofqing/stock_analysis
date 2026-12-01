@@ -116,11 +116,16 @@ pub(crate) fn account_metrics_on(
             );
         }
         let completed_at = clock();
+        // `execution_quotes` already rejects quotes older than 5s at
+        // acquisition.  This second check runs after limits/coverage and the
+        // ledger read, so allow up to 10s total processing time; otherwise a
+        // 1-code batch that takes 6s to fetch fails every 30s tick even though
+        // the quote was fresh when acquired.
         if marks.values().any(|mark| {
             let age = completed_at
                 .signed_duration_since(mark.observed_at)
                 .num_milliseconds();
-            mark.price <= Money::ZERO || !(0..=5_000).contains(&age)
+            mark.price <= Money::ZERO || !(0..=10_000).contains(&age)
         }) {
             return Err("paper account valuation requires complete fresh qualified quotes".into());
         }

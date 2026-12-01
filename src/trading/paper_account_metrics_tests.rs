@@ -187,7 +187,12 @@ fn paper_metrics_missing_previous_close_and_stale_quotes_fail_closed() {
     assert!(result.metrics.today_pnl_pct.is_none());
     assert!(result.pnl_period.is_none());
     assert!(!result.metrics.is_complete());
-    let stale = |_: &str| Ok(quote(12., monday() - Duration::seconds(6)));
+    let processing_grace = |_: &str| Ok(quote(12., monday() - Duration::seconds(6)));
+    assert!(
+        account_metrics_on(&db, &binding, &monday, Some(&processing_grace)).is_ok(),
+        "6s total age is allowed because execution_quotes already checked 5s at acquisition"
+    );
+    let stale = |_: &str| Ok(quote(12., monday() - Duration::seconds(11)));
     assert!(account_metrics_on(&db, &binding, &monday, Some(&stale))
         .unwrap_err()
         .contains("fresh qualified quotes"));
