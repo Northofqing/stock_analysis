@@ -387,6 +387,9 @@ impl AuctionPriceReport {
         } else {
             out.push_str(&format!("【{as_of} 09:25 竞价买价】\n"));
         }
+        out.push_str(
+            "图例：5日量比=最后日线量/前5日均量；≥1.8放量，≤0.8缩量；均为前一交易日日线\n",
+        );
         if self.emotion > 0 {
             out.push_str(&format!(
                 "情绪型 {} 只（趋势型走 ma 回踩，见明日计划）\n",

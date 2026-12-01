@@ -18715,6 +18715,7 @@ pub fn render_bound_preopen_news_hot(
     };
     text.push_str(&format!("业务日 {}\n", input.context.business_date));
     text.push_str(&format!("依据前一交易日 {}\n", input.context.evidence_date));
+    text.push_str("图例：5日量比=最后日线量/前5日均量；≥1.8放量，≤0.8缩量；均为前一交易日日线\n");
     if matches!(mode, crate::p01::P01RenderMode::Compensation) {
         text.push_str(&format!("补发时间 {hhmm}\n"));
     }
@@ -23998,6 +23999,7 @@ mod tests {
 
         assert!(text.starts_with("📰 盘前热点（15:30）"));
         assert!(text.contains("仅观察，不追高；不构成买入建议"));
+        assert!(text.contains("图例：5日量比=最后日线量/前5日均量"));
         assert!(!text.contains("补发"));
         assert!(text.contains("样本分类: TEST_CODE_AI_CHAIN"));
         assert!(text.contains("TEST_CODE_PROVIDER_HEADLINE"));
