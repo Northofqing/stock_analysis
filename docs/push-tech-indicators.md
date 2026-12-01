@@ -162,3 +162,67 @@ MarketRegimeContext
 1. 先只记录到 `ticket_decision.context_json` 和 shadow 分析，不参与触发。
 2. 验证“创业板弱 + 跌停扩散”是否真的降低突破胜率；有分层再加入场权限/仓位折扣。
 3. 北向/南向没有可靠净流入前，一律 `None`，不补 0、不猜方向。
+
+## 9. 资金流三层漏斗（未实施）
+
+目标结构：
+
+```text
+市场资金环境 → 风险预算/是否允许开新仓
+        ↓
+板块资金流   → 候选板块和优先级
+        ↓
+个股资金流   → 入场确认/降级
+        ↓
+价格与均线触发 → 最终买点
+```
+
+### 9.1 当前数据能力
+
+| 层级 | 数据 | 现状 | 能否直接用于决策 |
+|---|---|---|---|
+| 市场 | 创业板指、上证、科创实时指数 | `IndexDataGateway::realtime_quotes`；`sz399006` 已在 `MAIN_INDICES_LIST` | 可做市场环境，但尚未接 ticket |
+| 市场 | 北向净流入 | `northbound_daily` 只有成交额/配额，无净买入；`north_flow=None` | **不能** |
+| 市场 | 南向资金 | 无实现 | **不能** |
+| 板块 | `board_ranking_daily` | 累计 7294 行（2026-10-16 至 2026-12-01）；今日 372 行；`main_inflow` 有 200 条，`vol_ratio/turnover/day1_ratio/day5_ratio` 今日为空 | 可做板块 main_inflow/涨幅/排名；其余字段待补 |
+| 个股 | `InstrumentFundFlowFact` | 有 `main_net/main_ratio_percent/super_large_net/large_net/medium_net/small_net`；仅 `data_provider/service.rs` 调用，未落表 | **不能回测**，需先落快照 |
+
+### 9.2 分层职责
+
+1. **市场层**
+   - 只决定风险预算、是否允许开新仓、paper 仓位折扣
+   - 不直接选股
+   - 当前可用输入：创业板/上证/科创涨跌、涨跌家数、涨跌停、成交额
+   - 北向/南向没有净流入前保持 `None`
+
+2. **板块层**
+   - 用 `board_ranking_daily` 的 `main_inflow / change_pct / rank_position`
+   - `day1_ratio / day5_ratio` 有值时才计算资金加速度
+   - 输出：板块优先级/降级，不直接给个股买点
+
+3. **个股层**
+   - 用 `InstrumentFundFlowFact` 的 `main_net / super_large_net / main_ratio_percent`
+   - 只做入场确认，不单独触发买入
+   - 缺失数据 → 不确认，不补 0
+
+4. **价格层**
+   - 继续用现有 `EntryPolicy`：回踩区间、突破前高、放弃价、超买门
+   - 资金流不能替代价格触发
+
+### 9.3 约束
+
+- 不做“市场 + 板块 + 个股三层全部正流入才买”的全 AND；会把样本压碎。
+- 北向成交额不是净流入；南向无源，不能估算。
+- 个股资金流没有历史表，先落快照，n≥30 再验证。
+- 资金流转弱可以提示减仓，但不能替代 `paper_sell` 的 ATR/止损/止盈规则。
+- 所有数据必须带 `observed_at` / `period_at`，过期数据不能冒充当前状态。
+
+### 9.4 落地顺序
+
+```text
+Phase 0  只读审计：字段覆盖率、快照表、时间戳
+Phase 1  shadow：写入 ticket_decision.context_json，只记录不拦截
+Phase 2  验证：板块历史回测 + 个股快照 n≥30，baseline vs 各层
+Phase 3  paper：只影响 paper 入场权限/仓位
+Phase 4  生产：有显著证据后再启用
+```
