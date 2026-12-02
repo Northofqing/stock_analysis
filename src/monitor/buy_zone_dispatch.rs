@@ -91,6 +91,11 @@ fn stale_price_suffix(bar_date: &str, plan_date: &str) -> String {
     }
 }
 
+/// `position_sizing.suggested_pct` 是小数（0.30），不能再除 100。
+fn budget_cost(suggested_pct: f64, total_assets: f64) -> f64 {
+    suggested_pct * total_assets
+}
+
 /// 截至 `as_of` 的最后一根日线最高价；下一交易日触发时它就是「昨高」。
 fn prev_high_on_or_before(conn: &mut SqliteConnection, code: &str, as_of: &str) -> Option<f64> {
     #[derive(QueryableByName)]
@@ -752,7 +757,7 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
             let mut board_extra: std::collections::HashMap<String, f64> =
                 std::collections::HashMap::new();
             for row in &rows {
-                let cost = row.advice.suggested_pct / 100.0 * state.total_assets;
+                let cost = budget_cost(row.advice.suggested_pct, state.total_assets);
                 let board = sectors.get(&row.code).and_then(|boards| boards.first());
                 let board_used = board
                     .map(|name| {
@@ -891,6 +896,13 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_cost_uses_fraction_not_percent() {
+        // suggested_pct=0.30 表示 30%，预算应为 3,000，而不是 30。
+        assert!((budget_cost(0.30, 10_000.0) - 3_000.0).abs() < 1e-9);
+        assert!((budget_cost(0.10, 39_600.0) - 3_960.0).abs() < 1e-9);
+    }
 
     #[test]
     fn breakout_confirmation_line_marks_missing_without_zero() {

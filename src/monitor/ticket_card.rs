@@ -68,6 +68,9 @@ pub struct TechView {
     pub atr14: Option<f64>,
     /// 最后一根日线是否涨停（按板分档，和 ticket_regime 同源）。
     pub limit_up: bool,
+    /// `limit_up` 是否有可靠输入；`pct_chg` 缺失时为 false。
+    /// false 表示“未判定”，不能当成“非涨停”使用。
+    pub limit_up_known: bool,
 }
 
 /// 量价形态视图（日线口径）：放量/缩量 + 涨停/滞涨/涨跌的组合。
@@ -77,6 +80,8 @@ pub struct VolumePriceView {
     pub ratio_5d: Option<f64>,
     /// 当日振幅（(high-low)/前收 × 100）。
     pub amplitude_pct: Option<f64>,
+    /// `pct_chg` 是否可用于涨停判定；缺失时为 false。
+    pub limit_up_known: bool,
     pub tags: Vec<&'static str>,
 }
 
@@ -287,7 +292,9 @@ impl Card {
         if let Some(pct) = self.tech.pct_chg {
             out.push_str(&format!(" {pct:+.2}%"));
         }
-        if self.tech.limit_up {
+        if !self.tech.limit_up_known {
+            out.push_str("｜涨停判定缺失");
+        } else if self.tech.limit_up {
             out.push_str("｜昨日涨停（不追高）");
         }
         out.push('\n');
@@ -526,6 +533,7 @@ fn compute_tech(code: &str, bars: &[Bar]) -> TechView {
     view.close = Some(last.close);
     view.pct_chg = last.pct_chg;
     view.volume_ratio = last.volume_ratio;
+    view.limit_up_known = last.pct_chg.is_some();
     view.limit_up = last
         .pct_chg
         .is_some_and(|pct| pct >= ticket_regime::limit_up_pct(code));
@@ -615,12 +623,19 @@ fn compute_volume_price(code: &str, bars: &[Bar]) -> VolumePriceView {
         return view;
     }
     let ratio = last.volume / avg5;
-    let pct = last
-        .pct_chg
-        .unwrap_or_else(|| (last.close - prev_close) / prev_close * 100.0);
     let amplitude = (last.high - last.low) / prev_close * 100.0;
     view.ratio_5d = Some(ratio);
     view.amplitude_pct = Some(amplitude);
+
+    // pct_chg 缺失时不能拿 close/prev_close 兜底来断言涨停：
+    // 混源/除权/停牌边界下，自算涨幅可能和交易所口径不一致。
+    // 保留量比/振幅，但涨停状态标记为未知，不输出涨停标签。
+    let Some(pct) = last.pct_chg else {
+        view.limit_up_known = false;
+        view.tags.push("涨停判定缺失");
+        return view;
+    };
+    view.limit_up_known = true;
 
     let limit_up = pct >= ticket_regime::limit_up_pct(code);
     if limit_up && ratio <= VOLUME_SHRINK_RATIO {
@@ -689,6 +704,9 @@ fn tech_missing(tech: &TechView, bar_count: usize) -> Vec<String> {
     }
     if tech.volume_ratio.is_none() {
         missing.push("volume_ratio".to_owned());
+    }
+    if !tech.limit_up_known {
+        missing.push("pct_chg<missing>".to_owned());
     }
     if tech.ma20.is_none() {
         missing.push("ma20_bars<20".to_owned());
@@ -963,6 +981,42 @@ mod tests {
         assert!(tech_missing(&tech, bars.len())
             .iter()
             .any(|item| item == "rsi24_bars<25"));
+    }
+
+    #[test]
+    fn missing_pct_does_not_fake_limit_up() {
+        let mut bars: Vec<Bar> = (0..6)
+            .map(|index| Bar {
+                date: format!("2026-11-{:02}", 20 + index),
+                high: 10.0,
+                low: 9.9,
+                close: 10.0,
+                volume: 1000.0,
+                pct_chg: Some(0.0),
+                volume_ratio: Some(1.0),
+            })
+            .collect();
+        bars.push(Bar {
+            date: "2026-11-26".to_owned(),
+            high: 11.0,
+            low: 11.0,
+            close: 11.0,
+            volume: 100.0,
+            pct_chg: None,
+            volume_ratio: Some(0.1),
+        });
+
+        let tech = compute_tech("000158", &bars);
+        assert!(!tech.limit_up, "pct 缺失不能判成非涨停然后静默放过");
+        assert!(!tech.limit_up_known);
+        assert!(tech_missing(&tech, bars.len())
+            .iter()
+            .any(|item| item == "pct_chg<missing>"));
+
+        let vp = compute_volume_price("000158", &bars);
+        assert!(!vp.limit_up_known);
+        assert_eq!(vp.tags, vec!["涨停判定缺失"]);
+        assert!(!vp.tags.iter().any(|tag| tag.contains("缩量涨停")));
     }
 
     fn flat_bar(volume: f64) -> Bar {

@@ -132,6 +132,7 @@ ST 票的 5% 涨停当前没有被可靠识别：`ticket_regime.rs` 只有 29.5/
 - RSI24 需要至少 25 根；20–24 根时 `compute_tech` 不输出 RSI，并记录 `rsi24_bars<25`。
 - ATR14 是 `SMA(TR,14)`；ticket card 用 1×/2×，持仓摘要用 1.5×。
 - `stock_daily.volume_ratio` 含当日；`ticket_card` 的 5日量比不含当日，两者不是同一个数。
+- `pct_chg` 缺失时，涨停状态是**未知**：`TechView.limit_up_known=false`，`compute_volume_price` 输出 `涨停判定缺失`，不输出缩量/放量涨停标签，不触发“昨日涨停（不追高）”护栏；不能把 `limit_up=false` 当成“非涨停”。
 
 ## 7. 后续优化方案（未实施）
 
