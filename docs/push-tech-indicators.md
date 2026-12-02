@@ -7,13 +7,13 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 
 F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中异动告警也一并只展示量价描述；全量 MACD/KDJ/SKDJ/RSI/5日量比只保留在技术卡/分析层。
 
-> **部署状态（2026-12-02 18:17 CST，已核对）**：运行根 binary 为
-> `08020c5d77402013c7a01e5b8685133c76e44b6ef9da2906dd0b7172683477b4`，
+> **部署状态（2026-12-02 18:45 CST，已核对）**：运行根 binary 为
+> `1ce17b2264bf273ed5e6187ca639f3e27de145cb91b58a96a87fa04fdc3f1634`，
 > 绑定 root 为 `/Users/zhangzhen/.local/share/stock-analysis-runtime`；
-> 但当前是手工进程 PID `28310`，LaunchAgent 尚未加载，自动重启未恢复。
-> 仓库指标口径 HEAD 为 `acea3a486`；「只展示量价描述」「量比(含当日)」
+> 但当前是手工进程 PID `33473`，LaunchAgent 尚未加载，自动重启未恢复。
+> 仓库指标口径 HEAD 为 `775f85078`；「只展示量价描述」「量比(含当日)」
 > 「RSI≥25 守门」、P1 的 `pct_chg` 未知状态、`external_bars_import` 保留
-> `pct_chg`、`ticket_regime` 优先用精确涨停价均已进入这个 binary。
+> `pct_chg`、`ticket_regime` 和 `ticket_card` 优先用精确涨停价均已进入这个 binary。
 > activation/selection-v2 仍未重发。
 
 ## 1. 数据口径
@@ -69,7 +69,7 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 
 涨停阈值按板块分档，来自 `ticket_regime::limit_up_pct(code)`，不是统一 10%。
 
-ST 票的 5% 涨停：`ticket_regime` 现在优先用 `trading_fact_snapshot.limit_up`（交易所/元数据精确涨停价），有该日 facts 时可识别 ST 5%。但 facts 缺失的日期仍回退到 29.5/19.5/9.85 三档；`limit_up_pct(code)` 本身仍无法从代码判断 ST，因此 ST 的“昨日涨停（不追高）”和缩量/放量涨停标签在 facts 缺失时仍可能失效。
+ST 票的 5% 涨停：`ticket_regime` 和 `ticket_card` 现在都优先用 `trading_fact_snapshot.limit_up`（交易所/元数据精确涨停价），有该日 facts 时可识别 ST 5%，即使 `pct_chg` 缺失也能判。但 facts 缺失的日期仍回退到 29.5/19.5/9.85 三档；`limit_up_pct(code)` 本身仍无法从代码判断 ST，因此 facts 缺失时 ST 的“昨日涨停（不追高）”和缩量/放量涨停标签仍可能失效。
 
 ## 4. 容易误读的点
 
