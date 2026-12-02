@@ -345,3 +345,39 @@ launchctl bootstrap gui/501 /Users/zhangzhen/Library/LaunchAgents/com.stockanaly
 - 现金、手续费、持仓市值在成交后仍可对账；
 - 重放不重复下单；
 - 固定 100 股的旧路径不再作为默认行为。
+
+### 虚拟下单落地的代码改动清单
+
+> 这部分才需要改生产代码；指标验证阶段不包含这些改动。
+
+| 文件 | 需要的改动 | 风险 |
+|---|---|---|
+| `src/monitor/position_sizing.rs` | 增加 `shares_for(equity, price, stop, existing, policy)`；输出 `suggested_pct`、`planned_shares`、`actual_shares`；30% 改成参数 | 中 |
+| `src/decision/intraday_monitor.rs:301` | 去掉 `quantity: 100`，改调用 sizing；读取 paper 账本权益 | 中 |
+| `src/trading/paper_trade.rs` | `PaperSignal` 增加 `decision_id`、`suggested_pct`、`abandon`、`exit_rule`、`sizing_version`；建议用可选嵌套结构减少构造点改动 | 高 |
+| `src/monitor/ticket_entry_trigger.rs` | `entry_triggered` 时生成 paper order intent，带 `decision_id`，不要只写事件 | 中 |
+| `src/bin/monitor/push_templates.rs` / `pushed_stocks` | 保留旧通道，但要让 `decision_id` 能带过去；可用 `metric_json` 或 side table | 中 |
+| `src/monitor/buy_zone_dispatch.rs:755` | `suggested_pct / 100.0 * total_assets` 改为 `suggested_pct * total_assets` | 高 |
+| `src/monitor/weekly_budget.rs` | 不要只用 `user_account_summary` / `real_account_snapshot`；增加 paper 账本来源 | 中 |
+| `src/trading/paper_ledger_execution.rs` | 已有限制：10% 集中度、15% 现金底线、2% 滑点；sizing 必须读取同一 policy | 高 |
+| `src/trading/paper_sell.rs` | 买入时存 `decision_id` / `initial_stop=abandon`；卖出记录 `exit_rule`；部分减仓另定 | 中 |
+| `src/database/*` | 新增 side table 存 decision/initial_stop/sizing；不要改冻结的 `paper_ledger` projection | 高 |
+| `src/trading/paper_ledger_runtime.rs` | 增加只读权益/可买上限查询，供 sizing 使用；不改账本事实 | 中 |
+
+明确不做：
+
+- 不在 `paper_ledger_event` 里直接塞新字段，避免破坏冻结投影和 replay；
+- 不让 sizing 自己写一套 30% 上限；账本当前是 10%，要么统一到 10%，要么新 epoch 改 policy；
+- 不用真实 `user_account_summary` 的资产做 paper sizing；
+- 不重新启用 legacy `paper_engine`；
+- 不在账本完整性修复前打开虚拟成交。
+
+实施顺序：
+
+1. 修 paper ledger 完整性；
+2. 修 `buy_zone_dispatch` 的 100 倍单位 bug；
+3. 给 `PaperSignal` 增加 sizing/decision 元数据；
+4. 用 `position_sizing` 替换固定 100；
+5. 接 ticket → paper intent；
+6. 接卖出 `initial_stop` / `exit_rule`；
+7. 补集成测试和 5 日 shadow。

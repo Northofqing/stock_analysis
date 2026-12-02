@@ -407,3 +407,45 @@ Phase 4  生产：有显著证据后再启用
 - 展示级指标无系统性错值/错标签。
 
 达到以上即停止，不再扩大指标范围。
+
+### 10.9 落地需要改的代码（验证阶段）
+
+结论：**指标真值验证本身不需要改生产代码。**
+
+现有只读入口：
+
+- `src/bin/ticket_card.rs` 支持 `--json`；
+- 输出的 `Card` 已包含 `TechView`（`macd_dif/dea/hist`、`kdj`、`skdj`、`rsi`、`ma20`、`atr14`、`limit_up`）
+  和 `VolumePriceView`（`ratio_5d`、`amplitude_pct`、`tags`）；
+- `stock_daily` 可只读提取原始 bar。
+
+新增工具：
+
+| 文件 | 用途 |
+|---|---|
+| `scripts/indicator_truth_validate.py`（新增） | 取指定代码/日期窗口，生成参考值，和 `ticket_card --json` 对比，输出输入/算法/展示/决策分类差异 |
+| `scripts/indicator_pit_replay.py`（新增） | 按推送时点取当时可得 bar，重算后与 `push_log` / durable 实际值 diff |
+| `scripts/fixtures/indicator_golden_vectors.json`（新增） | 固定输入和期望值，覆盖除权、停牌、20–24 根次新、零量、ST、20cm、北交所 |
+
+测试代码（仅测试，不改变生产行为）：
+
+| 文件 | 改动 |
+|---|---|
+| `src/indicators/macd.rs`、`kdj.rs`、`skdj.rs`、`rsi.rs` | 增加 golden 单测和首窗/播种断言 |
+| `src/monitor/ticket_card.rs` | 增加 `compute_tech` / `compute_volume_price` 的固定 bar 断言 |
+| `src/pipeline/position_tracker.rs`、`src/trading/paper_sell.rs` | 增加 ATR / 卖出规则回归 |
+| `src/monitor/ticket_regime.rs` | 增加涨停分档和 ST 缺口测试 |
+
+可选诊断入口：
+
+- `src/bin/ticket_card.rs` 增加 `--code` 任意代码模式；
+- 现在 `--codes` 只过滤活跃 ticket，历史边界样本不一定是活跃 ticket；
+- 这是只读诊断，不改变 monitor 行为。
+
+验证阶段明确不改：
+
+- 不改 `src/indicators/*` 的生产计算逻辑；
+- 不改 `stock_daily` 写入；
+- 不改推送模板；
+- 不改生产配置；
+- 不把验证脚本接进 monitor 主循环。
