@@ -25,7 +25,9 @@
 //! ## 判据
 //!
 //! 情绪型 = `source='p01_preopen'` ∪ 近 5 个交易日出现过涨停。
-//! 涨停阈值按板分（[`limit_up_pct`]）：20cm 板（300/301/688/689）19.5%，北交所（43/83/87/88/920）29.5%，其余 9.85%。
+//! 涨停优先用 `trading_fact_snapshot.limit_up`（交易所/元数据精确涨停价，覆盖 ST 5%），
+//! 没有该日 facts 时回退到按板分（[`limit_up_pct`]）：20cm 板 19.5%，北交所 29.5%，其余 9.85%。
+//! 回退阈值不用于有 facts 的日期，避免 ST 5% 被 9.85% 漏判。
 //! **不依赖 `stock_daily.is_limit_up`** —— 该列在 `kline.rs` / `repository.rs` 硬编码 false。
 //!
 //! 边界：
@@ -100,8 +102,9 @@ impl Regime {
 /// 北交所此前也统一落到 9.85，会把 +10% 误判成涨停，进而错误触发
 /// “不追高/涨停豁免”分支。
 ///
-/// ST 的 5% 限制仍未识别：本函数只有 code，没有证券名称；ST 判断需要
-/// 调用方传 name，属于 7.6 的已知缺口，不能在这里猜。
+/// ST 的 5% 限制：本函数只有 code，无法单独判断 ST；调用方应优先使用
+/// `trading_fact_snapshot.limit_up`（`count_limit_up_within` 已这样做），
+/// 只有 facts 缺失时才回落到本函数。不能在这里从代码前缀猜 ST。
 pub fn limit_up_pct(code: &str) -> f64 {
     let code = code.trim();
     if ["43", "83", "87", "88", "920"]
@@ -156,10 +159,14 @@ fn count_limit_up_within(
     }
     let row: Row = diesel::sql_query(
         "SELECT COUNT(*) AS n FROM ( \
-           SELECT pct_chg FROM stock_daily \
-            WHERE code = ?1 AND date <= ?2 AND pct_chg IS NOT NULL \
-            ORDER BY date DESC LIMIT ?3) \
-         WHERE pct_chg >= ?4",
+           SELECT d.date, d.pct_chg, d.close, f.limit_up \
+             FROM stock_daily d \
+             LEFT JOIN trading_fact_snapshot f \
+               ON f.code = d.code AND f.trade_date = d.date \
+            WHERE d.code = ?1 AND d.date <= ?2 AND d.pct_chg IS NOT NULL \
+            ORDER BY d.date DESC LIMIT ?3) \
+         WHERE (limit_up IS NOT NULL AND limit_up > 0 AND close >= limit_up - 0.005) \
+            OR (limit_up IS NULL AND pct_chg >= ?4)",
     )
     .bind::<Text, _>(code)
     .bind::<Text, _>(as_of)
@@ -189,13 +196,15 @@ pub fn classify(
         Ok(Decision {
             regime: Regime::Emotion,
             reason: format!(
-                "近 {REGIME_LOOKBACK_BARS} 根日线涨停 {hits} 次（pct_chg >= {threshold:.2}）"
+                "近 {REGIME_LOOKBACK_BARS} 根日线涨停 {hits} 次（优先收盘=涨停价，缺 facts 回退 pct_chg >= {threshold:.2}）"
             ),
         })
     } else {
         Ok(Decision {
             regime: Regime::Trend,
-            reason: format!("近 {REGIME_LOOKBACK_BARS} 根日线无涨停（阈值 {threshold:.2}）"),
+            reason: format!(
+                "近 {REGIME_LOOKBACK_BARS} 根日线无涨停（优先收盘=涨停价，缺 facts 回退阈值 {threshold:.2}）"
+            ),
         })
     }
 }
@@ -358,7 +367,10 @@ mod tests {
                event_at TIMESTAMP NOT NULL, event_kind TEXT NOT NULL, push_kind TEXT, \
                occurrence_identity TEXT, summary TEXT, \
                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP);\
-             CREATE TABLE stock_daily (code TEXT NOT NULL, date TEXT NOT NULL, pct_chg REAL);",
+             CREATE TABLE stock_daily (code TEXT NOT NULL, date TEXT NOT NULL, pct_chg REAL, close REAL);\
+             CREATE TABLE trading_fact_snapshot (\
+               code TEXT NOT NULL, trade_date TEXT NOT NULL, limit_up REAL, \
+               PRIMARY KEY (code, trade_date));",
         )
         .expect("schema");
         conn
@@ -371,6 +383,35 @@ mod tests {
             .bind::<Double, _>(pct)
             .execute(conn)
             .expect("insert bar");
+    }
+
+    fn insert_bar_with_close(
+        conn: &mut SqliteConnection,
+        code: &str,
+        date: &str,
+        pct: f64,
+        close: f64,
+    ) {
+        diesel::sql_query(
+            "INSERT INTO stock_daily (code, date, pct_chg, close) VALUES (?, ?, ?, ?)",
+        )
+        .bind::<Text, _>(code)
+        .bind::<Text, _>(date)
+        .bind::<Double, _>(pct)
+        .bind::<Double, _>(close)
+        .execute(conn)
+        .expect("insert bar with close");
+    }
+
+    fn insert_limit_up(conn: &mut SqliteConnection, code: &str, date: &str, limit_up: f64) {
+        diesel::sql_query(
+            "INSERT INTO trading_fact_snapshot (code, trade_date, limit_up) VALUES (?, ?, ?)",
+        )
+        .bind::<Text, _>(code)
+        .bind::<Text, _>(date)
+        .bind::<Double, _>(limit_up)
+        .execute(conn)
+        .expect("insert limit_up");
     }
 
     /// B.10 回归：20cm 板 +10% 不是涨停，主板 +10% 是。
@@ -416,6 +457,31 @@ mod tests {
         let decision =
             classify(&mut conn, "920249", "board_rotation", "2026-10-22").expect("classify BSE up");
         assert_eq!(decision.regime, Regime::Emotion, "北交所 +29.8% 应判情绪型");
+    }
+
+    #[test]
+    fn exchange_limit_price_recognizes_st_five_percent() {
+        let mut conn = connection();
+        insert_bar_with_close(&mut conn, "600000", "2026-10-22", 5.0, 10.50);
+        insert_limit_up(&mut conn, "600000", "2026-10-22", 10.50);
+        let decision =
+            classify(&mut conn, "600000", "board_rotation", "2026-10-22").expect("classify ST");
+        assert_eq!(
+            decision.regime,
+            Regime::Emotion,
+            "ST 5% 命中交易所涨停价应判情绪型"
+        );
+
+        // 同一根 bar 没有 facts 时仍按旧阈值回退，+5% 不够 9.85%。
+        let mut conn = connection();
+        insert_bar_with_close(&mut conn, "600000", "2026-10-22", 5.0, 10.50);
+        let decision = classify(&mut conn, "600000", "board_rotation", "2026-10-22")
+            .expect("classify fallback");
+        assert_eq!(
+            decision.regime,
+            Regime::Trend,
+            "缺 facts 时 +5% 不应猜成涨停"
+        );
     }
 
     #[test]
