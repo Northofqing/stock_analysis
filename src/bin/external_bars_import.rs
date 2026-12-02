@@ -232,8 +232,8 @@ fn main() {
         // 只补缺：已存在的 (code,date) 一律跳过，保留既有来源与成交额。
         let source_label = source_label_for(&bar.provider);
         let changed = connection.execute(
-            "INSERT INTO stock_daily (code, date, open, high, low, close, volume, amount, data_source) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+            "INSERT INTO stock_daily (code, date, open, high, low, close, volume, amount, pct_chg, data_source) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
              ON CONFLICT(code, date) DO NOTHING",
             rusqlite::params![
                 bar.code,
@@ -244,6 +244,7 @@ fn main() {
                 bar.close,
                 bar.volume,
                 bar.amount,
+                bar.pct_chg,
                 source_label,
             ],
         );

@@ -34,6 +34,8 @@ pub struct ExternalDailyBar {
     pub volume: f64,
     /// Tencent 臂不给成交额，为 `None`。
     pub amount: Option<f64>,
+    /// 交易所口径涨跌幅；上游缺失时为 `None`，不得用 close/prev_close 猜。
+    pub pct_chg: Option<f64>,
     pub provider: String,
 }
 
@@ -52,6 +54,31 @@ fn string_field(value: &serde_json::Value, key: &str) -> Result<String, String> 
         .ok_or_else(|| format!("缺少字符串字段 {key}"))
 }
 
+/// 解一根日线记录；单日约束在调用方保证。
+fn decode_bar_record(code: &str, value: &serde_json::Value) -> Result<ExternalDailyBar, String> {
+    let bar_end = string_field(value, "bar_end")?;
+    let bar_start = string_field(value, "bar_start")?;
+    if bar_start != bar_end {
+        return Err(format!("非单日记录: {bar_start}..{bar_end}"));
+    }
+    Ok(ExternalDailyBar {
+        code: code.to_owned(),
+        date: bar_end,
+        open: f64_field(value, "open")?,
+        high: f64_field(value, "high")?,
+        low: f64_field(value, "low")?,
+        close: f64_field(value, "close")?,
+        volume: f64_field(value, "volume")?,
+        amount: value.get("amount").and_then(serde_json::Value::as_f64),
+        pct_chg: value.get("pct_chg").and_then(serde_json::Value::as_f64),
+        provider: value
+            .get("provider")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("ExternalV1")
+            .to_owned(),
+    })
+}
+
 /// 从一次观察里解出日线；`schema` 不符的记录被跳过。
 fn decode_bars(code: &str, observation: &ExternalHistoricalObservation) -> Result<Vec<ExternalDailyBar>, String> {
     let mut bars = Vec::new();
@@ -65,26 +92,7 @@ fn decode_bars(code: &str, observation: &ExternalHistoricalObservation) -> Resul
         }
         let value: serde_json::Value = serde_json::from_slice(&record.data)
             .map_err(|error| format!("记录解码失败: {error}"))?;
-        let bar_end = string_field(&value, "bar_end")?;
-        let bar_start = string_field(&value, "bar_start")?;
-        if bar_start != bar_end {
-            return Err(format!("非单日记录: {bar_start}..{bar_end}"));
-        }
-        bars.push(ExternalDailyBar {
-            code: code.to_owned(),
-            date: bar_end,
-            open: f64_field(&value, "open")?,
-            high: f64_field(&value, "high")?,
-            low: f64_field(&value, "low")?,
-            close: f64_field(&value, "close")?,
-            volume: f64_field(&value, "volume")?,
-            amount: value.get("amount").and_then(serde_json::Value::as_f64),
-            provider: value
-                .get("provider")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("ExternalV1")
-                .to_owned(),
-        });
+        bars.push(decode_bar_record(code, &value)?);
     }
     if !result.complete {
         return Err("响应不完整（complete=false）".to_owned());
@@ -134,6 +142,42 @@ pub fn exchange_for_code(code: &str) -> Option<Exchange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_bar_record_preserves_exchange_pct_chg() {
+        let value = serde_json::json!({
+            "bar_start": "2026-12-01",
+            "bar_end": "2026-12-01",
+            "open": 16.2,
+            "high": 16.8,
+            "low": 16.1,
+            "close": 16.63,
+            "volume": 12345.0,
+            "amount": 20456789.0,
+            "pct_chg": 1.34,
+            "provider": "HithinkFinance"
+        });
+        let bar = decode_bar_record("001216", &value).unwrap();
+        assert_eq!(bar.pct_chg, Some(1.34));
+        assert_eq!(bar.date, "2026-12-01");
+    }
+
+    #[test]
+    fn decode_bar_record_keeps_missing_pct_chg_as_none() {
+        let value = serde_json::json!({
+            "bar_start": "2026-12-01",
+            "bar_end": "2026-12-01",
+            "open": 16.2,
+            "high": 16.8,
+            "low": 16.1,
+            "close": 16.63,
+            "volume": 12345.0,
+            "amount": 20456789.0,
+            "pct_chg": null
+        });
+        let bar = decode_bar_record("001216", &value).unwrap();
+        assert_eq!(bar.pct_chg, None);
+    }
 
     #[test]
     fn exchange_inference_covers_sh_sz_and_rejects_bse() {
