@@ -28,6 +28,8 @@ struct Bar {
     volume: f64,
     pct_chg: Option<f64>,
     volume_ratio: Option<f64>,
+    /// 该日交易所/元数据精确涨停价；无快照为 None。
+    limit_up_price: Option<f64>,
 }
 
 #[derive(QueryableByName)]
@@ -46,6 +48,8 @@ struct BarRow {
     pct_chg: Option<f64>,
     #[diesel(sql_type = Nullable<Double>)]
     volume_ratio: Option<f64>,
+    #[diesel(sql_type = Nullable<Double>)]
+    limit_up_price: Option<f64>,
 }
 
 /// 日线技术指标视图；`as_of` 是最后一根已入库 K 线的日期。
@@ -401,13 +405,21 @@ fn load_bars_at(
     inclusive: bool,
 ) -> Result<Vec<Bar>, String> {
     let sql = if inclusive {
-        "SELECT date, high, low, close, volume, pct_chg, volume_ratio FROM stock_daily \
-         WHERE code = ?1 AND date <= ?2 AND close IS NOT NULL AND close > 0 \
-         ORDER BY date DESC LIMIT ?3"
+        "SELECT d.date, d.high, d.low, d.close, d.volume, d.pct_chg, d.volume_ratio, \
+                f.limit_up AS limit_up_price \
+           FROM stock_daily d \
+           LEFT JOIN trading_fact_snapshot f \
+             ON f.code = d.code AND f.trade_date = d.date \
+          WHERE d.code = ?1 AND d.date <= ?2 AND d.close IS NOT NULL AND d.close > 0 \
+          ORDER BY d.date DESC LIMIT ?3"
     } else {
-        "SELECT date, high, low, close, volume, pct_chg, volume_ratio FROM stock_daily \
-         WHERE code = ?1 AND date < ?2 AND close IS NOT NULL AND close > 0 \
-         ORDER BY date DESC LIMIT ?3"
+        "SELECT d.date, d.high, d.low, d.close, d.volume, d.pct_chg, d.volume_ratio, \
+                f.limit_up AS limit_up_price \
+           FROM stock_daily d \
+           LEFT JOIN trading_fact_snapshot f \
+             ON f.code = d.code AND f.trade_date = d.date \
+          WHERE d.code = ?1 AND d.date < ?2 AND d.close IS NOT NULL AND d.close > 0 \
+          ORDER BY d.date DESC LIMIT ?3"
     };
     let rows: Vec<BarRow> = diesel::sql_query(sql)
         .bind::<Text, _>(code)
@@ -426,6 +438,7 @@ fn load_bars_at(
             volume: row.volume,
             pct_chg: row.pct_chg,
             volume_ratio: row.volume_ratio,
+            limit_up_price: row.limit_up_price,
         })
         .collect())
 }
@@ -533,10 +546,14 @@ fn compute_tech(code: &str, bars: &[Bar]) -> TechView {
     view.close = Some(last.close);
     view.pct_chg = last.pct_chg;
     view.volume_ratio = last.volume_ratio;
-    view.limit_up_known = last.pct_chg.is_some();
-    view.limit_up = last
-        .pct_chg
-        .is_some_and(|pct| pct >= ticket_regime::limit_up_pct(code));
+    let exact_limit_up = last.limit_up_price.filter(|value| *value > 0.0);
+    view.limit_up_known = exact_limit_up.is_some() || last.pct_chg.is_some();
+    view.limit_up = match exact_limit_up {
+        Some(limit_up) => last.close >= limit_up - 0.005,
+        None => last
+            .pct_chg
+            .is_some_and(|pct| pct >= ticket_regime::limit_up_pct(code)),
+    };
 
     if bars.len() >= 20 {
         let sum: f64 = bars[bars.len() - 20..]
@@ -627,38 +644,49 @@ fn compute_volume_price(code: &str, bars: &[Bar]) -> VolumePriceView {
     view.ratio_5d = Some(ratio);
     view.amplitude_pct = Some(amplitude);
 
-    // pct_chg 缺失时不能拿 close/prev_close 兜底来断言涨停：
+    // 优先用交易所/元数据精确涨停价；没有该日快照时，才用 pct_chg + 板分阈值。
+    // pct_chg 缺失且没有精确涨停价时，不能拿 close/prev_close 兜底断言涨停：
     // 混源/除权/停牌边界下，自算涨幅可能和交易所口径不一致。
-    // 保留量比/振幅，但涨停状态标记为未知，不输出涨停标签。
-    let Some(pct) = last.pct_chg else {
-        view.limit_up_known = false;
-        view.tags.push("涨停判定缺失");
-        return view;
+    let exact_limit_up = last.limit_up_price.filter(|value| *value > 0.0);
+    view.limit_up_known = exact_limit_up.is_some() || last.pct_chg.is_some();
+    let limit_up = match exact_limit_up {
+        Some(limit_up) => last.close >= limit_up - 0.005,
+        None => {
+            let Some(pct) = last.pct_chg else {
+                view.tags.push("涨停判定缺失");
+                return view;
+            };
+            pct >= ticket_regime::limit_up_pct(code)
+        }
     };
-    view.limit_up_known = true;
 
-    let limit_up = pct >= ticket_regime::limit_up_pct(code);
     if limit_up && ratio <= VOLUME_SHRINK_RATIO {
         view.tags.push("缩量涨停");
     } else if limit_up && ratio >= VOLUME_HEAVY_RATIO {
         view.tags.push("放量涨停");
     } else if limit_up {
         view.tags.push("涨停（量能中性）");
-    } else if ratio >= VOLUME_HEAVY_RATIO
-        && pct.abs() <= STALL_PCT
-        && amplitude >= STALL_AMPLITUDE_PCT
-    {
-        view.tags.push("放量滞涨");
-    } else if ratio >= VOLUME_HEAVY_RATIO && pct > 0.0 {
-        view.tags.push("放量上涨");
-    } else if ratio >= VOLUME_HEAVY_RATIO && pct < 0.0 {
-        view.tags.push("放量下跌");
-    } else if ratio <= VOLUME_SHRINK_RATIO && pct < 0.0 {
-        view.tags.push("缩量回调");
-    } else if ratio <= VOLUME_SHRINK_RATIO && pct > 0.0 {
-        view.tags.push("缩量上涨");
     } else {
-        view.tags.push("量价正常");
+        let Some(pct) = last.pct_chg else {
+            view.tags.push("涨停判定缺失");
+            return view;
+        };
+        if ratio >= VOLUME_HEAVY_RATIO
+            && pct.abs() <= STALL_PCT
+            && amplitude >= STALL_AMPLITUDE_PCT
+        {
+            view.tags.push("放量滞涨");
+        } else if ratio >= VOLUME_HEAVY_RATIO && pct > 0.0 {
+            view.tags.push("放量上涨");
+        } else if ratio >= VOLUME_HEAVY_RATIO && pct < 0.0 {
+            view.tags.push("放量下跌");
+        } else if ratio <= VOLUME_SHRINK_RATIO && pct < 0.0 {
+            view.tags.push("缩量回调");
+        } else if ratio <= VOLUME_SHRINK_RATIO && pct > 0.0 {
+            view.tags.push("缩量上涨");
+        } else {
+            view.tags.push("量价正常");
+        }
     }
     // 2026-11-19：量价背离（只读标记）——价格创 20 日新高，但近 3 日均量
     // 低于此前 10 日均量的 80%，说明新高由缩量推动。只做展示，不参与触发。
@@ -949,6 +977,7 @@ mod tests {
                 volume: 1000.0,
                 pct_chg: Some(10.0),
                 volume_ratio: Some(1.2),
+                limit_up_price: None,
             })
             .collect();
         let tech = compute_tech("600000", &bars);
@@ -974,6 +1003,7 @@ mod tests {
                 volume: 1000.0,
                 pct_chg: Some(0.0),
                 volume_ratio: Some(1.0),
+                limit_up_price: None,
             })
             .collect();
         let tech = compute_tech("600000", &bars);
@@ -994,6 +1024,7 @@ mod tests {
                 volume: 1000.0,
                 pct_chg: Some(0.0),
                 volume_ratio: Some(1.0),
+                limit_up_price: None,
             })
             .collect();
         bars.push(Bar {
@@ -1004,6 +1035,7 @@ mod tests {
             volume: 100.0,
             pct_chg: None,
             volume_ratio: Some(0.1),
+            limit_up_price: None,
         });
 
         let tech = compute_tech("000158", &bars);
@@ -1019,6 +1051,28 @@ mod tests {
         assert!(!vp.tags.iter().any(|tag| tag.contains("缩量涨停")));
     }
 
+    #[test]
+    fn exact_limit_up_price_recognizes_st_without_pct() {
+        let mut bars: Vec<Bar> = (0..6).map(|_| flat_bar(1000.0)).collect();
+        bars.push(Bar {
+            date: "2026-11-12".to_owned(),
+            high: 10.5,
+            low: 10.0,
+            close: 10.5,
+            volume: 500.0,
+            pct_chg: None,
+            volume_ratio: Some(0.5),
+            limit_up_price: Some(10.5),
+        });
+        let tech = compute_tech("600000", &bars);
+        assert!(tech.limit_up_known);
+        assert!(tech.limit_up, "pct 缺失但收盘等于精确涨停价应判涨停");
+
+        let vp = compute_volume_price("600000", &bars);
+        assert!(vp.limit_up_known);
+        assert_eq!(vp.tags, vec!["缩量涨停"]);
+    }
+
     fn flat_bar(volume: f64) -> Bar {
         Bar {
             date: "2026-11-11".to_owned(),
@@ -1028,6 +1082,7 @@ mod tests {
             volume,
             pct_chg: Some(0.0),
             volume_ratio: Some(1.0),
+            limit_up_price: None,
         }
     }
 
@@ -1044,6 +1099,7 @@ mod tests {
             volume: 500.0,
             pct_chg: Some(1.0),
             volume_ratio: Some(0.5),
+            limit_up_price: None,
         };
         let view = compute_volume_price("600000", &bars);
         assert_eq!(view.tags, vec!["量价背离（新高缩量）"]);
@@ -1061,6 +1117,7 @@ mod tests {
             volume: 600.0,
             pct_chg: Some(10.0),
             volume_ratio: Some(0.6),
+            limit_up_price: None,
         });
         let view = compute_volume_price("600000", &bars);
         assert_eq!(view.tags, vec!["缩量涨停"]);
@@ -1076,6 +1133,7 @@ mod tests {
             volume: 3000.0,
             pct_chg: Some(0.3),
             volume_ratio: Some(3.0),
+            limit_up_price: None,
         });
         let view = compute_volume_price("600000", &stalled);
         assert_eq!(view.tags, vec!["放量滞涨"]);
