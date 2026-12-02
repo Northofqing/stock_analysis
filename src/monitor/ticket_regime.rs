@@ -163,10 +163,10 @@ fn count_limit_up_within(
              FROM stock_daily d \
              LEFT JOIN trading_fact_snapshot f \
                ON f.code = d.code AND f.trade_date = d.date \
-            WHERE d.code = ?1 AND d.date <= ?2 AND d.pct_chg IS NOT NULL \
+            WHERE d.code = ?1 AND d.date <= ?2 \
             ORDER BY d.date DESC LIMIT ?3) \
          WHERE (limit_up IS NOT NULL AND limit_up > 0 AND close >= limit_up - 0.005) \
-            OR (limit_up IS NULL AND pct_chg >= ?4)",
+            OR (limit_up IS NULL AND pct_chg IS NOT NULL AND pct_chg >= ?4)",
     )
     .bind::<Text, _>(code)
     .bind::<Text, _>(as_of)
@@ -414,6 +414,22 @@ mod tests {
         .expect("insert limit_up");
     }
 
+    fn insert_bar_null_pct_with_close(
+        conn: &mut SqliteConnection,
+        code: &str,
+        date: &str,
+        close: f64,
+    ) {
+        diesel::sql_query(
+            "INSERT INTO stock_daily (code, date, pct_chg, close) VALUES (?, ?, NULL, ?)",
+        )
+        .bind::<Text, _>(code)
+        .bind::<Text, _>(date)
+        .bind::<Double, _>(close)
+        .execute(conn)
+        .expect("insert bar with null pct");
+    }
+
     /// B.10 回归：20cm 板 +10% 不是涨停，主板 +10% 是。
     #[test]
     fn limit_up_threshold_is_board_aware() {
@@ -481,6 +497,31 @@ mod tests {
             decision.regime,
             Regime::Trend,
             "缺 facts 时 +5% 不应猜成涨停"
+        );
+    }
+
+    #[test]
+    fn exchange_limit_price_works_when_pct_is_missing() {
+        let mut conn = connection();
+        insert_bar_null_pct_with_close(&mut conn, "600000", "2026-10-22", 10.50);
+        insert_limit_up(&mut conn, "600000", "2026-10-22", 10.50);
+        let decision =
+            classify(&mut conn, "600000", "board_rotation", "2026-10-22").expect("classify");
+        assert_eq!(
+            decision.regime,
+            Regime::Emotion,
+            "pct 缺失但有精确涨停价时应判情绪型"
+        );
+
+        // 没有 facts 时 pct 缺失只能是未知，不回退成涨停或非涨停。
+        let mut conn = connection();
+        insert_bar_null_pct_with_close(&mut conn, "600000", "2026-10-22", 10.50);
+        let decision =
+            classify(&mut conn, "600000", "board_rotation", "2026-10-22").expect("classify");
+        assert_eq!(
+            decision.regime,
+            Regime::Trend,
+            "缺 facts 且 pct 缺失不应猜涨停"
         );
     }
 
