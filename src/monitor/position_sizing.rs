@@ -49,6 +49,67 @@ const MAX_SINGLE_POSITION: f64 = 0.30;
 const MIN_STOP_DISTANCE: f64 = 0.03;
 /// 止损距离上限。超过 10% 说明买点与放弃价脱节，买点质量存疑。
 const MAX_STOP_DISTANCE: f64 = 0.10;
+/// A 股一手。
+pub const LOT_SIZE: u32 = 100;
+
+/// 建议仓位换算成手数的结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharePlan {
+    /// 实际可下单股数；0 表示不足一手或输入无效。
+    pub shares: u32,
+    /// 预算金额（总资产 × 实际采用的仓位比例）。
+    pub budget: f64,
+    /// 实际采用的仓位比例（已受上限约束）。
+    pub effective_pct: f64,
+    /// 计算使用的价格。
+    pub price: f64,
+}
+
+/// 把 `suggested_pct`（小数，例如 0.30）换算成 100 股整数倍。
+///
+/// 只做“预算 → 手数”的纯计算；现金、手续费、T+1、涨跌停由执行层继续校验。
+/// 取整向下，避免实际风险超过预算。
+pub fn plan_shares(
+    equity: f64,
+    price: f64,
+    suggested_pct: f64,
+    cap_pct: f64,
+) -> SharePlan {
+    let invalid = SharePlan {
+        shares: 0,
+        budget: 0.0,
+        effective_pct: 0.0,
+        price,
+    };
+    if !equity.is_finite()
+        || !price.is_finite()
+        || !suggested_pct.is_finite()
+        || !cap_pct.is_finite()
+        || equity <= 0.0
+        || price <= 0.0
+        || suggested_pct <= 0.0
+        || cap_pct <= 0.0
+    {
+        return invalid;
+    }
+    let effective_pct = suggested_pct.min(cap_pct);
+    let budget = equity * effective_pct;
+    let lots = (budget / price / f64::from(LOT_SIZE)).floor();
+    if lots < 1.0 {
+        return SharePlan {
+            shares: 0,
+            budget,
+            effective_pct,
+            price,
+        };
+    }
+    SharePlan {
+        shares: lots as u32 * LOT_SIZE,
+        budget,
+        effective_pct,
+        price,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SizingAdvice {
@@ -217,6 +278,38 @@ mod tests {
             at_support: false,
             overheated: false,
         }
+    }
+
+    #[test]
+    fn plan_shares_rounds_down_to_lots() {
+        // 39,600 × 30% = 11,880；10 元 → 11 手 = 1,100 股。
+        let plan = plan_shares(39_600.0, 10.0, 0.30, 0.30);
+        assert_eq!(plan.shares, 1_100);
+        assert!((plan.budget - 11_880.0).abs() < 1e-9);
+        assert!((plan.effective_pct - 0.30).abs() < 1e-9);
+
+        // 10% 账本上限：3,960 / 10 = 396 → 300 股。
+        let capped = plan_shares(39_600.0, 10.0, 0.30, 0.10);
+        assert_eq!(capped.shares, 300);
+        assert!((capped.effective_pct - 0.10).abs() < 1e-9);
+    }
+
+    #[test]
+    fn plan_shares_returns_zero_below_one_lot_or_invalid() {
+        // 5,000 × 30% = 1,500，买不起 100 元 × 100 股。
+        assert_eq!(plan_shares(5_000.0, 100.0, 0.30, 0.30).shares, 0);
+        assert_eq!(plan_shares(0.0, 10.0, 0.30, 0.30).shares, 0);
+        assert_eq!(plan_shares(10_000.0, 0.0, 0.30, 0.30).shares, 0);
+        assert_eq!(plan_shares(f64::NAN, 10.0, 0.30, 0.30).shares, 0);
+    }
+
+    #[test]
+    fn plan_shares_clamps_suggested_pct_to_cap() {
+        // 40% 建议值受 30% 上限约束，预算仍是 30%。
+        let plan = plan_shares(10_000.0, 10.0, 0.40, 0.30);
+        assert_eq!(plan.shares, 300);
+        assert!((plan.budget - 3_000.0).abs() < 1e-9);
+        assert!((plan.effective_pct - 0.30).abs() < 1e-9);
     }
 
     #[test]

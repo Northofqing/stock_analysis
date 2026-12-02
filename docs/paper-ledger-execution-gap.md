@@ -265,6 +265,8 @@ launchctl bootstrap gui/501 /Users/zhangzhen/Library/LaunchAgents/com.stockanaly
 
 其中：
 
+- 实现入口：`position_sizing::plan_shares(equity, price, suggested_pct, cap_pct)`；
+  当前只落纯函数，尚未被 `IntradayMonitor` 调用。
 - `2%`：`RISK_PER_TRADE`，连错 10 次仍保留约 80% 本金；
 - `3%`：止损距离下限，低于 3% 视为假止损，按 3% 计算仓位；
 - `10%`：止损距离上限，超过说明买点与放弃价脱节，直接不建议建仓；
