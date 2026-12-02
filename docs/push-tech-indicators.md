@@ -14,6 +14,8 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 > 仓库指标口径 HEAD 为 `5fc6a2f7d`；「只展示量价描述」「量比(含当日)」
 > 「RSI≥25 守门」以及 P1 的 `pct_chg` 未知状态已进入这个 binary，
 > 但尚未通过 LaunchAgent 托管。activation/selection-v2 仍未重发。
+> 另：2026-12-02 已修 `external_bars_import` 丢弃 `pct_chg` 的 Mac 侧缺陷
+> （提交 `ade35eadc`），但运行中的 binary 尚未包含该修复；历史 NULL 行不自动回填。
 
 ## 1. 数据口径
 
