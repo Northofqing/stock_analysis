@@ -7,16 +7,14 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 
 F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中异动告警也一并只展示量价描述；全量 MACD/KDJ/SKDJ/RSI/5日量比只保留在技术卡/分析层。
 
-> **部署状态（2026-12-02 15:35 CST，已核对）**：运行根 binary 已换为
-> `c2fbee848955d7455d10eba603df34f052565c9f085c0908dd3644fe2ff34747`，
+> **部署状态（2026-12-02 17:50 CST，已核对）**：运行根 binary 为
+> `c4697ded81eeef1275d04a950c15a6b76733bcde5a4af638e612ecfb14bb570a`，
 > 绑定 root 为 `/Users/zhangzhen/.local/share/stock-analysis-runtime`；
-> 但当前是手工进程 PID `98458`，LaunchAgent 尚未加载，自动重启未恢复。
-> 仓库指标口径 HEAD 为 `5fc6a2f7d`；「只展示量价描述」「量比(含当日)」
-> 「RSI≥25 守门」以及 P1 的 `pct_chg` 未知状态已进入这个 binary，
-> 但尚未通过 LaunchAgent 托管。activation/selection-v2 仍未重发。
-> 另：2026-12-02 已修 `external_bars_import` 丢弃 `pct_chg` 的 Mac 侧缺陷
-> （提交 `ade35eadc`），但运行中的 binary 尚未包含该修复；历史 NULL 行不自动回填。
-> 同日的 `ticket_regime` 优先使用 `trading_fact_snapshot.limit_up` 也尚未进入运行 binary。
+> 但当前是手工进程 PID `22456`，LaunchAgent 尚未加载，自动重启未恢复。
+> 仓库指标口径 HEAD 为 `1f74323e4`；「只展示量价描述」「量比(含当日)」
+> 「RSI≥25 守门」、P1 的 `pct_chg` 未知状态、`external_bars_import` 保留
+> `pct_chg`、`ticket_regime` 优先用精确涨停价均已进入这个 binary。
+> activation/selection-v2 仍未重发。
 
 ## 1. 数据口径
 
