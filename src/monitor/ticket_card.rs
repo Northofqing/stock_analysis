@@ -75,6 +75,8 @@ pub struct TechView {
     /// `limit_up` 是否有可靠输入；`pct_chg` 缺失时为 false。
     /// false 表示“未判定”，不能当成“非涨停”使用。
     pub limit_up_known: bool,
+    /// 回看窗口内存在公司行动；未复权指标跨除权日可能失真。
+    pub adjustment_gap: bool,
 }
 
 /// 量价形态视图（日线口径）：放量/缩量 + 涨停/滞涨/涨跌的组合。
@@ -204,7 +206,10 @@ pub fn build_card(
 ) -> Result<Card, String> {
     let code = code.trim();
     let bars = load_bars(conn, code, as_of, 120)?;
-    let tech = compute_tech(code, &bars);
+    let mut tech = compute_tech(code, &bars);
+    if let (Some(first), Some(last)) = (bars.first(), bars.last()) {
+        tech.adjustment_gap = has_corporate_action_between(conn, code, &first.date, &last.date);
+    }
     let volume_price = compute_volume_price(code, &bars);
 
     let mut plan = PlanView::default();
@@ -301,6 +306,9 @@ impl Card {
         } else if self.tech.limit_up {
             out.push_str("｜昨日涨停（不追高）");
         }
+        if self.tech.adjustment_gap {
+            out.push_str("｜除权窗口（指标未复权）");
+        }
         out.push('\n');
         out.push_str(&format!(
             "  指标: MACD {} 柱{}｜KDJ {}｜SKDJ {}｜RSI {}\n",
@@ -393,6 +401,30 @@ fn load_bars(
     limit: i64,
 ) -> Result<Vec<Bar>, String> {
     load_bars_at(conn, code, as_of, limit, true)
+}
+
+/// 回看窗口内是否有公司行动。只标记，不在这里计算复权因子。
+fn has_corporate_action_between(
+    conn: &mut SqliteConnection,
+    code: &str,
+    start: &str,
+    end: &str,
+) -> bool {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = BigInt)]
+        n: i64,
+    }
+    diesel::sql_query(
+        "SELECT COUNT(*) AS n FROM corporate_action \
+          WHERE code = ?1 AND COALESCE(ex_on, effective_on) BETWEEN ?2 AND ?3",
+    )
+    .bind::<Text, _>(code)
+    .bind::<Text, _>(start)
+    .bind::<Text, _>(end)
+    .get_result::<Row>(conn)
+    .map(|row| row.n > 0)
+    .unwrap_or(false)
 }
 
 /// `inclusive=false` 用于 09:25：只取 before 之前已收盘的日线，
@@ -742,6 +774,9 @@ fn tech_missing(tech: &TechView, bar_count: usize) -> Vec<String> {
     if tech.atr14.is_none() {
         missing.push("atr14_bars<15".to_owned());
     }
+    if tech.adjustment_gap {
+        missing.push("adjustment_gap".to_owned());
+    }
     missing
 }
 
@@ -1049,6 +1084,16 @@ mod tests {
         assert!(!vp.limit_up_known);
         assert_eq!(vp.tags, vec!["涨停判定缺失"]);
         assert!(!vp.tags.iter().any(|tag| tag.contains("缩量涨停")));
+    }
+
+    #[test]
+    fn adjustment_gap_is_reported_in_missing() {
+        let tech = TechView {
+            adjustment_gap: true,
+            ..Default::default()
+        };
+        let missing = tech_missing(&tech, 20);
+        assert!(missing.iter().any(|item| item == "adjustment_gap"));
     }
 
     #[test]
