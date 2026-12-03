@@ -577,7 +577,6 @@ fn prepare_fresh_subset(
                 stop,
                 invalidations: &[],
                 reasons: &reasons,
-                tech_note: None,
             },
         );
         // 6.3/6.9：HoldingPlan 决策证据包（只对已有活跃 ticket 的持仓）。

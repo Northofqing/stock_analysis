@@ -1618,9 +1618,6 @@ pub fn render_holding_plan(banner: &BannerCtx, params: HoldingPlanParams<'_>) ->
             out.push_str(&format!("\n· {inv}"));
         }
     }
-    if let Some(note) = params.tech_note {
-        out.push_str(&format!("\n{note}"));
-    }
     out.push_str(&format!(
         "\n理由: {}",
         params.reasons.join("; "),
@@ -1648,8 +1645,6 @@ pub struct HoldingPlanParams<'a> {
     pub stop: f64,
     pub invalidations: &'a [String],
     pub reasons: &'a [String],
-    /// 2026-11-15：只读技术退出参考（MA20/ATR）；不参与 intent/止损线。
-    pub tech_note: Option<&'a str>,
 }
 
 /// T-04 持仓紧急风险
@@ -19505,7 +19500,6 @@ pub fn build_test_template_catalog(
                 stop: 9.90,
                 invalidations: &invalidations,
                 reasons: &reasons,
-                tech_note: None,
             },
         ),
     );
@@ -22172,7 +22166,6 @@ mod tests {
                 stop: 11.95,
                 invalidations: &["跌破5日线且放量".to_string(), "板块热度转Fade".to_string()],
                 reasons: &["放量冲高回落".to_string(), "主力净流出0.8亿".to_string()],
-                tech_note: None,
             },
         );
         assert!(s.contains("[🟢 Normal | 仓位5成 | 盈亏事实未绑定 | 数据Full]"));
@@ -22186,34 +22179,6 @@ mod tests {
         assert!(s.contains("理由: 放量冲高回落; 主力净流出0.8亿"));
         assert!(s.ends_with("辅助建议, 非下单指令"));
         assert_no_actionable_reference_wording(&s);
-    }
-
-    #[test]
-    fn t03_holding_plan_renders_tech_note_readonly() {
-        let s = render_holding_plan(
-            &banner_normal(),
-            HoldingPlanParams {
-                name: "XX科技",
-                code: "TEST_CODE_000001",
-                hhmm: "10:00",
-                intent: Intent::Hold,
-                price: 11.20,
-                cost: 11.00,
-                avail: 1000,
-                reduce_zone: Some((11.22, 11.55)),
-                support: 10.45,
-                pressure: 12.10,
-                stop: 10.12,
-                invalidations: &[],
-                reasons: &["浮盈 1.8%, 持有观望区间".to_string()],
-                tech_note: Some(
-                    "技术退出参考（只读，日线11-13）：MA20 11.11（现价+0.8%，上方）｜ATR14 0.30（1.5× 0.45）",
-                ),
-            },
-        );
-        assert!(s.contains("技术退出参考（只读，日线11-13）：MA20 11.11"));
-        // 只读参考不能变成卖出指令：模板仍保留原有免责声明。
-        assert!(s.contains("非下单指令"));
     }
 
     #[test]
@@ -22234,7 +22199,6 @@ mod tests {
                 stop: 9.4,
                 invalidations: &[],
                 reasons: &["暂无催化".to_string()],
-                tech_note: None,
             },
         );
         assert!(!s.contains("减仓观察区"));
@@ -27492,7 +27456,6 @@ mod tests {
                 stop: 11.95,
                 invalidations: &["跌破5日线且放量".to_string(), "板块热度转Fade".to_string()],
                 reasons: &["放量冲高回落".to_string(), "主力净流出0.8亿".to_string()],
-                tech_note: None,
             },
         );
         // 验证 5 个关键字段精确出现
