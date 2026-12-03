@@ -11,7 +11,8 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 > `7fcda445fdaeeab5bb6a61d81118ff81f8fd6b56837560eb24446643b1f6e9a3`，
 > 绑定 root 为 `/Users/zhangzhen/.local/share/stock-analysis-runtime`；
 > 但当前是手工进程 PID `19212`，LaunchAgent 尚未加载，自动重启未恢复。
-> 仓库指标口径 HEAD 为 `9c246a13f`；严格版已移除持仓摘要的 MA20/ATR 技术参考。
+> 仓库指标口径 HEAD 为 `cc7de57ee`；严格版已移除持仓摘要的 MA20/ATR 技术参考，
+> 并封死 `HoldingPlanParams.tech_note` 注入口（输出无变化，生产 binary 仍是上述 `7fcda...`）。
 > 「只展示量价描述」「量比(含当日)」「RSI≥25 守门」、P1 的 `pct_chg` 未知状态、
 > `external_bars_import` 保留 `pct_chg`、`ticket_regime`/`ticket_card`/`buy_zone`
 > 优先用精确涨停价、`ticket_card` 和 `buy_zone` 的 `adjustment_gap` 标记
