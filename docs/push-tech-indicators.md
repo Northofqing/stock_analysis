@@ -7,15 +7,15 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 
 F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中异动告警也一并只展示量价描述；全量 MACD/KDJ/SKDJ/RSI/5日量比只保留在技术卡/分析层。
 
-> **部署状态（2026-12-03 13:33 CST，已核对）**：运行根 binary 为
-> `ea09b834ff6dfe094ac587a22f2696ee51152b6f272ee9c995bb3398e2261296`，
+> **部署状态（2026-12-03 15:05 CST，已核对）**：运行根 binary 为
+> `7fcda445fdaeeab5bb6a61d81118ff81f8fd6b56837560eb24446643b1f6e9a3`，
 > 绑定 root 为 `/Users/zhangzhen/.local/share/stock-analysis-runtime`；
-> 但当前是手工进程 PID `99574`，LaunchAgent 尚未加载，自动重启未恢复。
-> 仓库指标口径 HEAD 为 `c8c96ad2d`；「只展示量价描述」「量比(含当日)」
-> 「RSI≥25 守门」、P1 的 `pct_chg` 未知状态、`external_bars_import` 保留
-> `pct_chg`、`ticket_regime`/`ticket_card`/`buy_zone` 优先用精确涨停价、
-> `ticket_card` 和 `buy_zone` 的 `adjustment_gap` 标记已进入这个 binary；
-> golden 回归已入库（`tests/indicator_caliber_golden.rs`），不属于运行 binary。
+> 但当前是手工进程 PID `19212`，LaunchAgent 尚未加载，自动重启未恢复。
+> 仓库指标口径 HEAD 为 `9c246a13f`；严格版已移除持仓摘要的 MA20/ATR 技术参考。
+> 「只展示量价描述」「量比(含当日)」「RSI≥25 守门」、P1 的 `pct_chg` 未知状态、
+> `external_bars_import` 保留 `pct_chg`、`ticket_regime`/`ticket_card`/`buy_zone`
+> 优先用精确涨停价、`ticket_card` 和 `buy_zone` 的 `adjustment_gap` 标记
+> 均已进入这个 binary；golden 回归已入库，不属于运行 binary。
 > activation/selection-v2 仍未重发。
 
 ## 1. 数据口径
