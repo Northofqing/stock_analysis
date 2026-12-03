@@ -14,7 +14,8 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 > 仓库指标口径 HEAD 为 `8d84a3af6`；「只展示量价描述」「量比(含当日)」
 > 「RSI≥25 守门」、P1 的 `pct_chg` 未知状态、`external_bars_import` 保留
 > `pct_chg`、`ticket_regime` 和 `ticket_card` 优先用精确涨停价、
-> `ticket_card` 的 `adjustment_gap` 标记、golden 回归均已进入这个 binary。
+> `ticket_card` 的 `adjustment_gap` 标记已进入这个 binary；
+> golden 回归已入库（`tests/indicator_caliber_golden.rs`），不属于运行 binary。
 > activation/selection-v2 仍未重发。
 
 ## 1. 数据口径
