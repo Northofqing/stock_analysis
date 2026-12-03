@@ -72,7 +72,7 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 
 涨停阈值按板块分档，来自 `ticket_regime::limit_up_pct(code)`，不是统一 10%。
 
-ST 票的 5% 涨停：`ticket_regime` 和 `ticket_card` 现在都优先用 `trading_fact_snapshot.limit_up`（交易所/元数据精确涨停价），有该日 facts 时可识别 ST 5%，即使 `pct_chg` 缺失也能判。但 facts 缺失的日期仍回退到 29.5/19.5/9.85 三档；`limit_up_pct(code)` 本身仍无法从代码判断 ST，因此 facts 缺失时 ST 的“昨日涨停（不追高）”和缩量/放量涨停标签仍可能失效。
+ST 票的 5% 涨停：`ticket_regime`、`ticket_card` 和 `buy_zone` 现在都优先用 `trading_fact_snapshot.limit_up`（交易所/元数据精确涨停价），有该日 facts 时可识别 ST 5%，即使 `pct_chg` 缺失也能判。但 facts 缺失的日期仍回退到 29.5/19.5/9.85 三档；`limit_up_pct(code)` 本身仍无法从代码判断 ST，因此 facts 缺失时 ST 的“昨日涨停（不追高）”、连板超买门和缩量/放量涨停标签仍可能失效。
 
 ## 4. 容易误读的点
 

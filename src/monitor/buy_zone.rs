@@ -48,6 +48,21 @@ fn limit_up_threshold(code: &str) -> f64 {
     crate::monitor::ticket_regime::limit_up_pct(code)
 }
 
+/// 单根日线是否涨停：精确涨停价优先，缺失才用 pct + 板分阈值。
+fn bar_is_limit_up(
+    close: Option<f64>,
+    pct_chg: Option<f64>,
+    limit_up_price: Option<f64>,
+    threshold: f64,
+) -> bool {
+    match limit_up_price.filter(|value| *value > 0.0) {
+        Some(limit_up) => close
+            .map(|close| close >= limit_up - 0.005)
+            .unwrap_or(false),
+        None => pct_chg.map(|value| value >= threshold).unwrap_or(false),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trend {
     Bullish,
@@ -210,12 +225,18 @@ pub fn compute_with_options(
         volume_ratio: Option<f64>,
         #[diesel(sql_type = Nullable<Double>)]
         pct_chg: Option<f64>,
+        #[diesel(sql_type = Nullable<Double>)]
+        limit_up_price: Option<f64>,
     }
 
     let bars: Vec<BarRow> = diesel::sql_query(
-        "SELECT date, close, high, low, ma5, ma10, ma20, volume_ratio, pct_chg \
-         FROM stock_daily WHERE code = ? AND date <= ? \
-         ORDER BY date DESC LIMIT ?",
+        "SELECT d.date, d.close, d.high, d.low, d.ma5, d.ma10, d.ma20, d.volume_ratio, \
+                d.pct_chg, f.limit_up AS limit_up_price \
+           FROM stock_daily d \
+           LEFT JOIN trading_fact_snapshot f \
+             ON f.code = d.code AND f.trade_date = d.date \
+          WHERE d.code = ? AND d.date <= ? \
+          ORDER BY d.date DESC LIMIT ?",
     )
     .bind::<Text, _>(code)
     .bind::<Text, _>(as_of)
@@ -269,14 +290,13 @@ pub fn compute_with_options(
     let trend = classify(latest.ma5, latest.ma10, latest.ma20);
 
     // ---- 三道超买门（2026-10-17 由 601811 三连板暴露）----
-    // 连板：从最新往前数连续 pct_chg >= 阈值的天数
+    // 连板：从最新往前数连续涨停。优先用该日精确涨停价（覆盖 ST 5%），
+    // 没有该日 facts 才回退到 pct_chg + 板分阈值。
     let limit_up_gate = limit_up_threshold(code);
     let limit_up_streak = bars
         .iter()
         .take_while(|row| {
-            row.pct_chg
-                .map(|value| value >= limit_up_gate)
-                .unwrap_or(false)
+            bar_is_limit_up(row.close, row.pct_chg, row.limit_up_price, limit_up_gate)
         })
         .count();
     // 近 5 个交易日涨幅（bars[0] 为最新，bars[5] 为 5 个交易日前）
@@ -507,5 +527,15 @@ mod tests {
     fn round2_keeps_two_decimals() {
         assert_eq!(round2(10.185), 10.19);
         assert_eq!(round2(10.184), 10.18);
+    }
+
+    #[test]
+    fn exact_limit_up_price_overrides_pct_fallback() {
+        // ST 5% 只有精确价能识别；没有精确价时不能靠 9.85 阈值猜。
+        assert!(bar_is_limit_up(Some(10.50), Some(5.0), Some(10.50), 9.85));
+        assert!(!bar_is_limit_up(Some(10.50), Some(5.0), None, 9.85));
+        // 有精确价时以精确价为准，即使 pct 看起来够 10cm。
+        assert!(!bar_is_limit_up(Some(10.50), Some(10.0), Some(10.80), 9.85));
+        assert!(bar_is_limit_up(Some(10.80), Some(10.0), Some(10.80), 9.85));
     }
 }
