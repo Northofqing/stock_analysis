@@ -44,15 +44,15 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 | RSI | 6/12/24 周期 | `RSI6/RSI12/RSI24` 三个数 | 否 |
 | 形态 / 量价 | 最后一根日线的量价标签，见下表 | 如 `放量上涨`、`缩量涨停` | 否 |
 | 5日量比 | 最后一根日线量 / 前 5 个交易日均量 | 量能倍数 | 否 |
-| MA20 | 20 日均线；仅持仓技术退出参考 | 现价在上方/下方 | 否 |
-| ATR14 | 14 日真实波幅；仅持仓技术退出参考 | `ATR14` 与 `1.5×ATR` | 否 |
+| MA20 | 20 日均线；仅技术卡/分析层 | 现价在上方/下方（技术卡） | 否 |
+| ATR14 | 14 日真实波幅；仅技术卡/分析层 | `ATR14` 与 `1×/2×ATR`（技术卡） | 否 |
 | 振幅 | `(high−low)/前收×100`；仅 ticket card 渲染 | 日振幅 | 否 |
 
 补充：
 
 - `MACD 金叉/死叉` 是最近 3 根日线内的交叉，不是“今天刚交叉”的保证。
 - `KDJ/RSI/SKDJ` 只给原始数值，推送没有定义超买/超卖阈值，也没有用它们做触发。
-- `MA20/ATR14` 只在持仓技术退出参考里出现，不在盘前热点/09:25 的日线摘要里。
+- `MA20/ATR14` 不进入任何主推送；只在技术卡/分析层出现，盘前热点/09:25/持仓摘要都不展示。
 - `竞价量比` 不是 `5日量比`；两者不要混用。
 
 ## 3. 量价标签定义
@@ -86,7 +86,7 @@ ST 票的 5% 涨停：`ticket_regime`、`ticket_card` 和 `buy_zone` 现在都�
   - 展示层已把前者标成 `量比(含当日)`；两者不能直接相等比较。
 - ST 票 5% 涨停只在 `trading_fact_snapshot.limit_up` 有当日记录时可识别；facts 缺失时 `昨日涨停（不追高）` 和涨停标签对 ST 仍可能失效。
 - 量价背离（新高缩量）是按最近 3 日均量对比此前 10 日均量判断；它可能与 `放量上涨` 同时存在，因为当日量高、但 3 日均量仍低。看到两者并存时，以“近 3 日缩量”解释背离，不要误读成互相矛盾。
-- `ATR14` 是 `SMA(TR,14)`，不是 Wilder/RMA；ticket card 给 1×/2× 参考位，持仓摘要给 1.5× 参考位。
+- `ATR14` 是 `SMA(TR,14)`，不是 Wilder/RMA；技术卡给 1×/2× 参考位，持仓摘要不再展示技术指标。
 - 标签来自日线，盘前看到的是**前一交易日**的量价，不是今天早盘实时量。
 - 代码注释明确写“阈值是定性观察口径，不是买卖信号；后续要用触发后收益校准”
   （`ticket_card.rs:596`）。
@@ -105,7 +105,7 @@ ST 票的 5% 涨停：`ticket_regime`、`ticket_card` 和 `buy_zone` 现在都�
 - 主推送量价描述：`daily_description_before` / `volume_description`
 - 盘前热点展示：`src/bin/monitor/push_templates.rs` 的 `render_bound_preopen_news_hot`
 - 竞价参考展示：`src/monitor/ticket_auction_price.rs` 的 `render_auction_*`
-- 持仓 MA20/ATR14：`src/monitor/ticket_card.rs` 的 `holding_tech_note`
+- 技术卡 MA20/ATR14：`src/monitor/ticket_card.rs` 的 `holding_tech_note`（分析层；主推送不调用）
 - 振幅：`src/monitor/ticket_card.rs` 的 `Card::render`
 
 ## 6. VOL / 指标实现状态（2026-12-01）
@@ -135,7 +135,7 @@ ST 票的 5% 涨停：`ticket_regime`、`ticket_card` 和 `buy_zone` 现在都�
 - 不能用当天收盘成交量回填当天入场，否则是未来函数；日线量比只能作为入场前已知的背景。
 - 指标窗口是最近 120 根日线；EMA 以窗口首值播种，数值与全历史客户端可能有微差。
 - RSI24 需要至少 25 根；20–24 根时 `compute_tech` 不输出 RSI，并记录 `rsi24_bars<25`。
-- ATR14 是 `SMA(TR,14)`；ticket card 用 1×/2×，持仓摘要用 1.5×。
+- ATR14 是 `SMA(TR,14)`；技术卡用 1×/2×，持仓摘要不再展示技术指标。
 - `stock_daily.volume_ratio` 含当日；`ticket_card` 的 5日量比不含当日，两者不是同一个数。
 - `pct_chg` 缺失时，涨停状态是**未知**：`TechView.limit_up_known=false`，`compute_volume_price` 输出 `涨停判定缺失`，不输出缩量/放量涨停标签，不触发“昨日涨停（不追高）”护栏；不能把 `limit_up=false` 当成“非涨停”。
 

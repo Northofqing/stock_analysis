@@ -1044,17 +1044,17 @@ mod tests {
             position: PositionContext::NoPosition,
             risk_note: None,
             auction_volume_ratio: Some(1.32),
-            tech_note: Some(
-                "竞价量比 1.32｜日线(11-13)：MACD 金叉 柱0.05｜KDJ 70/60/90｜SKDJ 40/35/45｜RSI 62/55/48｜量价 放量上涨｜5日量比 2.50".to_string(),
-            ),
+            tech_note: Some("竞价量比 1.32｜量价 放量上涨".to_string()),
             plan_note: Some(
                 "提案：区间 10.25~10.85｜突破 10.85｜放弃 9.21｜竞价低于下沿（等待）".to_string(),
             ),
         };
         let text = line.render_as(OutputKind::ReferencePrice);
         assert!(text.contains("竞价量比 1.32"));
-        assert!(text.contains("日线(11-13)"));
         assert!(text.contains("量价 放量上涨"));
+        assert!(!text.contains("MACD"));
+        assert!(!text.contains("KDJ"));
+        assert!(!text.contains("RSI"));
         assert!(text.contains("提案：区间 10.25~10.85"));
         assert!(text.contains("竞价低于下沿"));
         assert!(!text.contains("建议买入"));
@@ -1072,7 +1072,7 @@ mod tests {
                 auction_pct: 0.51,
                 position_note: "持仓：无".to_string(),
                 auction_volume_ratio: Some(1.1),
-                tech_note: Some("日线(11-13)：MACD 金叉".to_string()),
+                tech_note: Some("量价 放量上涨".to_string()),
                 plan_note: Some("提案：区间 10.25~10.85".to_string()),
             }],
             ..Default::default()
@@ -1082,7 +1082,8 @@ mod tests {
             .expect("trend-only report");
         assert!(text.contains("趋势复核（只读）"));
         assert!(text.contains("只读复核，不自动买入"));
-        assert!(text.contains("日线(11-13)"));
+        assert!(text.contains("量价 放量上涨"));
+        assert!(!text.contains("MACD"));
         assert!(!text.contains("→ 竞价参考价"));
         assert!(!text.contains("→ 买价"));
         assert!(text.contains("T+1 不可卖"));

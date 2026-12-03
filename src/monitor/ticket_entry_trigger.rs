@@ -1436,9 +1436,10 @@ mod tests {
         // 6.10：触发不是成交，正文必须带参考语义。
         assert!(text.contains("未核验成交，非自动买入"));
 
-        // 7.3：日线指标只读追加，不改变触发判定。
-        let with_note = hit.render_with(Some("日线(11-13)：MACD 金叉 柱0.12"));
-        assert!(with_note.contains("\n  指标: 日线(11-13)：MACD 金叉 柱0.12"));
+        // 7.3：日线只读追加，只允许量价描述，不改变触发判定。
+        let with_note = hit.render_with(Some("量价 放量上涨"));
+        assert!(with_note.contains("\n  指标: 量价 放量上涨"));
+        assert!(!with_note.contains("MACD"));
         assert!(with_note.contains("未核验成交，非自动买入"));
         assert!(!hit.render_with(None).contains("指标:"));
 
