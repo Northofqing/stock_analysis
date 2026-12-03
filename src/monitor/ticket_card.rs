@@ -16,6 +16,7 @@ use diesel::{OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection};
 use crate::database::{ticket_lifecycle, DatabaseManager};
 use crate::indicators::{calc_kdj, calc_macd, calc_rsi, calc_skdj, detect_cross};
 use crate::monitor::buy_zone;
+use crate::monitor::corporate_action_guard;
 use crate::monitor::ticket_decision::DecisionContext;
 use crate::monitor::ticket_regime;
 
@@ -208,7 +209,12 @@ pub fn build_card(
     let bars = load_bars(conn, code, as_of, 120)?;
     let mut tech = compute_tech(code, &bars);
     if let (Some(first), Some(last)) = (bars.first(), bars.last()) {
-        tech.adjustment_gap = has_corporate_action_between(conn, code, &first.date, &last.date);
+        tech.adjustment_gap = corporate_action_guard::has_corporate_action_between(
+            conn,
+            code,
+            &first.date,
+            &last.date,
+        );
     }
     let volume_price = compute_volume_price(code, &bars);
 
@@ -401,30 +407,6 @@ fn load_bars(
     limit: i64,
 ) -> Result<Vec<Bar>, String> {
     load_bars_at(conn, code, as_of, limit, true)
-}
-
-/// 回看窗口内是否有公司行动。只标记，不在这里计算复权因子。
-fn has_corporate_action_between(
-    conn: &mut SqliteConnection,
-    code: &str,
-    start: &str,
-    end: &str,
-) -> bool {
-    #[derive(QueryableByName)]
-    struct Row {
-        #[diesel(sql_type = BigInt)]
-        n: i64,
-    }
-    diesel::sql_query(
-        "SELECT COUNT(*) AS n FROM corporate_action \
-          WHERE code = ?1 AND COALESCE(ex_on, effective_on) BETWEEN ?2 AND ?3",
-    )
-    .bind::<Text, _>(code)
-    .bind::<Text, _>(start)
-    .bind::<Text, _>(end)
-    .get_result::<Row>(conn)
-    .map(|row| row.n > 0)
-    .unwrap_or(false)
 }
 
 /// `inclusive=false` 用于 09:25：只取 before 之前已收盘的日线，

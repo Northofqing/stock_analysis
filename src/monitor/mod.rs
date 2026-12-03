@@ -28,6 +28,7 @@ pub mod board_ranking_snapshot; // 2026-10-18: 板块榜每日落库 (f3 涨幅 
 pub mod board_rotation_signal; // P5 板块轮动: 主线/接力/退潮 (2026-10-19)
 pub mod buy_zone; // 2026-10-17: P2 可买价 (按票: 位置/买点区间/放弃价)
 pub mod buy_zone_dispatch; // 2026-10-18: 盘后可买价推送 (16:00 明日计划)
+pub(crate) mod corporate_action_guard; // 2026-12-03: 公司行动窗口标记（不做复权）
 pub mod chain_ai; // 2026-10-18: AI 产业链候选 (推断, 不参与决策)
 pub mod checklist;
 pub mod code_review; // 2026-10-18: 票级复盘 (paper_trades 聚合, 不推测原因)

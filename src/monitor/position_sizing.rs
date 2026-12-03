@@ -277,6 +277,7 @@ mod tests {
             trigger: String::new(),
             at_support: false,
             overheated: false,
+            adjustment_gap: false,
         }
     }
 

@@ -31,6 +31,8 @@
 use diesel::prelude::*;
 use diesel::sql_types::{Double, Nullable, Text};
 
+use crate::monitor::corporate_action_guard;
+
 const LOOKBACK_DAYS: i64 = 30;
 const SUPPORT_WINDOW: usize = 20;
 
@@ -106,6 +108,8 @@ pub struct BuyZone {
     pub at_support: bool,
     /// 是否因为超买/异动（连板 / 近5日涨幅 / 偏离 ma5）而不给买点
     pub overheated: bool,
+    /// 回看窗口内存在公司行动；未复权 MA/ATR 可能失真。
+    pub adjustment_gap: bool,
 }
 
 fn classify(ma5: Option<f64>, ma10: Option<f64>, ma20: Option<f64>) -> Trend {
@@ -429,6 +433,16 @@ pub fn compute_with_options(
         }
     }
 
+    let adjustment_gap = match (bars.first(), bars.last()) {
+        (Some(latest), Some(oldest)) => corporate_action_guard::has_corporate_action_between(
+            conn,
+            code,
+            &oldest.date,
+            &latest.date,
+        ),
+        _ => false,
+    };
+
     Ok(Some(BuyZone {
         code: code.to_string(),
         name: resolve_name(conn, code),
@@ -451,6 +465,7 @@ pub fn compute_with_options(
         trigger,
         at_support,
         overheated: overheat.is_some(),
+        adjustment_gap,
     }))
 }
 
@@ -488,6 +503,9 @@ impl BuyZone {
             None => "量比(含当日)未知".to_string(),
         };
         lines.push(format!("  参考：{band_text} · {volume_text}"));
+        if self.adjustment_gap {
+            lines.push("  除权窗口：指标未复权，MA/买点仅作参考".to_string());
+        }
 
         match (self.entry_low, self.entry_high) {
             (Some(low), Some(high)) => lines.push(format!("  买点：{low}-{high}")),
