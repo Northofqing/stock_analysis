@@ -463,3 +463,26 @@ Phase 4  生产：有显著证据后再启用
 - 不改推送模板；
 - 不改生产配置；
 - 不把验证脚本接进 monitor 主循环。
+
+## 11. 实际推送口径审计（2026-12-04 起）
+
+只审计实际投递正文，不用源码推断替代线上结果。
+
+脚本：
+
+```bash
+python3 scripts/audit_push_tech_caliber.py --date YYYY-MM-DD
+python3 scripts/audit_push_tech_caliber.py --date YYYY-MM-DD --json
+python3 scripts/audit_push_tech_caliber.py --date YYYY-MM-DD --fail-on-violation
+```
+
+- 读取运行根 `data/push_log/<date>/*_audit_pending.json` 的 `rendered_content`，以及同目录原始 `*.md` 正文。
+- 六类范围：`PreopenNewsHot`、`AuctionVolume`、`HoldingPlan`、`TomorrowWatch`、`EntryTrigger`、`AnomalyAlert`；raw markdown 通过标题识别 `竞价参考价`、`明日观察池`、`突破确认`、`定向监控`。
+- 越界项只匹配数值型/技术字段：`MACD`、`KDJ`、`SKDJ`、`RSI`、`MA5/MA10/MA20`、`ATR14`、`5日量比`、`技术参考`。
+- `--fail-on-violation` 发现越界返回 exit 1，可接 CI 或盘后巡检；脚本不修改任何数据，也不接入 monitor 主循环。
+
+基线：
+
+- 2026-12-03（严格版上线前）：脚本检出 6 条 `HoldingPlan` 含 `MA20/ATR14`，证明检测器能抓到真实越界。
+- 2026-12-04（严格版上线后）：152 条记录、86 条主推送、0 条越界；持仓建议已无 `技术退出参考` 行。
+- 该脚本只证明“正文没有数值型技术指标”，不证明量价/指标本身数值正确；数值真值仍按 §10 单独验证。
