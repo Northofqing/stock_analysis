@@ -389,7 +389,7 @@ impl AuctionPriceReport {
         }
         if self.emotion > 0 {
             out.push_str(&format!(
-                "情绪型 {} 只（趋势型走 ma 回踩，见明日计划）\n",
+                "情绪型 {} 只（趋势型按明日计划执行）\n",
                 self.emotion
             ));
         }
@@ -398,7 +398,7 @@ impl AuctionPriceReport {
         }
         if !self.trend_lines.is_empty() {
             out.push_str(&format!(
-                "\n趋势型 {} 只（只读复核，不自动买入；仍按明日计划 ma 回踩）\n",
+                "\n趋势型 {} 只（只读复核，不自动买入；按明日计划执行）\n",
                 self.trend_lines.len()
             ));
             for line in &self.trend_lines {
@@ -1062,6 +1062,19 @@ mod tests {
     }
 
     #[test]
+    fn emotion_header_has_no_ma_phrase() {
+        let report = AuctionPriceReport {
+            emotion: 1,
+            ..Default::default()
+        };
+        let text = report
+            .render_with("2026-12-07", true)
+            .expect("emotion header");
+        assert!(text.contains("趋势型按明日计划执行"));
+        assert!(!text.contains("ma 回踩"));
+    }
+
+    #[test]
     fn trend_only_report_is_readonly_and_has_no_buy_price() {
         let report = AuctionPriceReport {
             trend: 1,
@@ -1082,6 +1095,7 @@ mod tests {
             .expect("trend-only report");
         assert!(text.contains("趋势复核（只读）"));
         assert!(text.contains("只读复核，不自动买入"));
+        assert!(!text.contains("ma 回踩"));
         assert!(text.contains("量价 放量上涨"));
         assert!(!text.contains("MACD"));
         assert!(!text.contains("→ 竞价参考价"));
