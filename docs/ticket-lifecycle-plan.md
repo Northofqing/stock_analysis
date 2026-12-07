@@ -19,6 +19,8 @@
 - 2026-11-25：三视角审计复核后的决策落盘（D1–D12 + 虚拟全仓 D+C + 3 天止血/周六 schema），见文末「2026-11-25 审计后决策与虚拟全仓影子」。
 - 2026-11-26：R:R 回测（478 决策 × 3 入场 × 5 退出）→ 固定目标/纯持有全负，trail 3% 有 4 个正桶；D5 分轨改判为“退出 + 选股收窄”方案，见文末「2026-11-26 R:R 回测与可行方案」。
 - 2026-11-29：按第一性原理重审“证据→决策→订单→成交→持仓→盈亏→归因”闭环；同日完成 Q1–Q11：real 对账、paper-first、context_json、最小 order、不建 position_lot；Q7 20 笔校准作为 D1 例外；Q8 主终点改 lot 净 P&L；Q9 冻结以候选策略为前提；Q10 Kill criteria 写死数字；Q11 合并为单一最终版，旧三版降为附录。只改文档，不改生产行为。
+- 2026-12-06：Phase 1 实施更正——`paper_trades` 属于 PaperLedgerV1 冻结源目录，不能加 `decision_id` 列（会让 `paper_snapshot_activation` 的源目录精确校验失败）。回链改为独立 `paper_trade_decision(plan_id, decision_id)` 侧表；生产已 repair，源目录与迁移前 27/27 对象一致。详见 `docs/research/ticket-go-live-20261204.md`。
+- 2026-12-07：Phase 2 数据层推进——`decision_outcome` 增加 `observed_fill_price`/`modeled_slippage`/`cost_model_version`；新增 `record_paper_exit`（exit_leg=2、幂等、校验未成交原因）。生产 DDL 等收盘后执行；`paper_sell` 的 lot→decision 身份未补，卖出调用方仍不写真实 exit leg（不按 code+日期猜）。
 
 ## 调整记录
 
@@ -6742,6 +6744,22 @@ Kill criteria：
 - 今天 paper 0 成交，不能计算“当日 paper 胜率”；`paper_performance_snapshot`
   最后更新 2026-09-27，已停更，不能当当前值。
 - 真实账户是历史遗留仓位，不是策略胜率。
+
+### 7. 2026-12-07 复核更新
+
+`research.sqlite3` 的 `ticket_outcome_eval` 在 2026-12-06 22:00 已重新评估到 437 条成熟样本，覆盖 2026-10-28~11-27、23 个 day-block：
+
+- 成熟 437；盈利 281；胜率 **64.3%**
+- 平均盈利 **+6.546%**；平均亏损 **-4.845%**；期望 **+2.48%/笔**（cost 0.084%）
+- 退出分布：trail 307 笔、胜率 75.6%、均值 +3.84%；time 91 笔、53.8%、+2.61%；stop 39 笔、0%、-8.52%
+- 来源：news_catalyst 74.9%、board_rotation 55.6%、board_rotation_pm 57.0%、p01_preopen 65.0%
+
+这组数字只覆盖 12-01 之后的追加成熟样本，**不是 confirmatory**：
+
+- 仍是日线近似回测，不是 paper/real 成交；没有盘口队列和滑点
+- 11-23~11-27 的强样本贡献很大，23 个 day-block 高度相关
+- 12-01 的 178 笔/51.69% 是更早 cutoff 的快照；两组不能混用
+- 需要 forward paper 或未触碰 holdout 才能升级为可交易结论
 
 ## 附录：已撤销草案（历史记录，不生效）
 
