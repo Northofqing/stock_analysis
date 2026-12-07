@@ -1,0 +1,16 @@
+{
+  "source": "https://www.doubao.com/thread/xDjsrJ5Ye6B0qCbRX",
+  "symbol": "002131",
+  "date": "2026-12-07",
+  "note": "12-07 盘中线程自述数据；12-04 开头快照没有放入本 tape",
+  "tape": [
+    {"ts": "09:43", "price": 4.31, "vwap": 4.37, "day_low": 4.30, "day_high": 4.48, "note": "gap down，周 MA20 4.39 下方"},
+    {"ts": "09:44", "price": 4.28, "vwap": 4.38, "day_low": 4.25, "day_high": 4.48, "note": "新低 4.25 首次出现"},
+    {"ts": "09:49", "price": 4.33, "vwap": 4.37, "day_low": 4.25, "day_high": 4.48, "note": "弱反抽，仍在均价下方"},
+    {"ts": "09:56", "price": 4.44, "vwap": 4.37, "day_low": 4.25, "day_high": 4.48, "note": "站上均价，修复尝试"},
+    {"ts": "10:03", "price": 4.39, "vwap": 4.38, "day_low": 4.25, "day_high": 4.48, "note": "仍在均价上方，但修复减速"},
+    {"ts": "10:33", "price": 4.34, "vwap": 4.38, "day_low": 4.25, "day_high": 4.48, "note": "跌回均价下方"},
+    {"ts": "10:57", "price": 4.31, "vwap": 4.37, "day_low": 4.25, "day_high": 4.48, "note": "再次逼近低点"},
+    {"ts": "11:27", "price": 4.30, "vwap": 4.37, "day_low": 4.25, "day_high": 4.48, "note": "低点上方弱稳"}
+  ]
+}
