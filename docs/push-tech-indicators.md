@@ -12,6 +12,8 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 > PID `9220`，来源提交 `f9fdf3ee9`；此前 `a9493...`/PID `40976` 已停止。
 > 绑定 root 仍为 `/Users/zhangzhen/.local/share/stock-analysis-runtime`；
 > LaunchAgent 尚未加载，仍是手工进程，自动重启未恢复。
+> 未加载原因已确认：当前 Hermes 会话执行 `launchctl bootstrap` 会被网关安全策略拦截，
+> 不是 plist/disabled 问题；需要在独立终端执行授权维护。
 > 仓库指标口径 HEAD 为 `f9fdf3ee9`；严格版已移除持仓摘要的 MA20/ATR 技术参考，
 > 并移除竞价正文的 `ma 回踩` 文案。
 > 「只展示量价描述」「量比(含当日)」「RSI≥25 守门」、P1 的 `pct_chg` 未知状态、
