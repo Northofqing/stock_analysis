@@ -7,13 +7,13 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 
 F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中异动告警也一并只展示量价描述；全量 MACD/KDJ/SKDJ/RSI/5日量比只保留在技术卡/分析层。
 
-> **部署状态（2026-12-06 09:18 CST 复查）**：当前运行根 binary 为
-> `79ae7a8c681a6524cf8dd47607c5fcab14ba2bdebc30f17a0ea56a8d142e4eec`，
-> PID `12347`，启动于 2026-12-05 00:21；此前 12-03 18:06 记录的
-> `9a92103...` / PID `45849` 已不在运行。当前 binary 对应的来源 commit 尚未核实。
+> **部署状态（2026-12-07 14:55 CST 复查）**：当前运行根 binary 为
+> `a9493f081bce751bb8960f5880cfb1491807fecca2f5b3d33d93cf70fbb09ba5`，
+> PID `40976`，启动于 2026-12-06 19:26；此前记录的 `79ae...`/PID `12347`
+> 和 `9a92103...`/PID `45849` 均不在运行。当前 binary 对应来源 commit 尚未核实。
 > 绑定 root 仍为 `/Users/zhangzhen/.local/share/stock-analysis-runtime`；
 > LaunchAgent 尚未加载，仍是手工进程，自动重启未恢复。
-> 仓库指标口径 HEAD 为 `73b7fe7b3`；严格版已移除持仓摘要的 MA20/ATR 技术参考，
+> 仓库指标口径 HEAD 为 `f994d7fb9`；严格版已移除持仓摘要的 MA20/ATR 技术参考，
 > 并封死 `HoldingPlanParams.tech_note` 注入口（输出无变化）。
 > 「只展示量价描述」「量比(含当日)」「RSI≥25 守门」、P1 的 `pct_chg` 未知状态、
 > `external_bars_import` 保留 `pct_chg`、`ticket_regime`/`ticket_card`/`buy_zone`
