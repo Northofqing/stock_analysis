@@ -1497,13 +1497,25 @@ fn render_data_mode_focus(params: &DataModeTextParams<'_>) -> String {
 }
 
 fn render_data_mode_body(params: &DataModeTextParams<'_>, account_status: Option<&str>) -> String {
-    let mut out = format!(
-        "📡 数据状态变更（{}）\n{} → {}\n受影响: {}\n输出限制:",
-        params.hhmm,
-        params.old.map(DataMode::label).unwrap_or("未建立"),
-        params.new.label(),
-        params.missing_items,
-    );
+    // 2026-12-08：模式无变化（BR-135 缺项指纹变化触发）不应谎称「状态变更 prev→new」，
+    // 改「数据状态持续（缺项更新）」诚实表达；模式真切换才用「变更」。
+    let unchanged = params.old.map(DataMode::label) == Some(params.new.label());
+    let mut out = if unchanged {
+        format!(
+            "📡 数据状态持续（{}）\n{}（模式无变化，缺项更新）\n受影响: {}\n输出限制:",
+            params.hhmm,
+            params.new.label(),
+            params.missing_items,
+        )
+    } else {
+        format!(
+            "📡 数据状态变更（{}）\n{} → {}\n受影响: {}\n输出限制:",
+            params.hhmm,
+            params.old.map(DataMode::label).unwrap_or("未建立"),
+            params.new.label(),
+            params.missing_items,
+        )
+    };
     append_data_mode_restrictions(&mut out, params.restrictions);
     if let Some(account_status) = account_status {
         out.push_str(&format!("\n账户状态: {}", account_status));
@@ -28309,6 +28321,33 @@ mod tests {
             ),
             DataModeNotificationPlan::EstablishSilently
         );
+    }
+
+    #[test]
+    fn unchanged_data_mode_renders_persistent_not_transition() {
+        // 2026-12-08 审计回归：模式无变化（BR-135 缺项更新触发）不应谎称「状态变更 prev→new」。
+        let same = render_data_mode(
+            "00:18",
+            Some(DataMode::Unsafe),
+            DataMode::Unsafe,
+            "Quote/MoneyFlow/News/OrderBook",
+            &[],
+            None,
+        );
+        assert!(same.contains("数据状态持续"), "应标持续: {same}");
+        assert!(same.contains("模式无变化"), "应明示模式无变化: {same}");
+        assert!(!same.contains("数据状态变更"), "不应谎称变更: {same}");
+        assert!(!same.contains("Unsafe → Unsafe"), "不应有 prev→new 箭头: {same}");
+        // 模式真切换仍用「变更」。
+        let changed = render_data_mode(
+            "09:00",
+            Some(DataMode::Full),
+            DataMode::Degraded,
+            "OrderBook",
+            &[],
+            None,
+        );
+        assert!(changed.contains("数据状态变更"), "真切换应标变更: {changed}");
     }
 
     #[tokio::test]

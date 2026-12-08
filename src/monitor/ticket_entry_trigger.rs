@@ -194,50 +194,38 @@ impl TriggerHit {
                     // 站上昨高，可能远高于区间上沿；照抄 entry_mode 会把追高说成回踩成交。
                     if self.price >= self.entry_low && self.price <= self.entry_high {
                         format!(
-                            "进入参考区间 {:.2}-{:.2}（现价 {:.2}，{:+.2}%）",
-                            self.entry_low, self.entry_high, self.price, self.change_pct
+                            "进入{}（现价 {:.2}，{:+.2}%）",
+                            self.range_label(), self.price, self.change_pct
                         )
                     } else if self.price > self.entry_high {
                         format!(
-                            "高于参考区间上沿 {:.2}（现价 {:.2}，{:+.2}%）；参考区间 {:.2}-{:.2}",
-                            self.entry_high,
-                            self.price,
-                            self.change_pct,
-                            self.entry_low,
-                            self.entry_high
+                            "高于参考区间上沿 {:.2}（现价 {:.2}，{:+.2}%）；{}",
+                            self.entry_high, self.price, self.change_pct, self.range_label()
                         )
                     } else {
                         format!(
-                            "低于参考区间下沿 {:.2}（现价 {:.2}，{:+.2}%）；参考区间 {:.2}-{:.2}",
-                            self.entry_low,
-                            self.price,
-                            self.change_pct,
-                            self.entry_low,
-                            self.entry_high
+                            "低于参考区间下沿 {:.2}（现价 {:.2}，{:+.2}%）；{}",
+                            self.entry_low, self.price, self.change_pct, self.range_label()
                         )
                     }
                 }
                 EntryMode::Breakout => self.trigger_level.map_or_else(
                     || {
                         format!(
-                            "突破昨高 {:.2}（现价 {:.2}，{:+.2}%）；参考区间 {:.2}-{:.2}",
-                            self.prev_high,
-                            self.price,
-                            self.change_pct,
-                            self.entry_low,
-                            self.entry_high
+                            "突破昨高 {:.2}（现价 {:.2}，{:+.2}%）；{}",
+                            self.prev_high, self.price, self.change_pct, self.range_label()
                         )
                     },
                     |level| {
                         format!(
-                            "站上触发位 {level:.2}（现价 {:.2}，{:+.2}%）；参考区间 {:.2}-{:.2}",
-                            self.price, self.change_pct, self.entry_low, self.entry_high
+                            "站上触发位 {level:.2}（现价 {:.2}，{:+.2}%）；{}",
+                            self.price, self.change_pct, self.range_label()
                         )
                     },
                 ),
                 EntryMode::AuctionReference | EntryMode::Unknown => format!(
-                    "突破昨高 {:.2}（现价 {:.2}，{:+.2}%）；参考区间 {:.2}-{:.2}",
-                    self.prev_high, self.price, self.change_pct, self.entry_low, self.entry_high
+                    "突破昨高 {:.2}（现价 {:.2}，{:+.2}%）；{}",
+                    self.prev_high, self.price, self.change_pct, self.range_label()
                 ),
             },
             HitAction::Invalidated => format!(
@@ -245,6 +233,16 @@ impl TriggerHit {
                 self.abandon.unwrap_or(0.0),
                 self.price
             ),
+        }
+    }
+
+    /// 零宽区间（entry_low≈entry_high）退化为「触发位」，避免「参考区间 11.34-11.34」
+    /// （2026-12-08 审计：突破确认 32% 退化区间）。与 p01 渲染 zero_width 口径一致。
+    fn range_label(&self) -> String {
+        if (self.entry_high - self.entry_low).abs() < 0.005 {
+            format!("触发位 {:.2}", self.entry_low)
+        } else {
+            format!("参考区间 {:.2}-{:.2}", self.entry_low, self.entry_high)
         }
     }
 
@@ -1409,6 +1407,30 @@ mod tests {
         let t = target(10.30, None);
         let (price, change) = quote(8.00, -9.0);
         assert_eq!(judge(&t, price, change), None);
+    }
+
+    #[test]
+    fn zero_width_range_renders_trigger_not_degenerate() {
+        // 2026-12-08 审计回归：entry_low==entry_high 不应渲染「参考区间 11.34-11.34」。
+        let hit = TriggerHit {
+            ticket_id: 1,
+            code: "000729".to_string(),
+            name: "燕京啤酒".to_string(),
+            price: 12.56,
+            change_pct: 1.29,
+            prev_high: 12.48,
+            entry_low: 11.34,
+            entry_high: 11.34,
+            abandon: Some(10.65),
+            regime: Regime::Emotion,
+            action: HitAction::Triggered,
+            decision_id: None,
+            entry_mode: EntryMode::Breakout,
+            trigger_level: Some(12.48),
+        };
+        let b = hit.basis();
+        assert!(b.contains("触发位 11.34"), "零宽应退化为触发位: {b}");
+        assert!(!b.contains("11.34-11.34"), "不应有退化区间: {b}");
     }
 
     #[test]

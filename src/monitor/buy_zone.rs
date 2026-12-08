@@ -125,20 +125,23 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
-/// 查股票名称：按可信度依次查四张表，都没有就返回 None（不编造，BR-222）。
+/// 查股票名称：按可信度依次查多张表，都没有就返回 None（不编造，BR-222）。
 ///
 /// 为什么不是一个统一的股票主表：库里没有这张表。名称只散落在
 /// 持仓、持仓快照、推送记录、催化剂观察里，所以按"离当前状态最近"的顺序查。
+/// 2026-12-08：增 stock_name 缓存表（竞价采集写入的权威 code→name），
+/// 覆盖板块轮动新票——它们不在持仓/推送/F10 里，此前突破/观察池只能显代码。
 pub fn resolve_name(conn: &mut SqliteConnection, code: &str) -> Option<String> {
     #[derive(QueryableByName)]
     struct NameRow {
         #[diesel(sql_type = Text)]
         name: String,
     }
-    const SOURCES: [&str; 4] = [
+    const SOURCES: [&str; 5] = [
         "stock_position",
         "user_position_snapshot_item",
         "pushed_stocks",
+        "stock_name",
         "catalyst_watchlist_daily",
     ];
     for table in SOURCES {
@@ -158,6 +161,30 @@ pub fn resolve_name(conn: &mut SqliteConnection, code: &str) -> Option<String> {
     // 正文头部固定带名称：`☆经营分析☆ ◇000701 厦门信达 更新日期：…◇`。
     // 这是权威数据源自带的字段，不是推导值（BR-222 允许）。
     name_from_f10(conn, code)
+}
+
+/// 缓存竞价采集的股票名称（权威 code→name），供 resolve_name 覆盖板块轮动新票。
+/// 空名/名==代码 不写（不编造，BR-222）。建表幂等，失败仅记日志不阻断竞价定价。
+pub fn cache_stock_name(conn: &mut SqliteConnection, code: &str, name: &str) {
+    let name = name.trim();
+    if name.is_empty() || name == code {
+        return;
+    }
+    let _ = diesel::sql_query(
+        "CREATE TABLE IF NOT EXISTS stock_name \
+         (code TEXT PRIMARY KEY, name TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    )
+    .execute(conn);
+    if let Err(error) = diesel::sql_query(
+        "INSERT OR REPLACE INTO stock_name (code, name, updated_at) VALUES (?1, ?2, ?3)",
+    )
+    .bind::<Text, _>(code)
+    .bind::<Text, _>(name)
+    .bind::<Text, _>(chrono::Local::now().to_rfc3339())
+    .execute(conn)
+    {
+        log::warn!("[stock_name] 缓存 {code} 名称失败: {error}");
+    }
 }
 
 /// 从 `stock_f10_profile.content` 头部解析股票名称。
@@ -555,5 +582,21 @@ mod tests {
         // 有精确价时以精确价为准，即使 pct 看起来够 10cm。
         assert!(!bar_is_limit_up(Some(10.50), Some(10.0), Some(10.80), 9.85));
         assert!(bar_is_limit_up(Some(10.80), Some(10.0), Some(10.80), 9.85));
+    }
+
+    #[test]
+    fn cache_stock_name_then_resolve_covers_rotation_stock() {
+        // 2026-12-08 审计回归：板块轮动新票（000729）此前 5 源全空只能显代码。
+        let mut conn = SqliteConnection::establish(":memory:").expect("memory db");
+        cache_stock_name(&mut conn, "000729", "燕京啤酒");
+        assert_eq!(resolve_name(&mut conn, "000729").as_deref(), Some("燕京啤酒"));
+        // 空名 / 名==代码 不写（不编造，BR-222）。
+        cache_stock_name(&mut conn, "000001", "");
+        cache_stock_name(&mut conn, "000002", "000002");
+        assert_eq!(resolve_name(&mut conn, "000001"), None);
+        assert_eq!(resolve_name(&mut conn, "000002"), None);
+        // 更新覆盖（INSERT OR REPLACE）。
+        cache_stock_name(&mut conn, "000729", "燕京啤酒A");
+        assert_eq!(resolve_name(&mut conn, "000729").as_deref(), Some("燕京啤酒A"));
     }
 }

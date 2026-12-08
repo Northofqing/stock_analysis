@@ -90,7 +90,13 @@ impl WatchAlert {
         );
         let mut extras = Vec::new();
         if let Some(note) = &self.volume_price_note {
-            extras.push(format!("量价 {note}"));
+            // volume_price_note 已是 volume_description 输出（自带「量价」前缀），
+            // 不重复加前缀（2026-12-08 审计：91% 定向监控出现「量价 量价」双前缀）。
+            if note.starts_with("量价") {
+                extras.push(note.clone());
+            } else {
+                extras.push(format!("量价 {note}"));
+            }
         }
         if let Some(note) = &self.plan_note {
             extras.push(format!("提案 {note}"));
@@ -719,9 +725,46 @@ fn mark_news_notified(conn: &mut SqliteConnection, ids: &[i64]) {
     }
 }
 
+/// 定向监控内容感知去重判定（供 main 调用方）。
+/// 同键*同内容*当日已推 → 抑制（静态状态如「涨停不可成交」价格不变，30min 冷却到期
+/// 重推是纯噪声，2026-12-08 审计 353 条冗余）；内容变化但仍在 30min 窗内 → 抑制；否则推。
+/// 状态变化（换 key）走 None 分支立即推。
+pub fn directional_suppress(
+    prev: Option<&(chrono::DateTime<chrono::Utc>, u64)>,
+    content_hash: u64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if let Some((previous, prev_hash)) = prev {
+        if *prev_hash == content_hash {
+            return true;
+        }
+        if (now - *previous).num_minutes() < 30 {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directional_dedup_suppresses_identical_static_state() {
+        // 2026-12-08 审计回归：静态「涨停不可成交」同内容每 30min 重推是噪声。
+        let now = chrono::Utc::now();
+        let h = 123u64;
+        // 同内容已推（即使超 30min）→ 抑制（静态状态当日不重推）。
+        let old = (now - chrono::Duration::minutes(45), h);
+        assert!(directional_suppress(Some(&old), h, now));
+        // 内容变化但 30min 窗内 → 抑制。
+        let recent = (now - chrono::Duration::minutes(10), h);
+        assert!(directional_suppress(Some(&recent), 999, now));
+        // 内容变化且超 30min → 推（动态更新）。
+        assert!(!directional_suppress(Some(&old), 999, now));
+        // 首次（状态变化换 key）→ 推。
+        assert!(!directional_suppress(None, h, now));
+    }
 
     #[test]
     fn thresholds_are_documented_values() {
@@ -774,6 +817,7 @@ mod tests {
         };
         let text = alert.render();
         assert!(text.contains("量价 缩量回调"));
+        assert!(!text.contains("量价 量价"), "双前缀回归: {text}");
         assert!(!text.contains("5日量比"));
         assert!(text.contains("提案 区间 10.25~10.85"));
         assert!(text.contains("低于下沿"));

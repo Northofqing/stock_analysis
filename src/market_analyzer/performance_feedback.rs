@@ -34,6 +34,10 @@ pub struct ExecutionStats {
     pub t3_hit_rate: f64,
     /// T+5 胜率
     pub t5_hit_rate: f64,
+    /// 各 horizon 已结算样本数。0 = 无数据，渲染须显「无数据」而非误导的 0%。
+    pub t1_total: u32,
+    pub t3_total: u32,
+    pub t5_total: u32,
 }
 
 /// MFE / MAE 统计
@@ -158,6 +162,9 @@ pub fn evaluate(rows: &[ExecutionRow], date: &str) -> FeedbackReport {
             t1_hit_rate,
             t3_hit_rate,
             t5_hit_rate,
+            t1_total: t1_total as u32,
+            t3_total: t3_total as u32,
+            t5_total: t5_total as u32,
         },
         mfe_mae: MfeMaeStats {
             avg_mfe,

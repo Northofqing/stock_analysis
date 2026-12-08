@@ -225,7 +225,9 @@ impl PriceLine {
             format!("{base}\n  {}", self.position_note)
         };
         if let Some(note) = &self.tech_note {
-            rendered.push_str(&format!("\n  {note}"));
+            // 2026-12-08：tech_note 是昨日日线量价（volume_price_before），加「昨日」
+            // 前缀避免今日竞价下跌却显「涨停」被误读为今日状态。
+            rendered.push_str(&format!("\n  昨日{note}"));
         }
         if let Some(note) = &self.plan_note {
             rendered.push_str(&format!("\n  {note}"));
@@ -269,7 +271,8 @@ impl TrendReviewLine {
             out.push_str(&format!("\n  {}", self.position_note));
         }
         if let Some(note) = &self.tech_note {
-            out.push_str(&format!("\n  {note}"));
+            // 2026-12-08：昨日日线量价，加「昨日」前缀（同 EmotionLine）。
+            out.push_str(&format!("\n  昨日{note}"));
         }
         if let Some(note) = &self.plan_note {
             out.push_str(&format!("\n  {note}"));
@@ -737,6 +740,12 @@ pub fn build(
             .collect()
     })
     .unwrap_or_default();
+
+    // 2026-12-08：缓存竞价采集的权威 code→name（含无活跃票的轮动新票），
+    // 供 resolve_name 覆盖突破/观察池裸代码。失败不阻断定价。
+    for row in rows {
+        crate::monitor::buy_zone::cache_stock_name(&mut conn, &row.code, &row.name);
+    }
 
     for row in rows {
         let ticket = match ticket_lifecycle::find_active_ticket(&mut conn, &row.code) {

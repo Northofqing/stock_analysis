@@ -13743,7 +13743,7 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                                     detail.chars().take(160).collect::<String>()
                                 ),
                                 Ok(Err(error)) => format!(
-                                    "【09:10 行情探针】失败\n{error}\n→ 今天价格类推送（09:25 竞价 / 持仓建议 / T0）预计不可用，系统按降级运行"
+                                    "【09:10 行情探针】失败\n{error}\n→ 当前未取得可用报价批次；09:25 竞价/价格类推送以届时实际行情为准（探针仅为 09:10 快照，不预言全天），系统按降级运行"
                                 ),
                                 Err(error) => format!("【09:10 行情探针】任务失败: {error}"),
                             };
@@ -15822,7 +15822,9 @@ async fn watch_pool_monitor_loop() {
     use std::collections::HashMap;
 
     let mut last_prices: HashMap<String, f64> = HashMap::new();
-    let mut alerted_at: HashMap<String, chrono::DateTime<chrono::Utc>> = HashMap::new();
+    // 2026-12-08：键→(上次推送时刻, 内容哈希)。同状态*同内容*当日不重推（修静态
+    // 「涨停不可成交」每 30min 冷却到期重复刷屏，审计 353 条冗余）；内容变化才按 30min 窗再推。
+    let mut alerted_at: HashMap<String, (chrono::DateTime<chrono::Utc>, u64)> = HashMap::new();
     // 2026-11-14 operator 决定：定向监控每票每日推送上限 4 条（L1 实际推送）。
     // 状态变化仍即时推；同状态 30 分钟窗之外的重复由每日上限兜底。
     const DIRECTIONAL_DAILY_CAP: usize = 4;
@@ -15862,6 +15864,7 @@ async fn watch_pool_monitor_loop() {
         if daily_count_date != date_text {
             daily_count = load_directional_caps(&date_text);
             daily_count_date = date_text.clone();
+            alerted_at.clear(); // 跨日重置内容去重，新交易日静态状态可再推一次
         }
         let slot: u8 = if time >= chrono::NaiveTime::from_hms_opt(13, 1, 0).unwrap() {
             1
@@ -15920,20 +15923,28 @@ async fn watch_pool_monitor_loop() {
                 );
                 continue;
             }
-            // 去重键用 (票, 级别, 状态)：同状态 30 分钟一次；进入区间/跌破放弃等
-            // 状态变化换 key，立即推——这比「价格每变一次就推」有信息量。
+            // 去重键用 (票, 级别, 状态)。同状态*同内容*当日只推一次（静态状态如
+            // 「涨停不可成交」价格不变，30min 冷却到期重推是纯噪声）；内容变化才按 30min 窗再推。
             let key = format!(
                 "{}|{}|{}",
                 alert.code,
                 if level1 { "L1" } else { "L2" },
                 alert.state_key
             );
-            if let Some(previous) = alerted_at.get(&key) {
-                if (now_utc - *previous).num_minutes() < 30 {
-                    continue;
-                }
+            let content_hash = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                alert.render().hash(&mut h);
+                h.finish()
+            };
+            if stock_analysis::monitor::watch_pool_monitor::directional_suppress(
+                alerted_at.get(&key),
+                content_hash,
+                now_utc,
+            ) {
+                continue;
             }
-            alerted_at.insert(key, now_utc);
+            alerted_at.insert(key, (now_utc, content_hash));
             log::info!("[定向监控] state={} {}", alert.state_key, alert.render());
             if level1 {
                 *daily_count.entry(alert.code.clone()).or_insert(0) += 1;
