@@ -4215,9 +4215,19 @@ pub fn load_news_catalyst_snapshot_real(hhmm: &str) -> Result<NewsCatalystSnapsh
             top.board_change_pct,
             stocks.len()
         );
+        // 2026-12-08 审计：B-002 曾把无关新闻硬配板块（SHIBOR 利率→AI手机）。
+        // news↔board 相关性门：新闻文本不含板块名/词干时标注「关联未核验」，不伪装成板块催化。
+        let headline = if stock_analysis::market_analyzer::sector_monitor::news_match(
+            &top.news_title,
+            &top.board_name,
+        ) {
+            top.news_title.clone()
+        } else {
+            format!("{}（⚠ 新闻与板块关联未核验）", top.news_title)
+        };
         return Ok(NewsCatalystSnapshot {
             hhmm: hhmm.to_string(),
-            headline: top.news_title.clone(),
+            headline,
             // CR-3 (review): board_name 已经是纯板块名 (CR-2 修复), 不再加 [板块联动] 前缀
             theme: top.board_name.clone(),
             stocks,

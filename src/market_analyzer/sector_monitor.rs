@@ -394,8 +394,9 @@ pub fn collect_leader_codes(sectors: &[ResonanceSector]) -> Vec<String> {
 
 // ---------- 内部工具 ----------
 
-/// 板块名匹配新闻文本：先 substring，再做一层别名/关键词包含
-fn news_match(news_text: &str, board_name: &str) -> bool {
+/// 板块名匹配新闻文本：先 substring，再做一层别名/关键词包含。
+/// 2026-12-08：公开供 I-02 新闻催化做 news↔board 相关性门（修 SHIBOR→AI手机 错配）。
+pub fn news_match(news_text: &str, board_name: &str) -> bool {
     if news_text.contains(board_name) {
         return true;
     }
@@ -864,6 +865,17 @@ mod tests {
         assert!(news_match("今日机器人产业链爆发", "机器人概念"));
         assert!(news_match("低空经济政策落地", "低空经济"));
         assert!(!news_match("猪肉价格回升", "机器人概念"));
+    }
+
+    #[test]
+    fn news_match_rejects_unrelated_macro_news() {
+        // 2026-12-08 审计回归：SHIBOR 利率新闻不应匹配 AI手机 板块（I-02 相关性门）。
+        assert!(!news_match(
+            "隔夜SHIBOR报1.3890%，下降0.35个基点。7天SHIBOR报1.4400%。",
+            "AI手机"
+        ));
+        assert!(!news_match("央行开展逆回购操作", "AI手机"));
+        assert!(news_match("AI手机出货量创新高", "AI手机"));
     }
 
     fn bs(code: &str, change: f64, amount: f64, vol: f64) -> BoardStock {
