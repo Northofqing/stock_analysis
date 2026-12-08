@@ -2613,17 +2613,17 @@ impl DatabaseManager {
         let mut conn = self
             .get_conn()
             .map_err(|error| NewsAiAssessmentAuditError::Connection(error.to_string()))?;
-        validate_news_ai_assessment_chain(&mut conn)?;
         #[derive(QueryableByName)]
         struct ExistsRow {
             #[diesel(sql_type = BigInt)]
             one: i64,
         }
+        // 先用索引查 source item；只有命中才做全链校验，避免每个新候选都 O(N) 全表校验。
         let exists: Option<ExistsRow> = diesel::sql_query(
             "SELECT 1 AS one FROM news_ai_assessment a \
              JOIN news_ai_delivery_event e ON e.assessment_id = a.assessment_id \
              WHERE a.source_provider = ?1 AND a.source_item_id = ?2 AND a.target_code = ?3 \
-               AND e.state IN ('delivered', 'prediction_linked') \
+               AND e.state IN ('delivered', 'prediction_linked', 'reserved', 'sink_started', 'post_sink_recovery') \
              LIMIT 1",
         )
         .bind::<Text, _>(source_provider)
@@ -2632,7 +2632,11 @@ impl DatabaseManager {
         .get_result(&mut conn)
         .optional()
         .map_err(NewsAiAssessmentAuditError::from)?;
-        Ok(exists.is_some())
+        if exists.is_none() {
+            return Ok(false);
+        }
+        validate_news_ai_assessment_chain(&mut conn)?;
+        Ok(true)
     }
 
     pub fn is_news_ai_terminal_denial_for_identity(

@@ -1645,6 +1645,9 @@ fn enrich_p01_plans(input: &mut P01InputBinding) {
             &head.code,
             &as_of,
         ) {
+            // 0 表示有日线但当前没有连板；P01 省略「连板」字段，避免所有票都显示
+            // 「连板 0」的噪声。
+            Ok(Some(0)) => None,
             Ok(value) => value,
             Err(error) => {
                 log::warn!("[P-01] {} 连板重算失败: {error}", head.code);

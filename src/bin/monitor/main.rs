@@ -15832,6 +15832,9 @@ async fn watch_pool_monitor_loop() {
     const DIRECTIONAL_DAILY_CAP: usize = 4;
     let mut daily_count: HashMap<String, usize> = HashMap::new();
     let mut daily_count_date = String::new();
+    // 推送通道失败时短暂退避，避免每 30 秒重试并重复写 push_log；成功即清零。
+    let mut push_backoff_until: Option<std::time::Instant> = None;
+    let mut push_failures: u32 = 0;
     // 批 1.4/1.5（2026-10-23）：入场判据缓存。每日 09:26 / 13:01 各预热一次，
     // 扫描只比价不查库（buy_zone 含日线聚合，30 秒一轮重算会把主库读爆）。
     let mut trigger_cache: Option<stock_analysis::monitor::ticket_entry_trigger::TriggerCache> =
@@ -15969,7 +15972,10 @@ async fn watch_pool_monitor_loop() {
         // 2026-11-16 操作者决定：同一轮扫描的多票 L1 合并成一条推送，
         // 不再一票一条（今日 13:01-13:02 两分钟发了约 20 条）。
         // 单票上限、状态窗、去重逻辑不变，只改投递形态。
-        if !pending.is_empty() {
+        let push_allowed = push_backoff_until
+            .map(|until| std::time::Instant::now() >= until)
+            .unwrap_or(true);
+        if !pending.is_empty() && push_allowed {
             pending.sort_by(|(left, _, _), (right, _, _)| {
                 right
                     .change_percent
@@ -15988,17 +15994,26 @@ async fn watch_pool_monitor_loop() {
                 }
                 text
             };
-            // 只有实际投递成功才登记去重和每日上限；失败保留下一轮 30s 重试机会。
+            // 只有实际投递成功才登记去重和每日上限；失败按指数退避，保留重试。
             if crate::notify::push_wechat(&text).await {
+                push_failures = 0;
+                push_backoff_until = None;
                 for (alert, key, content_hash) in &pending {
                     alerted_at.insert(key.clone(), (now_utc, *content_hash));
                     *daily_count.entry(alert.code.clone()).or_insert(0) += 1;
                 }
                 save_directional_caps(&date_text, &daily_count);
             } else {
+                push_failures = push_failures.saturating_add(1);
+                let exponent = push_failures.min(4).saturating_sub(1);
+                let retry_secs = 30u64.saturating_mul(1u64 << exponent).min(300);
+                push_backoff_until = Some(
+                    std::time::Instant::now() + std::time::Duration::from_secs(retry_secs),
+                );
                 log::warn!(
-                    "[定向监控] L1 合并推送失败（{} 条，保留重试）",
-                    pending.len()
+                    "[定向监控] L1 合并推送失败（{} 条，{}s 后重试）",
+                    pending.len(),
+                    retry_secs
                 );
             }
         }
