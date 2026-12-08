@@ -14,12 +14,13 @@ use chrono::NaiveDate;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+    let args = std::env::args().collect::<Vec<_>>();
     let code = args.get(1).cloned().unwrap_or_else(|| "600703".to_owned());
     let date = match args.get(2) {
         Some(raw) => Some(NaiveDate::parse_from_str(raw, "%Y-%m-%d")?),
         None => None,
     };
+    let json_output = args.get(3).is_some_and(|arg| arg == "--json");
 
     println!("[MinuteProbe] code={code} date={date:?}");
     let db_path = std::env::var("STOCK_DB").ok().map(std::path::PathBuf::from);
@@ -28,18 +29,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match gateway.minute_data(&code, date).await {
         Ok(batch) => {
             let records = batch.records();
-            println!("[MinuteProbe] records={}", records.len());
-            if let Some(first) = records.first() {
-                println!("[MinuteProbe] first={:?}", first.minute_at);
+            if json_output {
+                let rows: Vec<_> = records
+                    .iter()
+                    .map(|point| {
+                        serde_json::json!({
+                            "code": point.code,
+                            "minute_at": point.minute_at,
+                            "price": point.price,
+                            "cumulative_quantity": point.cumulative_quantity,
+                            "cumulative_amount": point.cumulative_amount,
+                            "provider": format!("{:?}", point.provider),
+                            "batch_id": point.batch_id,
+                            "source_at": point.source_at,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string(&rows)?);
+            } else {
+                println!("[MinuteProbe] records={}", records.len());
+                if let Some(first) = records.first() {
+                    println!("[MinuteProbe] first={:?}", first.minute_at);
+                }
+                if let Some(last) = records.last() {
+                    println!("[MinuteProbe] last={:?}", last.minute_at);
+                }
+                let evidence = batch.evidence();
+                println!(
+                    "[MinuteProbe] provider={:?} batch={} source_at={:?}",
+                    evidence.provider, evidence.batch_id, evidence.source_at
+                );
             }
-            if let Some(last) = records.last() {
-                println!("[MinuteProbe] last={:?}", last.minute_at);
-            }
-            let evidence = batch.evidence();
-            println!(
-                "[MinuteProbe] provider={:?} batch={} source_at={:?}",
-                evidence.provider, evidence.batch_id, evidence.source_at
-            );
         }
         Err(error) => {
             eprintln!("[MinuteProbe] 失败: {error}");

@@ -31,7 +31,21 @@ def test_no_duplicate_events_in_same_state():
     assert events[-1].reason == "BREAK_DAY_LOW"
 
 
+def test_vwap_hysteresis_reduces_flapping():
+    tape = [
+        Tape("09:31", 4.50, 4.45, 4.35, 4.50),
+        Tape("09:32", 4.45, 4.45, 4.35, 4.50),
+        Tape("09:33", 4.46, 4.45, 4.35, 4.50),
+        Tape("09:34", 4.40, 4.45, 4.35, 4.50),
+    ]
+    # 15bp 带内不来回翻；离开下沿后才失败
+    events = run(tape, vwap_band_bps=15)
+    assert [e.current for e in events] == [State.ABOVE_VWAP, State.BELOW_VWAP]
+    assert events[-1].reason == "FAILED_RECLAIM"
+
+
 if __name__ == "__main__":
     test_liou_tape_transitions()
     test_no_duplicate_events_in_same_state()
+    test_vwap_hysteresis_reduces_flapping()
     print("intraday_tape_state tests OK")

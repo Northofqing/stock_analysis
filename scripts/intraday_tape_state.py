@@ -52,28 +52,49 @@ class Transition:
     day_low: float
 
 
-def classify(previous: State | None, tape: Tape) -> tuple[State, str]:
-    # 有效跌破日内低点：不是“碰到”，而是价格低于低点
-    if tape.price < tape.day_low:
+def classify(
+    previous: State | None,
+    tape: Tape,
+    vwap_band_bps: float = 0.0,
+    low_band: float = 0.0,
+) -> tuple[State, str]:
+    band = vwap_band_bps / 10_000.0
+    # 有效跌破日内低点：不是“碰到”，而是价格低于低点并超出缓冲
+    if tape.price < tape.day_low - low_band:
         return State.BREAKDOWN, "BREAK_DAY_LOW"
 
-    if tape.price >= tape.vwap:
+    # 滞回带：价格在 VWAP 附近时不来回翻状态
+    lower = tape.vwap * (1.0 - band)
+    upper = tape.vwap * (1.0 + band)
+    if previous is not None and lower < tape.price < upper:
+        if previous in (State.ABOVE_VWAP, State.BELOW_VWAP):
+            return previous, "HOLD_IN_VWAP_BAND"
+        if previous == State.TEST_LOW:
+            if tape.price <= tape.day_low + max(0.01, low_band):
+                return State.TEST_LOW, "HOLD_AT_DAY_LOW"
+            return State.BELOW_VWAP, "LEAVE_DAY_LOW"
+
+    if tape.price >= upper:
         if previous in (State.BELOW_VWAP, State.TEST_LOW, State.BREAKDOWN):
             return State.ABOVE_VWAP, "RECLAIM_VWAP"
         return State.ABOVE_VWAP, "HOLD_ABOVE_VWAP"
 
     # 距日内低点 1 分钱以内，视为测试低点
-    if tape.price <= tape.day_low + 0.01:
+    if tape.price <= tape.day_low + max(0.01, low_band):
         return State.TEST_LOW, "TEST_DAY_LOW"
 
     return State.BELOW_VWAP, "BELOW_VWAP"
 
 
-def run(tape: Iterable[Tape]) -> list[Transition]:
+def run(
+    tape: Iterable[Tape],
+    vwap_band_bps: float = 0.0,
+    low_band: float = 0.0,
+) -> list[Transition]:
     events: list[Transition] = []
     previous: State | None = None
     for item in tape:
-        current, reason = classify(previous, item)
+        current, reason = classify(previous, item, vwap_band_bps, low_band)
         if previous == State.ABOVE_VWAP and current in (
             State.BELOW_VWAP,
             State.TEST_LOW,
