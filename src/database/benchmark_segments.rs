@@ -1446,6 +1446,18 @@ fn validate_segment_chain(conn: &mut SqliteConnection) -> diesel::QueryResult<St
 }
 
 fn validate_manifest_chain(conn: &mut SqliteConnection) -> diesel::QueryResult<String> {
+    // The acquisition audit chain is validated by database startup. With no
+    // benchmark segments or manifests there is no benchmark-to-audit binding
+    // to cross-check, so do not repeat the O(audit history) validation here.
+    let benchmark_rows = diesel::sql_query(
+        "SELECT (SELECT COUNT(*) FROM benchmark_segment_revision)
+              + (SELECT COUNT(*) FROM benchmark_manifest) AS count",
+    )
+    .get_result::<CountValueRow>(conn)?
+    .count;
+    if benchmark_rows == 0 {
+        return Ok(MANIFEST_CHAIN_GENESIS.to_string());
+    }
     super::data_acquisition_audit::validate_data_acquisition_audit_chain(conn)?;
     let rows = load_manifests(conn)?;
     let chain = load_manifest_chains(conn)?;
