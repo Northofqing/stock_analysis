@@ -658,7 +658,9 @@ fn validate_audit_chain_from_checkpoint(
             checkpoint.audit_count
         )));
     }
-    // Verify the checkpoint row itself against its own chain link before trusting it.
+    // Verify the checkpoint row itself against its chain link and ensure the
+    // checkpoint really covers the declared prefix. A self-consistent row in
+    // the middle of the chain must not be able to claim the full row count.
     let checkpoint_audit: PersistedAcquisitionAudit = diesel::sql_query(
         "SELECT id, schema_version, capability, provider, source, request_hash,
                 source_at, observed_at, batch_id, outcome, request_count,
@@ -675,6 +677,37 @@ fn validate_audit_chain_from_checkpoint(
     .bind::<BigInt, _>(checkpoint.audit_id)
     .get_result(conn)
     .map_err(|error| audit_error(format!("BR-159 checkpoint chain row missing: {error}")))?;
+    if checkpoint.audit_count > audit_count {
+        return Err(audit_error("BR-159 checkpoint count exceeds audit count"));
+    }
+    let rows_after_checkpoint =
+        diesel::sql_query("SELECT COUNT(*) AS count FROM data_acquisition_audit WHERE id > ?")
+            .bind::<BigInt, _>(checkpoint.audit_id)
+            .get_result::<AuditRowCount>(conn)?
+            .count;
+    if checkpoint.audit_count + rows_after_checkpoint != audit_count {
+        return Err(audit_error(format!(
+            "BR-159 checkpoint position mismatch: declared={}, after={rows_after_checkpoint}, total={audit_count}",
+            checkpoint.audit_count
+        )));
+    }
+    let preceding_chain: Option<AuditChainRow> = diesel::sql_query(
+        "SELECT acquisition_audit_id, previous_hash, record_hash
+         FROM data_acquisition_audit_chain
+         WHERE acquisition_audit_id < ? ORDER BY acquisition_audit_id DESC LIMIT 1",
+    )
+    .bind::<BigInt, _>(checkpoint.audit_id)
+    .get_result(conn)
+    .optional()
+    .map_err(|error| audit_error(format!("BR-159 checkpoint predecessor read: {error}")))?;
+    let expected_previous = preceding_chain
+        .as_ref()
+        .map_or(AUDIT_CHAIN_GENESIS, |row| row.record_hash.as_str());
+    if checkpoint_chain.previous_hash != expected_previous {
+        return Err(audit_error(
+            "BR-159 checkpoint is not anchored to its predecessor",
+        ));
+    }
     validate_audit_pair(&checkpoint_audit, &checkpoint_chain, &checkpoint_chain.previous_hash)?;
     if checkpoint_chain.record_hash != checkpoint.record_hash {
         return Err(audit_error("BR-159 checkpoint record hash mismatch"));
