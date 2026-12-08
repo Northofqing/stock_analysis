@@ -15822,9 +15822,11 @@ async fn watch_pool_monitor_loop() {
     use std::collections::HashMap;
 
     let mut last_prices: HashMap<String, f64> = HashMap::new();
-    // 2026-12-08：键→(上次推送时刻, 内容哈希)。同状态*同内容*当日不重推（修静态
-    // 「涨停不可成交」每 30min 冷却到期重复刷屏，审计 353 条冗余）；内容变化才按 30min 窗再推。
+    // 2026-12-08：键→(上次推送时刻, 内容哈希)。只有**实际投递成功**后才登记；
+    // 推送失败必须保留重试机会（旧逻辑 30min 后还会重试）。
     let mut alerted_at: HashMap<String, (chrono::DateTime<chrono::Utc>, u64)> = HashMap::new();
+    // 同一票 limit_up false→true 时清掉旧内容哈希，避免开板回封被同文抑制。
+    let mut last_limit_up: HashMap<String, bool> = HashMap::new();
     // 2026-11-14 operator 决定：定向监控每票每日推送上限 4 条（L1 实际推送）。
     // 状态变化仍即时推；同状态 30 分钟窗之外的重复由每日上限兜底。
     const DIRECTIONAL_DAILY_CAP: usize = 4;
@@ -15865,6 +15867,7 @@ async fn watch_pool_monitor_loop() {
             daily_count = load_directional_caps(&date_text);
             daily_count_date = date_text.clone();
             alerted_at.clear(); // 跨日重置内容去重，新交易日静态状态可再推一次
+            last_limit_up.clear();
         }
         let slot: u8 = if time >= chrono::NaiveTime::from_hms_opt(13, 1, 0).unwrap() {
             1
@@ -15908,14 +15911,29 @@ async fn watch_pool_monitor_loop() {
             };
 
         let now_utc = chrono::Utc::now();
-        let mut pending: Vec<&stock_analysis::monitor::watch_pool_monitor::WatchAlert> = Vec::new();
+        let mut pending: Vec<(&stock_analysis::monitor::watch_pool_monitor::WatchAlert, String, u64)> =
+            Vec::new();
+        let mut pending_counts: HashMap<String, usize> = HashMap::new();
         for alert in &alerts {
             // 批 2.9（拓 2.1）事件分级：价格 ±3% 与新闻命中是 L1，即时推；
             // 「较上次急变」「同板块关联票」是 L2，只进日志（现行为）。
             let level1 = alert.reason.contains("新闻") || alert.reason.contains("日内");
-            if level1
-                && daily_count.get(&alert.code).copied().unwrap_or(0) >= DIRECTIONAL_DAILY_CAP
-            {
+            let key = format!(
+                "{}|{}|{}",
+                alert.code,
+                if level1 { "L1" } else { "L2" },
+                alert.state_key
+            );
+            // 开板后回封是新的封板事件；清掉旧哈希，不能因为文案相同吞掉。
+            let was_limit_up = last_limit_up.get(&alert.code).copied().unwrap_or(false);
+            if alert.limit_up && !was_limit_up {
+                alerted_at.remove(&key);
+            }
+            last_limit_up.insert(alert.code.clone(), alert.limit_up);
+
+            let already = daily_count.get(&alert.code).copied().unwrap_or(0)
+                + pending_counts.get(&alert.code).copied().unwrap_or(0);
+            if level1 && already >= DIRECTIONAL_DAILY_CAP {
                 log::debug!(
                     "[定向监控] {} 达到每日上限 {} 条，跳过",
                     alert.code,
@@ -15925,12 +15943,6 @@ async fn watch_pool_monitor_loop() {
             }
             // 去重键用 (票, 级别, 状态)。同状态*同内容*当日只推一次（静态状态如
             // 「涨停不可成交」价格不变，30min 冷却到期重推是纯噪声）；内容变化才按 30min 窗再推。
-            let key = format!(
-                "{}|{}|{}",
-                alert.code,
-                if level1 { "L1" } else { "L2" },
-                alert.state_key
-            );
             let content_hash = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -15944,11 +15956,13 @@ async fn watch_pool_monitor_loop() {
             ) {
                 continue;
             }
-            alerted_at.insert(key, (now_utc, content_hash));
             log::info!("[定向监控] state={} {}", alert.state_key, alert.render());
             if level1 {
-                *daily_count.entry(alert.code.clone()).or_insert(0) += 1;
-                pending.push(alert);
+                *pending_counts.entry(alert.code.clone()).or_insert(0) += 1;
+                pending.push((alert, key, content_hash));
+            } else {
+                // L2 只进日志、不投递；可立即登记内容，避免日志重复。
+                alerted_at.insert(key, (now_utc, content_hash));
             }
         }
 
@@ -15956,17 +15970,17 @@ async fn watch_pool_monitor_loop() {
         // 不再一票一条（今日 13:01-13:02 两分钟发了约 20 条）。
         // 单票上限、状态窗、去重逻辑不变，只改投递形态。
         if !pending.is_empty() {
-            pending.sort_by(|left, right| {
+            pending.sort_by(|(left, _, _), (right, _, _)| {
                 right
                     .change_percent
                     .abs()
                     .total_cmp(&left.change_percent.abs())
             });
             let text = if pending.len() == 1 {
-                format!("【{} 定向监控】{}", date_text, pending[0].render())
+                format!("【{} 定向监控】{}", date_text, pending[0].0.render())
             } else {
                 let mut text = format!("【{} 定向监控】{} 条\n", date_text, pending.len());
-                for (index, alert) in pending.iter().enumerate() {
+                for (index, (alert, _, _)) in pending.iter().enumerate() {
                     if index > 0 {
                         text.push('\n');
                     }
@@ -15974,10 +15988,16 @@ async fn watch_pool_monitor_loop() {
                 }
                 text
             };
-            save_directional_caps(&date_text, &daily_count);
-            if !crate::notify::push_wechat(&text).await {
+            // 只有实际投递成功才登记去重和每日上限；失败保留下一轮 30s 重试机会。
+            if crate::notify::push_wechat(&text).await {
+                for (alert, key, content_hash) in &pending {
+                    alerted_at.insert(key.clone(), (now_utc, *content_hash));
+                    *daily_count.entry(alert.code.clone()).or_insert(0) += 1;
+                }
+                save_directional_caps(&date_text, &daily_count);
+            } else {
                 log::warn!(
-                    "[定向监控] L1 合并推送失败（{} 条，日志已记）",
+                    "[定向监控] L1 合并推送失败（{} 条，保留重试）",
                     pending.len()
                 );
             }

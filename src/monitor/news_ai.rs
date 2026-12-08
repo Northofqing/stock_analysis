@@ -512,6 +512,11 @@ impl AdmittedNewsFact {
         self.batch.provider
     }
 
+    /// 数据库 source_provider 的规范化标签；bin 侧 legacy dedup 需要与 `source_identity_from_fact` 同口径。
+    pub fn provider_tag(&self) -> &'static str {
+        provider_tag(self.provider())
+    }
+
     pub fn source(&self) -> &str {
         &self.batch.source
     }
@@ -1381,6 +1386,24 @@ impl NewsAiAssessment {
             receipt,
         })
     }
+
+    /// live 新分析必须绑定当前 profile 的系统 prompt；legacy V1 receipt 只允许走
+    /// `try_from_persisted` 恢复路径。`from_model_response` 保留为旧测试/兼容入口。
+    pub fn from_model_response_with_system(
+        request: &NewsAiRequest,
+        response: &str,
+        receipt: Option<ModelCallReceipt>,
+        expected_system: &str,
+    ) -> Result<Self, NewsAiError> {
+        let assessment = Self::from_model_response(request, response, receipt)?;
+        if assessment.receipt.system_sha256 != sha256_hex(expected_system.as_bytes()) {
+            return Err(NewsAiError::ModelUnavailable(
+                "model receipt system hash differs from expected live prompt".to_owned(),
+            ));
+        }
+        Ok(assessment)
+    }
+
 
     pub fn assessment_id(&self) -> &str {
         &self.assessment_id
@@ -2319,7 +2342,12 @@ fn assessment_from_receipt_bearing_json(
         request.normalized_prompt(),
         &raw_response,
     )?;
-    NewsAiAssessment::from_model_response(request, &raw_response, Some(receipt))
+    NewsAiAssessment::from_model_response_with_system(
+        request,
+        &raw_response,
+        Some(receipt),
+        NEWS_AI_SYSTEM_PROMPT_V2,
+    )
 }
 
 fn model_call_error(error: LlmError) -> NewsAiError {

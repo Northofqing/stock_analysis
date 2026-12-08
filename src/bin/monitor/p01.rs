@@ -1637,12 +1637,20 @@ fn enrich_p01_plans(input: &mut P01InputBinding) {
     let as_of = input.context.evidence_date.format("%Y-%m-%d").to_string();
     let before = input.context.business_date.format("%Y-%m-%d").to_string();
     for head in &mut input.heads {
-        // 2026-12-08：连板高度改用本地权威*连续涨停*口径（limit_up_pool_daily.streak）。
-        // 上游 pool.streak 实为累计板数被误标「连板」（审计 72% 错，如 000062 上游5/真值1，
-        // 12-04 +2.22% 已断板）。streak 不进 evidence hash（display-only），此处只展示覆盖；
-        // 本地无快照则置 None，渲染省略「连板」而非显错误值。
-        head.streak =
-            stock_analysis::monitor::market_regime::streak_on(&mut conn, &as_of, &head.code);
+        // 2026-12-08：连板高度从 stock_daily 按连续涨停重算，不读
+        // limit_up_pool_daily.streak（那只是上游累计板数的转存，且按代码回退会拿旧值）。
+        // 日线缺失/读取失败置 None，渲染省略「连板」而非显示错误值。
+        head.streak = match stock_analysis::monitor::buy_zone::limit_up_streak_before(
+            &mut conn,
+            &head.code,
+            &as_of,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                log::warn!("[P-01] {} 连板重算失败: {error}", head.code);
+                None
+            }
+        };
         head.tech_note = stock_analysis::monitor::ticket_card::daily_description_before(
             &mut conn,
             &head.code,

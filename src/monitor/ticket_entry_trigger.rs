@@ -198,9 +198,27 @@ impl TriggerHit {
                             self.range_label(), self.price, self.change_pct
                         )
                     } else if self.price > self.entry_high {
+                        if self.zero_width() {
+                            format!(
+                                "高于触发位 {:.2}（现价 {:.2}，{:+.2}%）；{}",
+                                self.entry_low,
+                                self.price,
+                                self.change_pct,
+                                self.range_label()
+                            )
+                        } else {
+                            format!(
+                                "高于参考区间上沿 {:.2}（现价 {:.2}，{:+.2}%）；{}",
+                                self.entry_high, self.price, self.change_pct, self.range_label()
+                            )
+                        }
+                    } else if self.zero_width() {
                         format!(
-                            "高于参考区间上沿 {:.2}（现价 {:.2}，{:+.2}%）；{}",
-                            self.entry_high, self.price, self.change_pct, self.range_label()
+                            "低于触发位 {:.2}（现价 {:.2}，{:+.2}%）；{}",
+                            self.entry_low,
+                            self.price,
+                            self.change_pct,
+                            self.range_label()
                         )
                     } else {
                         format!(
@@ -236,10 +254,14 @@ impl TriggerHit {
         }
     }
 
+    fn zero_width(&self) -> bool {
+        (self.entry_high - self.entry_low).abs() < 0.005
+    }
+
     /// 零宽区间（entry_low≈entry_high）退化为「触发位」，避免「参考区间 11.34-11.34」
     /// （2026-12-08 审计：突破确认 32% 退化区间）。与 p01 渲染 zero_width 口径一致。
     fn range_label(&self) -> String {
-        if (self.entry_high - self.entry_low).abs() < 0.005 {
+        if self.zero_width() {
             format!("触发位 {:.2}", self.entry_low)
         } else {
             format!("参考区间 {:.2}-{:.2}", self.entry_low, self.entry_high)
@@ -1431,6 +1453,13 @@ mod tests {
         let b = hit.basis();
         assert!(b.contains("触发位 11.34"), "零宽应退化为触发位: {b}");
         assert!(!b.contains("11.34-11.34"), "不应有退化区间: {b}");
+
+        let mut pullback = hit.clone();
+        pullback.entry_mode = EntryMode::Pullback;
+        pullback.trigger_level = None;
+        let b = pullback.basis();
+        assert!(b.contains("高于触发位 11.34"), "零宽前缀也应写触发位: {b}");
+        assert!(!b.contains("高于参考区间上沿"), "零宽不应再说参考区间: {b}");
     }
 
     #[test]

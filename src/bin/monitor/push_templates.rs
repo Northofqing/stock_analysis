@@ -28567,9 +28567,12 @@ mod tests {
             &["禁出价格型建议".to_string(), "仅保留风险类推送".to_string()],
             Some("Quote 恢复后"),
         );
-        assert!(text.contains("📡 数据状态变更（10:23）"));
-        assert!(text.contains("Unsafe → Unsafe"));
-        assert!(!text.contains("数据状态持续异常"));
+        // 2026-12-08：模式无变化（仅缺项指纹变化）不得再谎称 prev→new；
+        // 旧断言已随契约更新，但仍保留“不是周期性外部提醒”的原测试意图。
+        assert!(text.contains("📡 数据状态持续（10:23）"));
+        assert!(text.contains("模式无变化"));
+        assert!(!text.contains("Unsafe → Unsafe"));
+        assert!(!text.contains("数据状态变更"));
         assert!(!text.contains("提醒频率"));
     }
 
