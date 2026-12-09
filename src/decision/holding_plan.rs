@@ -11,6 +11,8 @@ use chrono::Local;
 /// 竞价正文复用；不新增风控规则。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PositionIntent {
+    /// 成本口径不是可靠批次成本，禁止由成本推导动作。
+    CostBasisUnavailable,
     /// 触及成本止损参考线（cost*0.92）
     StopLossReview,
     /// 浮盈 > +5%
@@ -24,6 +26,7 @@ pub enum PositionIntent {
 impl PositionIntent {
     pub fn label(self) -> &'static str {
         match self {
+            PositionIntent::CostBasisUnavailable => "成本待校准",
             PositionIntent::StopLossReview => "止损核查",
             PositionIntent::Reduce => "减仓观察",
             PositionIntent::Add => "加仓观察",
@@ -32,12 +35,18 @@ impl PositionIntent {
     }
 }
 
+/// 券商快照里的 `buy_price` 是摊薄成本（含已实现盈亏），不是剩余批次成本。
+/// 在 FIFO 批次账本可用前，禁止用它推导止损/减仓/浮盈亏。
+pub const DILUTED_COST_NOTE: &str = "摊薄成本，仅展示；不生成止损/减仓/浮盈亏建议";
+
+/// 真实持仓的券商成本口径。当前只有 `stock_position.buy_price`，因此一律
+/// 按摊薄成本处理；paper/明确 lot 成本的调用方继续使用 `position_intent`。
+pub fn position_intent_diluted(_price: f64, _fully_locked: bool) -> (PositionIntent, Option<f64>) {
+    (PositionIntent::CostBasisUnavailable, None)
+}
+
 /// 返回动作与浮盈亏百分比；阈值与 `holding_plan::prepare_tick_with` 完全一致。
-pub fn position_intent(
-    price: f64,
-    cost: f64,
-    fully_locked: bool,
-) -> (PositionIntent, f64) {
+pub fn position_intent(price: f64, cost: f64, fully_locked: bool) -> (PositionIntent, f64) {
     let pnl_pct = (price / cost - 1.0) * 100.0;
     let stop = cost * 0.92;
     let intent = if price <= stop {
@@ -62,12 +71,31 @@ mod position_intent_tests {
 
     #[test]
     fn thresholds_match_holding_plan() {
-        assert_eq!(position_intent(92.0, 100.0, false).0, PositionIntent::StopLossReview);
-        assert_eq!(position_intent(106.0, 100.0, false).0, PositionIntent::Reduce);
+        assert_eq!(
+            position_intent(92.0, 100.0, false).0,
+            PositionIntent::StopLossReview
+        );
+        assert_eq!(
+            position_intent(106.0, 100.0, false).0,
+            PositionIntent::Reduce
+        );
         assert_eq!(position_intent(106.0, 100.0, true).0, PositionIntent::Hold);
         assert_eq!(position_intent(96.0, 100.0, false).0, PositionIntent::Add);
         assert_eq!(position_intent(100.0, 100.0, false).0, PositionIntent::Hold);
         assert!((position_intent(110.0, 100.0, false).1 - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn diluted_cost_never_derives_stop_or_pnl() {
+        assert_eq!(
+            position_intent_diluted(100.0, false),
+            (PositionIntent::CostBasisUnavailable, None)
+        );
+        assert_eq!(
+            position_intent_diluted(80.0, true),
+            (PositionIntent::CostBasisUnavailable, None)
+        );
+        assert_eq!(PositionIntent::CostBasisUnavailable.label(), "成本待校准");
     }
 }
 

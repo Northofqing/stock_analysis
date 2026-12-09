@@ -69,13 +69,13 @@ fn stop_loss_line(close: f64, abandon: f64) -> String {
     }
 }
 
-/// 移动止盈行（批 2.10 / 拓 3.1）：成本与近 5 日低取高。线不低于现价时
-/// 「跌破提示」恒真、无保盈意义，明写不给（2026-11-17 缺陷 3：001216
-/// 亏损票 trail≈26.12 远高于现价 15.54）。
-fn trailing_take_profit_line(close: f64, cost_price: f64, low5: f64) -> String {
-    let trail = low5.max(cost_price);
+/// 移动止盈行（批 2.10 / 拓 3.1）：只使用近 5 日低点，不使用券商摊薄成本。
+/// 券商 cost_price 不是剩余批次成本；G1 审计后禁止由它生成保盈线。
+/// 线不低于现价时「跌破提示」恒真、无保盈意义，明写不给。
+fn trailing_take_profit_line(close: f64, low5: f64) -> String {
+    let trail = low5;
     if trail < close {
-        format!("  移动止盈：跌破 {trail:.2} 提示（成本与近 5 日低取高）")
+        format!("  移动止盈：跌破 {trail:.2} 提示（近 5 日低点；成本口径待校准，不参与）")
     } else {
         format!("  移动止盈：不给（线 {trail:.2} 不低于现价 {close:.2}，无保盈意义）")
     }
@@ -120,8 +120,7 @@ fn prev_high_on_or_before(conn: &mut SqliteConnection, code: &str, as_of: &str) 
 impl PlanRow {
     /// 观察池票的渲染（新买入）。
     pub fn render(&self) -> String {
-        let reference =
-            crate::monitor::output_contract::reference_language_enabled();
+        let reference = crate::monitor::output_contract::reference_language_enabled();
         let entry_label = if reference { "参考区间" } else { "买点" };
         let mut lines: Vec<String> = Vec::new();
         lines.push(format!("{}  收盘 {}", self.label, self.zone.close));
@@ -432,7 +431,11 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
     let mut conn = db.get_conn().map_err(|error| error.to_string())?;
     let reference = crate::monitor::output_contract::reference_language_enabled();
     let entry_label = if reference { "参考区间" } else { "买点" };
-    let add_label = if reference { "加仓参考" } else { "加仓价" };
+    let add_label = if reference {
+        "加仓参考"
+    } else {
+        "加仓价"
+    };
 
     // 持仓：只读 open。`load_positions` 已按 status 过滤，这里不再重复判断
     // （`PositionStatus` 只有 Holding/Watching，没有 Open 变体）。
@@ -520,9 +523,8 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
     let budget = crate::monitor::weekly_budget::load(db, as_of).ok();
     match &budget {
         Some(state) => parts.push(state.summary_line()),
-        None => parts.push(
-            "💰 本周预算：不可用（缺少账户总资产或持仓快照），本轮不按预算排队".to_string(),
-        ),
+        None => parts
+            .push("💰 本周预算：不可用（缺少账户总资产或持仓快照），本轮不按预算排队".to_string()),
     }
 
     // ---- 持仓段 ----
@@ -557,10 +559,10 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
                 .unwrap_or_else(|| ("—".to_string(), String::new()));
             let pnl_text = zone
                 .as_ref()
-                .map(|z| format!("{:+.1}%", (z.close / position.cost_price - 1.0) * 100.0))
+                .map(|_| "N/A（摊薄成本，仅展示，不计算浮盈亏）".to_string())
                 .unwrap_or_else(|| "—".to_string());
             parts.push(format!(
-                "{} {}  {} 股  成本 {:.3}  现价 {}{}  浮盈亏 {}",
+                "{} {}  {} 股  成本 {:.3}（摊薄，仅展示）  现价 {}{}  浮盈亏 {}",
                 position.code,
                 position.name,
                 position.shares,
@@ -609,11 +611,7 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
                     parts.push(format!("  目标参考：{high:.2}（20 日最高）"));
                 }
                 if let Some(low5) = recent_low(&mut conn, &position.code, as_of, 5) {
-                    parts.push(trailing_take_profit_line(
-                        zone.close,
-                        position.cost_price,
-                        low5,
-                    ));
+                    parts.push(trailing_take_profit_line(zone.close, low5));
                 }
             } else {
                 parts.push(format!("  {add_label}：不给（日线数据缺失）"));
@@ -657,10 +655,7 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
                     // C 规则是唯一触发点，避免第三条判据。
                     if let Some(boards) = sectors.get(code) {
                         let _ = crate::database::ticket_lifecycle::mark_thesis_invalidated(
-                            &mut conn,
-                            code,
-                            as_of,
-                            boards,
+                            &mut conn, code, as_of, boards,
                         );
                     }
                     dropped.push(code.clone());
@@ -780,11 +775,18 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
         }
         let ordered: Vec<&PlanRow> = rows
             .iter()
-            .filter(|row| !budget_state.get(&row.code).map(|state| state.1).unwrap_or(false))
-            .chain(
-                rows.iter()
-                    .filter(|row| budget_state.get(&row.code).map(|state| state.1).unwrap_or(false)),
-            )
+            .filter(|row| {
+                !budget_state
+                    .get(&row.code)
+                    .map(|state| state.1)
+                    .unwrap_or(false)
+            })
+            .chain(rows.iter().filter(|row| {
+                budget_state
+                    .get(&row.code)
+                    .map(|state| state.1)
+                    .unwrap_or(false)
+            }))
             .collect();
         for (index, row) in ordered.into_iter().enumerate() {
             parts.push(String::new());
@@ -814,9 +816,7 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
                         "  ⏸ 板块集中度高/超预算·排队（本票占用 {cost:.0}，本周剩余 {remaining:.0}）"
                     ));
                 } else {
-                    parts.push(format!(
-                        "  占用预算 {cost:.0}（本周剩余 {remaining:.0}）"
-                    ));
+                    parts.push(format!("  占用预算 {cost:.0}（本周剩余 {remaining:.0}）"));
                 }
             }
             // 去掉第一行（重复的 label + 收盘），其余照旧。
@@ -919,7 +919,10 @@ mod tests {
     fn stop_loss_line_marks_already_broken_below() {
         // 2026-11-17 实测：002131 现价 4.00 已低于止损线 4.07，仍写「跌破」失真。
         let broken = stop_loss_line(4.00, 4.07);
-        assert!(broken.contains("已跌破"), "现价低于放弃价应明写已跌破: {broken}");
+        assert!(
+            broken.contains("已跌破"),
+            "现价低于放弃价应明写已跌破: {broken}"
+        );
         let intact = stop_loss_line(4.20, 4.07);
         assert!(intact.contains("跌破 4.07"), "未跌破保持原措辞: {intact}");
         assert!(!intact.contains("已跌破"));
@@ -927,12 +930,19 @@ mod tests {
 
     #[test]
     fn trailing_take_profit_not_given_when_line_not_below_close() {
-        // 2026-11-17 实测：001216 亏损票 trail=max(近5日低,成本)≈26.12
-        // 远高于现价 15.54，「跌破提示」恒真，语义失效。
-        let losing = trailing_take_profit_line(15.54, 26.251, 15.0);
-        assert!(losing.contains("不给"), "线不低于现价时不应给移动止盈: {losing}");
-        let valid = trailing_take_profit_line(30.0, 26.0, 28.0);
-        assert!(valid.contains("跌破 28.00 提示"), "线在现价下方保持原措辞: {valid}");
+        // 摊薄成本不参与移动止盈；只看近 5 日低点。
+        // 低点高于现价时「跌破提示」恒真，语义失效。
+        let losing = trailing_take_profit_line(15.54, 16.0);
+        assert!(
+            losing.contains("不给"),
+            "线不低于现价时不应给移动止盈: {losing}"
+        );
+        let valid = trailing_take_profit_line(30.0, 28.0);
+        assert!(
+            valid.contains("跌破 28.00 提示"),
+            "线在现价下方保持原措辞: {valid}"
+        );
+        assert!(!valid.contains("成本与近 5 日低取高"));
     }
 
     #[test]

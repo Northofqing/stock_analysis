@@ -103,12 +103,12 @@ pub struct PlanView {
     pub trigger: Option<f64>,
     pub abandon: Option<f64>,
     pub valid_until: Option<String>,
-    /// 持仓才有：成本止损参考线（cost × 0.92）。
+    /// 持仓才有：成本止损参考线；摊薄成本口径下必须保持 None。
     pub stop: Option<f64>,
-    /// 持仓才有：减仓观察区（cost × 1.02 ~ cost × 1.05）。
+    /// 持仓才有：减仓观察区；摊薄成本口径下必须保持 None。
     pub reduce_low: Option<f64>,
     pub reduce_high: Option<f64>,
-    /// 持仓才有：动作倾向 + 浮盈亏。
+    /// 持仓才有：动作倾向；摊薄成本口径下不带浮盈亏。
     pub position_action: Option<String>,
 }
 
@@ -248,13 +248,19 @@ pub fn build_card(
 
     if let Some((cost, shares)) = position {
         if cost > 0.0 {
-            plan.stop = Some(cost * 0.92);
-            plan.reduce_low = Some(cost * 1.02);
-            plan.reduce_high = Some(cost * 1.05);
+            // 券商快照的 buy_price 是摊薄成本，不是剩余批次成本。FIFO 账本
+            // 可用前，禁止用它生成止损/减仓/浮盈亏建议；只保留技术位和持仓数量。
+            plan.stop = None;
+            plan.reduce_low = None;
+            plan.reduce_high = None;
             if let Some(price) = tech.close {
-                let (intent, pnl_pct) =
-                    crate::decision::holding_plan::position_intent(price, cost, fully_locked);
-                plan.position_action = Some(format!("{}（浮盈亏 {pnl_pct:+.1}%）", intent.label()));
+                let (intent, _pnl_pct) =
+                    crate::decision::holding_plan::position_intent_diluted(price, fully_locked);
+                plan.position_action = Some(format!(
+                    "{}（{}）",
+                    intent.label(),
+                    crate::decision::holding_plan::DILUTED_COST_NOTE
+                ));
             } else {
                 missing.push("price_for_position_action".to_owned());
             }
@@ -343,7 +349,7 @@ impl Card {
                     format!("成本止损线 {stop:.2}（已跌破，现价 {close:.2}）")
                 }
                 (Some(stop), _) => format!("止损参考 {stop:.2}"),
-                _ => "N/A".to_owned(),
+                _ => "成本待校准，不生成止损".to_owned(),
             };
             let mut action_line = format!(
                 "  动作: {}｜出: {}｜减仓参考 {}",
@@ -351,7 +357,7 @@ impl Card {
                 stop_text,
                 match (self.plan.reduce_low, self.plan.reduce_high) {
                     (Some(low), Some(high)) => format!("{low:.2}~{high:.2}"),
-                    _ => "N/A".to_owned(),
+                    _ => "成本待校准，不生成减仓".to_owned(),
                 }
             );
             if let Some(locked) = self.locked_shares.filter(|value| *value > 0) {
@@ -570,10 +576,7 @@ fn compute_tech(code: &str, bars: &[Bar]) -> TechView {
     };
 
     if bars.len() >= 20 {
-        let sum: f64 = bars[bars.len() - 20..]
-            .iter()
-            .map(|bar| bar.close)
-            .sum();
+        let sum: f64 = bars[bars.len() - 20..].iter().map(|bar| bar.close).sum();
         view.ma20 = Some(sum / 20.0);
     }
     if bars.len() >= 15 {
@@ -685,9 +688,7 @@ fn compute_volume_price(code: &str, bars: &[Bar]) -> VolumePriceView {
             view.tags.push("涨停判定缺失");
             return view;
         };
-        if ratio >= VOLUME_HEAVY_RATIO
-            && pct.abs() <= STALL_PCT
-            && amplitude >= STALL_AMPLITUDE_PCT
+        if ratio >= VOLUME_HEAVY_RATIO && pct.abs() <= STALL_PCT && amplitude >= STALL_AMPLITUDE_PCT
         {
             view.tags.push("放量滞涨");
         } else if ratio >= VOLUME_HEAVY_RATIO && pct > 0.0 {
@@ -722,7 +723,8 @@ fn compute_volume_price(code: &str, bars: &[Bar]) -> VolumePriceView {
             .sum::<f64>()
             / 10.0;
         if last_close > prior_high && vol_prev10 > 0.0 && vol3 < vol_prev10 * 0.8 {
-            view.tags.retain(|tag| *tag != "量价正常" && *tag != "缩量上涨");
+            view.tags
+                .retain(|tag| *tag != "量价正常" && *tag != "缩量上涨");
             view.tags.push("量价背离（新高缩量）");
         }
     }
@@ -881,7 +883,12 @@ pub fn watch_pool_plan_line(conn: &mut SqliteConnection, code: &str) -> Option<S
     .optional()
     .ok()?;
     let row = row?;
-    format_watch_pool_plan(row.price_low, row.price_high, row.trigger_level, row.abandon)
+    format_watch_pool_plan(
+        row.price_low,
+        row.price_high,
+        row.trigger_level,
+        row.abandon,
+    )
 }
 
 /// 纯函数：观察池票价文案。缺区间（low/high 任一为空或上沿 <= 0）返回 `None`，
@@ -913,10 +920,7 @@ fn format_watch_pool_plan(
     } else if detail.is_empty() {
         format!("观察池买点 {low:.2}–{high:.2}")
     } else {
-        format!(
-            "观察池买点 {low:.2}–{high:.2}（{}）",
-            detail.join("／")
-        )
+        format!("观察池买点 {low:.2}–{high:.2}（{}）", detail.join("／"))
     };
     Some(zone)
 }

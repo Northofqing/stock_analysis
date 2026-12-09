@@ -373,7 +373,10 @@ impl AuctionPriceReport {
 
     /// 推送正文；没有情绪型票时返回 `None`（不推空消息）。
     pub fn render(&self, as_of: &str) -> Option<String> {
-        self.render_with(as_of, crate::monitor::output_contract::reference_language_enabled())
+        self.render_with(
+            as_of,
+            crate::monitor::output_contract::reference_language_enabled(),
+        )
     }
 
     /// 6.10：同一份正文可按参考/legacy 语义渲染，便于四态单测，
@@ -629,11 +632,7 @@ fn proposal_status_label(status: &str) -> &'static str {
 }
 
 /// 最新提案区间与竞价位置；终态只作复盘，避免把旧区间当新参考。
-fn plan_note_on(
-    conn: &mut SqliteConnection,
-    ticket_id: i64,
-    auction_price: f64,
-) -> Option<String> {
+fn plan_note_on(conn: &mut SqliteConnection, ticket_id: i64, auction_price: f64) -> Option<String> {
     let status = crate::monitor::ticket_decision::latest_proposal_status(conn, ticket_id)
         .ok()
         .flatten();
@@ -837,9 +836,8 @@ pub fn build(
         };
         // 2026-10-24：情绪高潮期不给连板 ≥4 的票定价 —— 文章说的「情绪高潮不追高」，
         // 我们这边就用市场级情绪档来压，而不是逐票拍脑袋。
-        let streak_src = crate::monitor::market_regime::streak_with_source_on(
-            &mut conn, as_of, &row.code,
-        );
+        let streak_src =
+            crate::monitor::market_regime::streak_with_source_on(&mut conn, as_of, &row.code);
         let phase_src = crate::monitor::market_regime::phase_with_source_on(&mut conn, as_of);
         let high_state_unverified = streak_src.is_none() || phase_src.is_none();
         if high_state_unverified {
@@ -873,23 +871,21 @@ pub fn build(
                         // D1：动作与 I-04 HoldingPlan 同口径（09:25 早于 09:45 计划）。
                         // T+1 口径也统一：当日买入的股数不可卖，锁仓比例按
                         // build_card 同一来源（trade_ledger::bought_quantities_on）计算。
-                        let locked = crate::monitor::trade_ledger::bought_quantities_on(
-                            &mut conn, as_of,
-                        )
-                        .ok()
-                        .and_then(|map| map.get(&row.code).copied())
-                        .unwrap_or(0)
-                        .min(*shares);
+                        let locked =
+                            crate::monitor::trade_ledger::bought_quantities_on(&mut conn, as_of)
+                                .ok()
+                                .and_then(|map| map.get(&row.code).copied())
+                                .unwrap_or(0)
+                                .min(*shares);
                         let fully_locked = *shares > 0 && locked >= *shares;
-                        let (intent, pnl) =
-                            crate::decision::holding_plan::position_intent(
-                                auction_price,
-                                *cost,
-                                fully_locked,
-                            );
+                        let (intent, _pnl) = crate::decision::holding_plan::position_intent_diluted(
+                            auction_price,
+                            fully_locked,
+                        );
                         format!(
-                            "持仓：已有 {shares} 股，成本 {cost:.2}，浮盈亏 {pnl:+.2}%｜动作：{}",
-                            intent.label()
+                            "持仓：已有 {shares} 股，成本 {cost:.2}（摊薄，仅展示）｜{}（{}）",
+                            intent.label(),
+                            crate::decision::holding_plan::DILUTED_COST_NOTE
                         )
                     } else {
                         format!("持仓：已有 {shares} 股，成本缺失（动作无法判定）")
@@ -1153,7 +1149,8 @@ mod tests {
             tier: Tier::Bargain,
             output_kind: OutputKind::ReferencePrice,
             high_state_unverified: true,
-            position_note: "持仓：已有 500 股，成本 26.61，浮盈亏 -4.9%｜动作：加仓观察".to_string(),
+            position_note: "持仓：已有 500 股，成本 26.61，浮盈亏 -4.9%｜动作：加仓观察"
+                .to_string(),
             position: PositionContext::Held,
             risk_note: None,
             auction_volume_ratio: None,

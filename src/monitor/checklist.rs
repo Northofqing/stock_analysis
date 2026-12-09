@@ -35,7 +35,7 @@ pub fn build_pre_market_checklist(
     // 持仓风险检查
     if !positions.is_empty() {
         lines.push("## 💰 持仓风险检查".into());
-        lines.push("| 代码 | 名称 | 成本 | 止损 | 距离 | 股数 | 状态 |".into());
+        lines.push("| 代码 | 名称 | 摊薄成本 | 止损 | 距离 | 股数 | 状态 |".into());
         lines.push("|------|------|------|------|------|------|------|".into());
         for p in positions {
             let (stop, dist) = match p.hard_stop {

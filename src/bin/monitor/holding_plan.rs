@@ -175,7 +175,9 @@ pub(super) fn prepare_tick_with(
                         match stock_analysis::monitor::trade_ledger::today_bought_quantities(db) {
                             Ok(locked) => locked,
                             Err(error) => {
-                                log::warn!("[T-03] T+1 锁定股数读取失败, 本轮按未锁定处理: {error}");
+                                log::warn!(
+                                    "[T-03] T+1 锁定股数读取失败, 本轮按未锁定处理: {error}"
+                                );
                                 Default::default()
                             }
                         }
@@ -520,18 +522,33 @@ fn prepare_fresh_subset(
             log::warn!("[T-03] code={} 成本价非法, 跳过", item.code);
             continue;
         }
+        // G1：用户快照里的 cost_price 是券商摊薄成本，不是剩余批次成本。
+        // FIFO 批次账本接入前，禁止用它推导止损/减仓/浮盈亏；持仓动作先不生成。
+        // 未来接入 FIFO 后可用 STOCK_ANALYSIS_FIFO_COST_READY=1 显式放行。
+        let fifo_cost_ready = std::env::var("STOCK_ANALYSIS_FIFO_COST_READY")
+            .map(|value| value == "1")
+            .unwrap_or(false);
+        if !fifo_cost_ready {
+            log::warn!(
+                "[T-03] code={} 成本口径=摊薄，跳过成本型持仓建议（等待 FIFO 批次成本）",
+                item.code
+            );
+            continue;
+        }
         let held_qty = u32::try_from(item.quantity).unwrap_or(u32::MAX);
         let stop = item.cost_price * 0.92;
         // T+1：当日买入的股数当天不能卖（A 股交割制度）。
         let locked = t1_locked.get(&item.code).copied().unwrap_or(0);
         let fully_locked = locked > 0 && locked >= item.quantity;
-        let (intent, pnl_pct) =
-            stock_analysis::decision::holding_plan::position_intent(
-                quote.price,
-                item.cost_price,
-                fully_locked,
-            );
+        let (intent, pnl_pct) = stock_analysis::decision::holding_plan::position_intent(
+            quote.price,
+            item.cost_price,
+            fully_locked,
+        );
         let intent = match intent {
+            stock_analysis::decision::holding_plan::PositionIntent::CostBasisUnavailable => {
+                push_templates::Intent::Hold
+            }
             stock_analysis::decision::holding_plan::PositionIntent::StopLossReview => {
                 push_templates::Intent::StopLossReview
             }
@@ -553,9 +570,9 @@ fn prepare_fresh_subset(
                 format!("浮盈 {pnl_pct:.1}% 触发减仓观察 (>+5%)")
             }
             push_templates::Intent::Add => format!("浮亏 {pnl_pct:.1}% 触发加仓观察 (<-3%)"),
-            push_templates::Intent::Hold if fully_locked && pnl_pct > 5.0 => format!(
-                "浮盈 {pnl_pct:.1}% 但当日买入 {locked} 股 T+1 锁定，今日不可卖"
-            ),
+            push_templates::Intent::Hold if fully_locked && pnl_pct > 5.0 => {
+                format!("浮盈 {pnl_pct:.1}% 但当日买入 {locked} 股 T+1 锁定，今日不可卖")
+            }
             push_templates::Intent::Hold => format!("浮盈 {pnl_pct:.1}%, 持有观望区间"),
             _ => unreachable!("T-03 只产出 StopLossReview/Reduce/Add/Hold"),
         };
@@ -584,8 +601,7 @@ fn prepare_fresh_subset(
             match db.get_conn() {
                 Ok(mut conn) => {
                     match stock_analysis::database::ticket_lifecycle::find_active_ticket(
-                        &mut conn,
-                        &item.code,
+                        &mut conn, &item.code,
                     ) {
                         Ok(Some(ticket)) => {
                             let mut missing = vec![
@@ -664,32 +680,25 @@ fn prepare_fresh_subset(
                                 .filter_map(|part| part.parse::<u32>().ok())
                                 .fold(0u32, |acc, value| acc * 60 + value);
                             let occurrence = 10 + minutes.saturating_sub(9 * 60 + 30) / 30;
-                            if let Err(error) = stock_analysis::monitor::ticket_evidence_bundle::write_bundle(
-                                std::path::Path::new("."),
-                                &mut conn,
-                                &bundle,
-                                occurrence.min(19),
-                            ) {
-                                log::warn!(
-                                    "[T-03] {} 证据包写入失败: {error}",
-                                    item.code
-                                );
+                            if let Err(error) =
+                                stock_analysis::monitor::ticket_evidence_bundle::write_bundle(
+                                    std::path::Path::new("."),
+                                    &mut conn,
+                                    &bundle,
+                                    occurrence.min(19),
+                                )
+                            {
+                                log::warn!("[T-03] {} 证据包写入失败: {error}", item.code);
                             }
                         }
-                        Ok(None) => log::debug!(
-                            "[T-03] {} 无活跃 ticket，证据包跳过",
-                            item.code
-                        ),
+                        Ok(None) => log::debug!("[T-03] {} 无活跃 ticket，证据包跳过", item.code),
                         Err(error) => log::warn!(
                             "[T-03] {} 活跃 ticket 读取失败，证据包跳过: {error}",
                             item.code
                         ),
                     }
                 }
-                Err(error) => log::warn!(
-                    "[T-03] {} 证据包取连接失败: {error}",
-                    item.code
-                ),
+                Err(error) => log::warn!("[T-03] {} 证据包取连接失败: {error}", item.code),
             }
         }
         let canonical = serde_json::json!({
