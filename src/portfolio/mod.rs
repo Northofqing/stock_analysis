@@ -4,6 +4,7 @@
 //! API 是纯函数，不定义 trait（单用户，单实现）。
 
 pub mod closing_valuation;
+pub mod fifo_cost;
 mod store;
 pub mod user_position_snapshot;
 pub use store::{live_rolling_sharpe, strategy_correlation_matrix};
