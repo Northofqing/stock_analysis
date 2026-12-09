@@ -121,3 +121,61 @@ fn performance_fixture() {
         );
     }
 }
+
+#[test]
+fn checkpoint_at_tail_is_accepted_without_skipping_suffix() {
+    let root = tempfile::tempdir().expect("TEST_CODE checkpoint root");
+    let path = root.path().join("TEST_CODE_checkpoint_tail.db");
+    let tail = seed(&path, &[1, 2, 3]);
+
+    let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+    let chain = load_chain_page(&mut conn, None, 10).unwrap();
+    let tail_hash = chain[2].record_hash.clone();
+    write_audit_validation_checkpoint(&mut conn, 3, &tail_hash, 3).unwrap();
+    let got = validate_data_acquisition_audit_chain_for_startup(&mut conn).unwrap();
+    assert_eq!(got, tail, "a checkpoint at the real tail must be accepted");
+}
+
+#[test]
+fn checkpoint_at_tail_with_forged_hash_is_rejected() {
+    let root = tempfile::tempdir().expect("TEST_CODE checkpoint root");
+    let path = root.path().join("TEST_CODE_checkpoint_forged.db");
+    let tail = seed(&path, &[1, 2, 3]);
+
+    let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+    write_audit_validation_checkpoint(&mut conn, 3, &"0".repeat(64), 3).unwrap();
+    let got = validate_data_acquisition_audit_chain_for_startup(&mut conn).unwrap();
+    assert_eq!(got, tail, "a forged tail checkpoint must not be returned");
+}
+
+#[test]
+fn stale_checkpoint_on_empty_chain_is_cleared() {
+    let root = tempfile::tempdir().expect("TEST_CODE checkpoint root");
+    let path = root.path().join("TEST_CODE_checkpoint_empty.db");
+    let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+    create_schema(&mut conn).unwrap();
+    write_audit_validation_checkpoint(&mut conn, 1, &"0".repeat(64), 1).unwrap();
+
+    let got = validate_data_acquisition_audit_chain_for_startup(&mut conn).unwrap();
+    assert_eq!(got, AUDIT_CHAIN_GENESIS);
+    assert!(load_audit_validation_checkpoint(&mut conn).unwrap().is_none());
+}
+
+#[test]
+fn checkpoint_must_bind_to_declared_tail_position() {
+    let root = tempfile::tempdir().expect("TEST_CODE checkpoint root");
+    let path = root.path().join("TEST_CODE_checkpoint.db");
+    let tail = seed(&path, &[1, 2, 3]);
+
+    let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+    let chain = load_chain_page(&mut conn, None, 10).unwrap();
+    let first_hash = chain[0].record_hash.clone();
+
+    // Forged checkpoint: claims all 3 rows are covered, but points to row 1.
+    write_audit_validation_checkpoint(&mut conn, 1, &first_hash, 3).unwrap();
+    let got = validate_data_acquisition_audit_chain_for_startup(&mut conn).unwrap();
+    assert_eq!(
+        got, tail,
+        "checkpoint pointing at row 1 must not cover rows 2..3"
+    );
+}
