@@ -16404,6 +16404,70 @@ fn fundamentals_cache_exists(date: &str, code: &str) -> bool {
         .exists()
 }
 
+/// 10:30/14:00 多周期推送的股票展示名：名称解析失败时仍保留代码，
+/// 但正常路径必须显示 `名称(代码)`，避免只有编号无法辨认。
+fn ticket_display_label(
+    code: &str,
+    names: &std::collections::HashMap<String, String>,
+) -> String {
+    match names.get(code).map(String::as_str).map(str::trim) {
+        Some(name) if !name.is_empty() => format!("{name}({code})"),
+        _ => code.to_string(),
+    }
+}
+
+/// 从本地已有名称列补齐展示名，覆盖 Gateway 名称解析降级/不完整的场景。
+/// 只读、只用于展示，不改变任何交易/证据身份；表缺失或查询失败只记日志。
+fn load_local_ticket_names(codes: &[String]) -> std::collections::HashMap<String, String> {
+    use diesel::RunQueryDsl as _;
+
+    let mut names = std::collections::HashMap::new();
+    if codes.is_empty() {
+        return names;
+    }
+    let Some(db) = stock_analysis::database::DatabaseManager::try_get() else {
+        return names;
+    };
+    let Ok(mut conn) = db.get_conn() else {
+        log::warn!("[多周期] 本地股票名称查询连接失败");
+        return names;
+    };
+    #[derive(diesel::QueryableByName)]
+    struct NameRow {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        code: String,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        name: String,
+    }
+    // 先持仓/快照，再观察清单/历史推送；entry 保留首个非空名称。
+    for table in [
+        "stock_position",
+        "user_position_snapshot_item",
+        "catalyst_watchlist_daily",
+        "pushed_stocks",
+    ] {
+        let sql = format!(
+            "SELECT code,name FROM {table} \
+             WHERE code = ? AND length(trim(name)) > 0 \
+             ORDER BY rowid DESC LIMIT 1"
+        );
+        for code in codes {
+            match diesel::sql_query(sql.as_str())
+                .bind::<diesel::sql_types::Text, _>(code)
+                .load::<NameRow>(&mut conn)
+            {
+                Ok(rows) => {
+                    for row in rows {
+                        names.entry(row.code).or_insert(row.name);
+                    }
+                }
+                Err(error) => log::debug!("[多周期] 本地名称来源 {table} 不可用: {error}"),
+            }
+        }
+    }
+    names
+}
+
 /// 7.4：交易日 10:30/14:00 各一次，给活跃票拉 60min/15min 多周期评估。
 /// 只推“命中数/信号/风险/是否共振”，不推建议入场价，也不参与触发。
 /// 每槽位写 marker，进程重启不重复推。
@@ -16468,6 +16532,24 @@ async fn intraday_multi_timeframe_loop() {
         if codes.is_empty() {
             continue;
         }
+        let mut ticket_names =
+            match push_templates::resolve_preopen_head_names(&codes).await {
+                Ok(names) => names,
+                Err(error) => {
+                    log::warn!("[多周期] Gateway 股票名称解析失败，回落本地名称: {error}");
+                    std::collections::HashMap::new()
+                }
+            };
+        for (code, name) in load_local_ticket_names(&codes) {
+            ticket_names.entry(code).or_insert(name);
+        }
+        if ticket_names.len() < codes.len() {
+            log::warn!(
+                "[多周期] 名称缺失 codes={} resolved={}",
+                codes.len(),
+                ticket_names.len()
+            );
+        }
         log::info!(
             "[多周期] date={date_text} slot={slot} 标的={}",
             codes.len()
@@ -16498,8 +16580,9 @@ async fn intraday_multi_timeframe_loop() {
                         .cloned()
                         .collect::<Vec<_>>()
                         .join("；");
+                    let label = ticket_display_label(code, &ticket_names);
                     lines.push(format!(
-                        "· {code} 命中{}/5｜{}｜{}｜{}",
+                        "· {label} 命中{}/5｜{}｜{}｜{}",
                         assessment.hit_count,
                         if signals.is_empty() { "—" } else { &signals },
                         if risk.is_empty() { "—" } else { &risk },
@@ -18371,5 +18454,21 @@ mod tests_v17_7_announcement_wiring {
             runtime_data_path(false, "event_bus"),
             std::path::PathBuf::from("data/event_bus")
         );
+    }
+}
+
+#[cfg(test)]
+mod tests_multi_timeframe_names {
+    use super::ticket_display_label;
+    use std::collections::HashMap;
+
+    #[test]
+    fn multi_timeframe_label_includes_name_and_falls_back_to_code() {
+        let names = HashMap::from([("002131".to_string(), "利欧股份".to_string())]);
+        assert_eq!(
+            ticket_display_label("002131", &names),
+            "利欧股份(002131)"
+        );
+        assert_eq!(ticket_display_label("603608", &names), "603608");
     }
 }
