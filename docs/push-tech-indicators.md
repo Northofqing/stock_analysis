@@ -10,7 +10,8 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 > **部署状态（2026-12-09 11:00 CST，已核对）**：当前运行根 binary 为
 > `f4dba7db09451b684d54afbce90fbb855fa4a31714d5b7cdf709f0ccce90a08e`，
 > PID `99619`，来源为 master `d638a71ab`（tag `release-20261209-integrated`
-> 基于 `f10b44ae9`，`d638a71ab` 追加技术指标文档和社保盘后脚本）。
+> 基于 `f10b44ae9`，`d638a71ab` 追加技术指标文档和社保盘后脚本）；随后
+> `39771ae79` 多周期推送股票名称改动已纳入同一 `f4dba7...` binary（重建 hash 不变）。
 > 包含 `16a8a9261` 的推送/ticket 冻结改动、`5034698af` 推送可靠性修复合并、
 > `f10b44ae9` 审计性能合并。
 > 当前 `data_mode=Degraded`，缺失 `Kline/MoneyFlow/News`；`paper_ledger_integrity_failure=0`。
