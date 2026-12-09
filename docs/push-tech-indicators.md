@@ -9,15 +9,19 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 
 > **部署状态（2026-12-09 11:00 CST，已核对）**：当前运行根 binary 为
 > `f4dba7db09451b684d54afbce90fbb855fa4a31714d5b7cdf709f0ccce90a08e`，
-> PID `99619`，来源为 master `d638a71ab`（tag `release-20261209-integrated`
+> PID `8944`，来源为 master `d638a71ab`（tag `release-20261209-integrated`
 > 基于 `f10b44ae9`，`d638a71ab` 追加技术指标文档和社保盘后脚本）；随后
 > `39771ae79` 多周期推送股票名称改动已纳入同一 `f4dba7...` binary（重建 hash 不变）。
 > 包含 `16a8a9261` 的推送/ticket 冻结改动、`5034698af` 推送可靠性修复合并、
 > `f10b44ae9` 审计性能合并。
-> 当前 `data_mode=Full`，缺失 `MoneyFlow`；`paper_ledger_integrity_failure=0`。
+> 11:45 午休窗口 `data_mode=Unsafe`，缺 `Quote/Kline/MoneyFlow/News/OrderBook`，
+> 属非连续竞价时段缺行情；`paper_ledger_integrity_failure=0`。
 > 绑定 root 为 `/Users/zhangzhen/.local/share/stock-analysis-runtime`；
-> LaunchAgent 仍被 bootout，当前是手工 PID `99619`，自动重启未恢复；
-> 需要在独立于 Hermes 网关的终端执行 `launchctl bootstrap` 恢复 KeepAlive。
+> monitor LaunchAgent plist 已禁用并移至
+> `/Users/zhangzhen/Library/LaunchAgents/com.stockanalysis.monitor.plist.disabled-20261209-manual`；
+> 当前是手工进程，使用 `scripts/deploy_monitor_manual.sh` 构建/停旧/启动/记录 pidfile。
+> 其他 launchd（grpc bridge、watchdog、acceptance、prediction-verify、weekly、
+> daily-bars）未移除。
 > 上一版 `2fa9b104...`/PID `83612` 已停止，保存在
 > `target/release/monitor.pre-d638-2fa9`；更早 `6ecfb8b6...` 保存在
 > `target/release/monitor.pre-integrated-20261209-6ecfb`；DB 备份为
