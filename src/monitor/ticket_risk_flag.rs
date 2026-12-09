@@ -94,8 +94,14 @@ impl RiskReport {
 }
 
 /// 从原文里抽命中处前后 `SNIPPET_RADIUS` 字（按字符，不按字节 —— 中文会被切碎）。
+#[cfg(test)]
 fn snippet_around(content: &str, needle: &str) -> Option<String> {
     let index = content.find(needle)?;
+    Some(snippet_at(content, index, needle))
+}
+
+/// 在已知命中位置 `index` 抽前后片段（供逐 occurrence 迭代复用）。
+fn snippet_at(content: &str, index: usize, needle: &str) -> String {
     let before: String = content[..index]
         .chars()
         .rev()
@@ -110,7 +116,86 @@ fn snippet_around(content: &str, needle: &str) -> Option<String> {
         .collect();
     let mut text = format!("{before}{needle}{after}");
     text = text.replace(['\n', '\r', '\t'], " ");
-    Some(text.trim().to_string())
+    text.trim().to_string()
+}
+
+/// 否定语境识别：命中关键词但原文实为「撤销/不存在/不减持」等 → 不是真风险。
+/// 按关键词定制（2026-12-08 审计：退市 54.8%、减持 45.3% 假阳性源于模板否定句）。
+/// 只收明确否定词，避免误抑真风险；立案/解禁/商誉/预亏 审计假阳性≈0，不额外抑制。
+fn is_negated(keyword: &str, snippet: &str) -> bool {
+    let has_any = |pats: &[&str]| pats.iter().any(|p| snippet.contains(p));
+    match keyword {
+        "退市" => {
+            // “撤销退市风险警示”只有在撤销已成功时才是否定；申请/拟撤销/未获批准/
+            // 尚未撤销/不会撤销都仍处于风险状态，不能吞掉真风险。
+            if snippet.contains("撤销") {
+                let still_risky = has_any(&[
+                    "申请", "拟", "尚未", "尚需", "待", "审核", "未被", "未撤销", "未获",
+                    "未通过", "未成功", "未完成", "驳回", "不予", "否决", "失败", "终止",
+                    "不会", "无法", "不能", "不确定", "存在不确定", "不存在",
+                ]);
+                return !still_risky;
+            }
+            has_any(&[
+                "不存在",
+                "不构成",
+                "未被",
+                "未触及",
+                "不触及",
+                "不会退市",
+                "不会触及退市",
+                "不会构成退市",
+                "不会被实施退市",
+            ])
+        }
+        "减持" => has_any(&[
+            "不减持",
+            "未减持",
+            "无减持",
+            "不存在减持",
+            "未实施减持",
+        ]),
+        "立案" => has_any(&["不予立案", "未立案", "不存在立案"]),
+        _ => false,
+    }
+}
+
+/// 在多段原文里逐 occurrence 找第一个*非否定*的关键词命中片段。
+/// 全为否定语境（如模板「不存在退市风险」）则返回 None → 该关键词不标雷。
+fn find_genuine_snippet(contents: &[&str], keyword: &str) -> Option<String> {
+    for content in contents {
+        let mut from = 0;
+        while let Some(rel) = content[from..].find(keyword) {
+            let index = from + rel;
+            from = index + keyword.len();
+            // 否定判断用*同句*上下文，避免邻句否定词渗入 20 字窗口误抑真风险。
+            if !is_negated(keyword, clause_around(content, index)) {
+                return Some(snippet_at(content, index, keyword));
+            }
+        }
+    }
+    None
+}
+
+/// 取命中位置所在*句子*（按 。；！？\n 及逗号/顿号/转折词边界），供否定判断；
+/// 不含跨句邻文。逗号边界很关键：同一句“不存在退市风险，但被实施……”不能把
+/// 后面的真风险一起抑掉。
+fn clause_around(content: &str, index: usize) -> &str {
+    let bounds = [
+        '。', '；', '！', '？', '\n', '，', ',', '、', '：', ':', '但', '却', '然',
+    ];
+    let start = content[..index]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| bounds.contains(c))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let end = content[index..]
+        .char_indices()
+        .find(|(_, c)| bounds.contains(c))
+        .map(|(i, _)| index + i)
+        .unwrap_or(content.len());
+    &content[start..end]
 }
 
 #[derive(QueryableByName)]
@@ -168,13 +253,8 @@ pub fn scan(db: &DatabaseManager, as_of: &str) -> Result<RiskReport, String> {
         };
         let mut hits: Vec<RiskHit> = Vec::new();
         for keyword in RISK_KEYWORDS {
-            let mut found: Option<String> = None;
-            for content in contents {
-                if let Some(snippet) = snippet_around(content, keyword) {
-                    found = Some(snippet);
-                    break;
-                }
-            }
+            // 逐 occurrence 跳过否定语境（模板「不存在退市风险」），取第一个真风险命中。
+            let found = find_genuine_snippet(contents, keyword);
             if let Some(snippet) = found {
                 hits.push(RiskHit {
                     ticket_id: ticket.id,
@@ -254,5 +334,85 @@ mod tests {
         for keyword in ["退市", "立案", "预亏", "商誉减值", "减持", "解禁"] {
             assert!(RISK_KEYWORDS.contains(&keyword), "缺关键词 {keyword}");
         }
+    }
+
+    // 2026-12-08 审计回归：退市 54.8% / 减持 45.3% 假阳性源于模板否定句。
+    #[test]
+    fn delist_negation_template_suppressed() {
+        let c = "本公司不存在退市风险，经营正常。";
+        assert!(find_genuine_snippet(&[c], "退市").is_none());
+        let c2 = "关于撤销退市风险警示的公告";
+        assert!(find_genuine_snippet(&[c2], "退市").is_none());
+    }
+
+    #[test]
+    fn delist_genuine_risk_kept() {
+        let c = "公司股票被实施退市风险警示。";
+        let s = find_genuine_snippet(&[c], "退市").expect("真退市风险应保留");
+        assert!(s.contains("退市"));
+    }
+
+    #[test]
+    fn skips_negation_then_finds_genuine_in_same_content() {
+        let c = "本公司不存在退市风险。另，公司股票被实施退市风险警示。";
+        let s = find_genuine_snippet(&[c], "退市").expect("应跳过否定取真命中");
+        assert!(s.contains("实施"), "应取真风险片段: {s}");
+    }
+
+    #[test]
+    fn reduction_negation_suppressed_genuine_kept() {
+        assert!(find_genuine_snippet(&["股东承诺不减持公司股份"], "减持").is_none());
+        assert!(find_genuine_snippet(&["减持计划时间届满未减持"], "减持").is_none());
+        let s = find_genuine_snippet(&["股东拟减持不超过2%股份"], "减持").expect("真减持应保留");
+        assert!(s.contains("减持"));
+    }
+
+    #[test]
+    fn is_negated_per_keyword() {
+        assert!(is_negated("退市", "撤销退市风险警示"));
+        assert!(is_negated("减持", "承诺不减持"));
+        assert!(!is_negated("退市", "被实施退市风险警示"));
+        assert!(!is_negated("解禁", "限售股解禁上市")); // 解禁审计假阳性≈0，不抑制
+    }
+
+    #[test]
+    fn genuine_after_negation_in_same_sentence_is_kept() {
+        let comma = "公司不存在退市风险，但公司股票被实施退市风险警示。";
+        let s = find_genuine_snippet(&[comma], "退市").expect("逗号后的真风险必须保留");
+        assert!(s.contains("实施"), "{s}");
+
+        let no_comma = "公司不存在退市风险但公司股票被实施退市风险警示。";
+        assert!(
+            find_genuine_snippet(&[no_comma], "退市").is_some(),
+            "转折词后的真风险必须保留"
+        );
+    }
+
+    #[test]
+    fn pending_or_rejected_withdrawal_is_not_negation() {
+        for text in [
+            "公司股票尚未撤销退市风险警示。",
+            "公司股票未被撤销退市风险警示。",
+            "公司股票未撤销退市风险警示。",
+            "公司股票不会撤销退市风险警示。",
+            "公司股票被实施退市风险警示，撤销申请已被驳回。",
+            "关于撤销退市风险警示尚需交易所审核的公告。",
+            "本次撤销退市风险警示存在不确定性。",
+            "公司股票被实施退市风险警示，撤销申请未成功。",
+            "退市风险不会消除。",
+        ] {
+            assert!(
+                find_genuine_snippet(&[text], "退市").is_some(),
+                "撤销未完成/被驳回/风险不会消除仍是真风险: {text}"
+            );
+        }
+        assert!(find_genuine_snippet(&["公司股票被实施退市风险警示。"], "退市").is_some());
+    }
+
+    #[test]
+    fn reduction_transition_in_same_sentence_is_kept() {
+        let c = "控股股东承诺不减持，其他股东拟减持不超过2%股份。";
+        let s = find_genuine_snippet(&[c], "减持").expect("其他股东真减持必须保留");
+        assert!(s.contains("拟减持"), "{s}");
     }
 }

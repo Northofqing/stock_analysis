@@ -53,11 +53,19 @@ fn render_report(report: &FeedbackReport, since: &str, row_count: usize) -> Stri
     if row_count < MIN_SAMPLES_CONCLUSION {
         text.push_str("\n样本不足 10 条，暂不给胜率结论 —— 继续积累。\n");
     } else {
+        // 2026-12-08：horizon 无结算样本（total=0）须显「无数据」，不能把默认 0.0 误显为 0% 胜率。
+        let fmt_rate = |rate: f64, n: u32| -> String {
+            if n == 0 {
+                "无数据".to_string()
+            } else {
+                format!("{:.0}%", rate * 100.)
+            }
+        };
         text.push_str(&format!(
-            "\n方向胜率：T+1 {:.0}% / T+3 {:.0}% / T+5 {:.0}%\n",
-            stats.t1_hit_rate * 100.,
-            stats.t3_hit_rate * 100.,
-            stats.t5_hit_rate * 100.
+            "\n方向胜率：T+1 {} / T+3 {} / T+5 {}\n",
+            fmt_rate(stats.t1_hit_rate, stats.t1_total),
+            fmt_rate(stats.t3_hit_rate, stats.t3_total),
+            fmt_rate(stats.t5_hit_rate, stats.t5_total),
         ));
         text.push_str(&format!(
             "波动：最大有利 {:+.1}% / 最大不利 {:+.1}% / 捕获率 {:.2}\n",
@@ -100,4 +108,33 @@ pub fn build_advice_feedback_report(
     let exec_rows = to_execution_rows(&rows);
     let report = evaluate(&exec_rows, &as_of.format("%Y-%m-%d").to_string());
     Ok(render_report(&report, since_business_date, rows.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t5_no_data_renders_wushuju_not_zero_percent() {
+        // 2026-12-08 审计回归：T+5 无结算数据须显「无数据」，不能把默认 0.0 误显为 0% 胜率。
+        let rows: Vec<ExecutionRow> = (0..12)
+            .map(|i| ExecutionRow {
+                plan_id: format!("p{i}"),
+                code: "000001".to_string(),
+                expected_price: 10.0,
+                actual_change_t1: Some(1.0),
+                actual_change_t3: Some(2.0),
+                actual_change_t5: None,
+                mfe: Some(3.0),
+                mae: Some(-1.0),
+                t1_special_case: None,
+            })
+            .collect();
+        let report = evaluate(&rows, "2026-12-08");
+        assert_eq!(report.stats.t5_total, 0);
+        let text = render_report(&report, "2026-11-01", rows.len());
+        assert!(text.contains("T+5 无数据"), "无 T+5 数据应显无数据: {text}");
+        assert!(!text.contains("T+5 0%"), "不应误显 0%: {text}");
+        assert!(text.contains("T+1 100%"), "T+1 有数据应显胜率: {text}");
+    }
 }

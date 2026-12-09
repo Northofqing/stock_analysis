@@ -1497,13 +1497,25 @@ fn render_data_mode_focus(params: &DataModeTextParams<'_>) -> String {
 }
 
 fn render_data_mode_body(params: &DataModeTextParams<'_>, account_status: Option<&str>) -> String {
-    let mut out = format!(
-        "📡 数据状态变更（{}）\n{} → {}\n受影响: {}\n输出限制:",
-        params.hhmm,
-        params.old.map(DataMode::label).unwrap_or("未建立"),
-        params.new.label(),
-        params.missing_items,
-    );
+    // 2026-12-08：模式无变化（BR-135 缺项指纹变化触发）不应谎称「状态变更 prev→new」，
+    // 改「数据状态持续（缺项更新）」诚实表达；模式真切换才用「变更」。
+    let unchanged = params.old.map(DataMode::label) == Some(params.new.label());
+    let mut out = if unchanged {
+        format!(
+            "📡 数据状态持续（{}）\n{}（模式无变化，缺项更新）\n受影响: {}\n输出限制:",
+            params.hhmm,
+            params.new.label(),
+            params.missing_items,
+        )
+    } else {
+        format!(
+            "📡 数据状态变更（{}）\n{} → {}\n受影响: {}\n输出限制:",
+            params.hhmm,
+            params.old.map(DataMode::label).unwrap_or("未建立"),
+            params.new.label(),
+            params.missing_items,
+        )
+    };
     append_data_mode_restrictions(&mut out, params.restrictions);
     if let Some(account_status) = account_status {
         out.push_str(&format!("\n账户状态: {}", account_status));
@@ -4203,9 +4215,19 @@ pub fn load_news_catalyst_snapshot_real(hhmm: &str) -> Result<NewsCatalystSnapsh
             top.board_change_pct,
             stocks.len()
         );
+        // 2026-12-08 审计：B-002 曾把无关新闻硬配板块（SHIBOR 利率→AI手机）。
+        // news↔board 相关性门：新闻文本不含板块名/词干时标注「关联未核验」，不伪装成板块催化。
+        let headline = if stock_analysis::market_analyzer::sector_monitor::news_match(
+            &top.news_title,
+            &top.board_name,
+        ) {
+            top.news_title.clone()
+        } else {
+            format!("{}（⚠ 新闻与板块关联未核验）", top.news_title)
+        };
         return Ok(NewsCatalystSnapshot {
             hhmm: hhmm.to_string(),
-            headline: top.news_title.clone(),
+            headline,
             // CR-3 (review): board_name 已经是纯板块名 (CR-2 修复), 不再加 [板块联动] 前缀
             theme: top.board_name.clone(),
             stocks,
@@ -28311,6 +28333,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unchanged_data_mode_renders_persistent_not_transition() {
+        // 2026-12-08 审计回归：模式无变化（BR-135 缺项更新触发）不应谎称「状态变更 prev→new」。
+        let same = render_data_mode(
+            "00:18",
+            Some(DataMode::Unsafe),
+            DataMode::Unsafe,
+            "Quote/MoneyFlow/News/OrderBook",
+            &[],
+            None,
+        );
+        assert!(same.contains("数据状态持续"), "应标持续: {same}");
+        assert!(same.contains("模式无变化"), "应明示模式无变化: {same}");
+        assert!(!same.contains("数据状态变更"), "不应谎称变更: {same}");
+        assert!(!same.contains("Unsafe → Unsafe"), "不应有 prev→new 箭头: {same}");
+        // 模式真切换仍用「变更」。
+        let changed = render_data_mode(
+            "09:00",
+            Some(DataMode::Full),
+            DataMode::Degraded,
+            "OrderBook",
+            &[],
+            None,
+        );
+        assert!(changed.contains("数据状态变更"), "真切换应标变更: {changed}");
+    }
+
     #[tokio::test]
     #[serial_test::serial(cooldown_memo)]
     async fn br135_changed_unsafe_facts_use_governed_status_delivery() {
@@ -28518,9 +28567,12 @@ mod tests {
             &["禁出价格型建议".to_string(), "仅保留风险类推送".to_string()],
             Some("Quote 恢复后"),
         );
-        assert!(text.contains("📡 数据状态变更（10:23）"));
-        assert!(text.contains("Unsafe → Unsafe"));
-        assert!(!text.contains("数据状态持续异常"));
+        // 2026-12-08：模式无变化（仅缺项指纹变化）不得再谎称 prev→new；
+        // 旧断言已随契约更新，但仍保留“不是周期性外部提醒”的原测试意图。
+        assert!(text.contains("📡 数据状态持续（10:23）"));
+        assert!(text.contains("模式无变化"));
+        assert!(!text.contains("Unsafe → Unsafe"));
+        assert!(!text.contains("数据状态变更"));
         assert!(!text.contains("提醒频率"));
     }
 

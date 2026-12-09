@@ -225,7 +225,9 @@ impl PriceLine {
             format!("{base}\n  {}", self.position_note)
         };
         if let Some(note) = &self.tech_note {
-            rendered.push_str(&format!("\n  {note}"));
+            // 2026-12-08：tech_note 来自 volume_price_before（上一根日线）；周一/节假日后
+            // 不是“昨日”，统一标“上一交易日”，避免日期误导。
+            rendered.push_str(&format!("\n  上一交易日{note}"));
         }
         if let Some(note) = &self.plan_note {
             rendered.push_str(&format!("\n  {note}"));
@@ -269,7 +271,8 @@ impl TrendReviewLine {
             out.push_str(&format!("\n  {}", self.position_note));
         }
         if let Some(note) = &self.tech_note {
-            out.push_str(&format!("\n  {note}"));
+            // 2026-12-08：上一交易日日线量价（同 EmotionLine）。
+            out.push_str(&format!("\n  上一交易日{note}"));
         }
         if let Some(note) = &self.plan_note {
             out.push_str(&format!("\n  {note}"));
@@ -738,6 +741,14 @@ pub fn build(
     })
     .unwrap_or_default();
 
+    // 2026-12-08：缓存竞价采集的权威 code→name（含无活跃票的轮动新票），
+    // 供 resolve_name 覆盖突破/观察池裸代码。批量建一次表、单事务写入。
+    let names: Vec<(String, String)> = rows
+        .iter()
+        .map(|row| (row.code.clone(), row.name.clone()))
+        .collect();
+    crate::monitor::buy_zone::cache_stock_names(&mut conn, &names);
+
     for row in rows {
         let ticket = match ticket_lifecycle::find_active_ticket(&mut conn, &row.code) {
             Ok(Some(ticket)) => ticket,
@@ -1051,6 +1062,7 @@ mod tests {
         };
         let text = line.render_as(OutputKind::ReferencePrice);
         assert!(text.contains("竞价量比 1.32"));
+        assert!(text.contains("上一交易日竞价量比 1.32"));
         assert!(text.contains("量价 放量上涨"));
         assert!(!text.contains("MACD"));
         assert!(!text.contains("KDJ"));

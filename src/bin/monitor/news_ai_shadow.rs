@@ -837,6 +837,9 @@ async fn assess_candidate(
         &candidate.target_code,
     )
     .map_err(|error| error.to_string())?;
+    let legacy_source_provider = fact.provider_tag().to_owned();
+    let legacy_source_item_id = fact.item_id().to_owned();
+    let legacy_target_code = fact.target_code().to_owned();
     // This indexed read is a scheduling hint for a counted decision that can
     // never be reopened under the frozen identity. Every nonterminal state
     // still takes the fully validated BR-172 audit path below.
@@ -854,15 +857,32 @@ async fn assess_candidate(
     let result = analyzer
         .assess_if_absent(
             candidate.identity.clone(),
-            |identity| async move {
-                tokio::task::spawn_blocking(move || {
-                    stock_analysis::database::get_db()
-                        .load_audited_news_ai_assessment_for_identity(&identity)
-                })
-                .await
-                .map_err(|e| format!("assessment identity lookup task failed: {e}"))?
-                .map(|existing| existing.is_some())
-                .map_err(|e| e.to_string())
+            |identity| {
+                let source_provider = legacy_source_provider.clone();
+                let source_item_id = legacy_source_item_id.clone();
+                let target_code = legacy_target_code.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let db = stock_analysis::database::get_db();
+                        // V2/V3 profile 切换会改变 identity digest；先按 source item
+                        // 查旧版本已投递事件，避免升级窗口重复调模型/重复推送。
+                        if db
+                            .has_delivered_news_ai_for_source_item(
+                                &source_provider,
+                                &source_item_id,
+                                &target_code,
+                            )
+                            .map_err(|e| e.to_string())?
+                        {
+                            return Ok(true);
+                        }
+                        db.load_audited_news_ai_assessment_for_identity(&identity)
+                            .map(|existing| existing.is_some())
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(|e| format!("assessment identity lookup task failed: {e}"))?
+                }
             },
             |identity| async move {
                 prepare_candidate_request(fact, &candidate.target_code, identity).await

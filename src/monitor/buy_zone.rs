@@ -65,6 +65,52 @@ fn bar_is_limit_up(
     }
 }
 
+/// 从 `stock_daily` 按连续涨停重算某票在 `as_of`（含）之前的连板数。
+///
+/// 这是 P01 展示用的真值口径：不能读 `limit_up_pool_daily.streak`，因为那张表
+/// 只是上游 `LimitPoolEntry.streak` 的转存，且按代码取最近一条会拿到断板前的
+/// 陈旧值。这里只取 `as_of` 当日及之前最近的日线，遇到第一根非涨停即停止。
+/// `None` 表示没有日线数据；`Some(0)` 表示有日线但当前不在连板。
+pub fn limit_up_streak_before(
+    conn: &mut SqliteConnection,
+    code: &str,
+    as_of: &str,
+) -> Result<Option<u32>, String> {
+    #[derive(QueryableByName)]
+    struct StreakBar {
+        #[diesel(sql_type = Nullable<Double>)]
+        close: Option<f64>,
+        #[diesel(sql_type = Nullable<Double>)]
+        pct_chg: Option<f64>,
+        #[diesel(sql_type = Nullable<Double>)]
+        limit_up_price: Option<f64>,
+    }
+    let bars: Vec<StreakBar> = diesel::sql_query(
+        "SELECT d.close, d.pct_chg, f.limit_up AS limit_up_price \
+           FROM stock_daily d \
+           LEFT JOIN trading_fact_snapshot f \
+             ON f.code = d.code AND f.trade_date = d.date \
+          WHERE d.code = ? AND d.date <= ? \
+          ORDER BY d.date DESC LIMIT ?",
+    )
+    .bind::<Text, _>(code)
+    .bind::<Text, _>(as_of)
+    .bind::<diesel::sql_types::BigInt, _>(LOOKBACK_DAYS)
+    .load(conn)
+    .map_err(|e| format!("{code} 读取连板日线失败: {e}"))?;
+    if bars.is_empty() {
+        return Ok(None);
+    }
+    let threshold = limit_up_threshold(code);
+    let streak = bars
+        .iter()
+        .take_while(|row| {
+            bar_is_limit_up(row.close, row.pct_chg, row.limit_up_price, threshold)
+        })
+        .count();
+    Ok(Some(streak as u32))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trend {
     Bullish,
@@ -125,20 +171,23 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
-/// 查股票名称：按可信度依次查四张表，都没有就返回 None（不编造，BR-222）。
+/// 查股票名称：按可信度依次查多张表，都没有就返回 None（不编造，BR-222）。
 ///
 /// 为什么不是一个统一的股票主表：库里没有这张表。名称只散落在
 /// 持仓、持仓快照、推送记录、催化剂观察里，所以按"离当前状态最近"的顺序查。
+/// 2026-12-08：增 stock_name 缓存表（竞价采集写入的权威 code→name），
+/// 覆盖板块轮动新票——它们不在持仓/推送/F10 里，此前突破/观察池只能显代码。
 pub fn resolve_name(conn: &mut SqliteConnection, code: &str) -> Option<String> {
     #[derive(QueryableByName)]
     struct NameRow {
         #[diesel(sql_type = Text)]
         name: String,
     }
-    const SOURCES: [&str; 4] = [
+    const SOURCES: [&str; 5] = [
         "stock_position",
         "user_position_snapshot_item",
         "pushed_stocks",
+        "stock_name",
         "catalyst_watchlist_daily",
     ];
     for table in SOURCES {
@@ -158,6 +207,49 @@ pub fn resolve_name(conn: &mut SqliteConnection, code: &str) -> Option<String> {
     // 正文头部固定带名称：`☆经营分析☆ ◇000701 厦门信达 更新日期：…◇`。
     // 这是权威数据源自带的字段，不是推导值（BR-222 允许）。
     name_from_f10(conn, code)
+}
+
+/// 缓存竞价采集的股票名称（权威 code→name），供 resolve_name 覆盖板块轮动新票。
+/// 空名/名==代码 不写（不编造，BR-222）。
+pub fn cache_stock_name(conn: &mut SqliteConnection, code: &str, name: &str) {
+    cache_stock_names(conn, &[(code.to_owned(), name.to_owned())]);
+}
+
+/// 批量缓存名称：建表一次、单事务写入，避免 09:25 逐票 DDL/自动提交。
+/// 空名/名==代码跳过（不编造，BR-222）；失败只记日志，不阻断竞价定价。
+pub fn cache_stock_names(conn: &mut SqliteConnection, rows: &[(String, String)]) {
+    let rows: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|(code, name)| (code.as_str(), name.trim()))
+        .filter(|(code, name)| !name.is_empty() && *name != *code)
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    if let Err(error) = diesel::sql_query(
+        "CREATE TABLE IF NOT EXISTS stock_name \
+         (code TEXT PRIMARY KEY, name TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    )
+    .execute(conn)
+    {
+        log::warn!("[stock_name] 建表失败: {error}");
+        return;
+    }
+    let now = chrono::Local::now().to_rfc3339();
+    if let Err(error) = conn.transaction::<(), diesel::result::Error, _>(|conn| {
+        for (code, name) in &rows {
+            diesel::sql_query(
+                "INSERT OR REPLACE INTO stock_name (code, name, updated_at) VALUES (?1, ?2, ?3)",
+            )
+            .bind::<Text, _>(*code)
+            .bind::<Text, _>(*name)
+            .bind::<Text, _>(&now)
+            .execute(conn)?;
+        }
+        Ok(())
+    }) {
+        log::warn!("[stock_name] 批量缓存失败: {error}");
+    }
 }
 
 /// 从 `stock_f10_profile.content` 头部解析股票名称。
@@ -555,5 +647,53 @@ mod tests {
         // 有精确价时以精确价为准，即使 pct 看起来够 10cm。
         assert!(!bar_is_limit_up(Some(10.50), Some(10.0), Some(10.80), 9.85));
         assert!(bar_is_limit_up(Some(10.80), Some(10.0), Some(10.80), 9.85));
+    }
+
+    #[test]
+    fn cache_stock_name_then_resolve_covers_rotation_stock() {
+        // 2026-12-08 审计回归：板块轮动新票（000729）此前 5 源全空只能显代码。
+        let mut conn = SqliteConnection::establish(":memory:").expect("memory db");
+        cache_stock_name(&mut conn, "000729", "燕京啤酒");
+        assert_eq!(resolve_name(&mut conn, "000729").as_deref(), Some("燕京啤酒"));
+        // 空名 / 名==代码 不写（不编造，BR-222）。
+        cache_stock_name(&mut conn, "000001", "");
+        cache_stock_name(&mut conn, "000002", "000002");
+        assert_eq!(resolve_name(&mut conn, "000001"), None);
+        assert_eq!(resolve_name(&mut conn, "000002"), None);
+        // 更新覆盖（INSERT OR REPLACE）。
+        cache_stock_name(&mut conn, "000729", "燕京啤酒A");
+        assert_eq!(resolve_name(&mut conn, "000729").as_deref(), Some("燕京啤酒A"));
+    }
+
+    #[test]
+    fn limit_up_streak_is_recomputed_from_daily_bars() {
+        use diesel::connection::SimpleConnection;
+        let mut conn = SqliteConnection::establish(":memory:").expect("memory db");
+        conn.batch_execute(
+            "CREATE TABLE stock_daily (date TEXT, code TEXT, close REAL, pct_chg REAL);\
+             CREATE TABLE trading_fact_snapshot (code TEXT, trade_date TEXT, limit_up REAL);\
+             INSERT INTO stock_daily(date, code, close, pct_chg) VALUES \
+               ('2026-12-01', '000001', 10.0, 10.0), \
+               ('2026-12-02', '000001', 11.0, 10.0), \
+               ('2026-12-03', '000001', 11.33, 3.0);",
+        )
+        .expect("fixture");
+        // 两根连续涨停；12-03 断板后归零，不能回退到旧连板。
+        assert_eq!(
+            limit_up_streak_before(&mut conn, "000001", "2026-12-02").expect("streak"),
+            Some(2)
+        );
+        assert_eq!(
+            limit_up_streak_before(&mut conn, "000001", "2026-12-03").expect("streak"),
+            Some(0)
+        );
+        assert_eq!(
+            limit_up_streak_before(&mut conn, "000001", "2026-12-04").expect("streak"),
+            Some(0)
+        );
+        assert_eq!(
+            limit_up_streak_before(&mut conn, "999999", "2026-12-04").expect("streak"),
+            None
+        );
     }
 }

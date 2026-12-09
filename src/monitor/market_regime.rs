@@ -370,9 +370,12 @@ pub fn streak_with_source_on(
         streak: Option<i32>,
     }
     let row: Option<StreakRow> = diesel::sql_query(
-        "SELECT trade_date, streak FROM limit_up_pool_daily \
-          WHERE trade_date <= ?1 AND code = ?2 \
-          ORDER BY trade_date DESC LIMIT 1",
+        "WITH latest AS ( \
+             SELECT MAX(trade_date) AS trade_date FROM limit_up_pool_daily WHERE trade_date <= ?1 \
+         ) \
+         SELECT p.trade_date, p.streak FROM limit_up_pool_daily p \
+          WHERE p.trade_date = (SELECT trade_date FROM latest) AND p.code = ?2 \
+          LIMIT 1",
     )
     .bind::<Text, _>(date)
     .bind::<Text, _>(code)
@@ -442,5 +445,16 @@ mod tests {
         assert_eq!(streak_on(&mut conn, "2026-10-26", "001216"), Some(1));
         assert_eq!(streak_on(&mut conn, "2026-10-25", "001216"), Some(4));
         assert_eq!(streak_on(&mut conn, "2026-10-22", "001216"), None);
+        // 该票最后一行早于全市场最新快照，说明已断板/不在池：必须 None，
+        // 不能回退到旧快照的 4。
+        diesel::sql_query(
+            "INSERT INTO limit_up_pool_daily (trade_date, code, streak) VALUES (?1, ?2, ?3)",
+        )
+        .bind::<Text, _>("2026-10-23")
+        .bind::<Text, _>("002001")
+        .bind::<Integer, _>(4)
+        .execute(&mut conn)
+        .expect("insert stale stock");
+        assert_eq!(streak_on(&mut conn, "2026-10-26", "002001"), None);
     }
 }

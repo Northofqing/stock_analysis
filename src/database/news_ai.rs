@@ -2602,6 +2602,43 @@ impl DatabaseManager {
         load_audited_news_ai_assessment_for_identity_on_conn(&mut conn, identity)
     }
 
+    /// 旧 V1/V2 分析也已投递过同一 source item 时，升级 V3 profile 后不能再次
+    /// 调模型/重复推送。只把已投递事件计入，未投递的旧评估仍由 recovery 处理。
+    pub fn has_delivered_news_ai_for_source_item(
+        &self,
+        source_provider: &str,
+        source_item_id: &str,
+        target_code: &str,
+    ) -> NewsAiAssessmentAuditResult<bool> {
+        let mut conn = self
+            .get_conn()
+            .map_err(|error| NewsAiAssessmentAuditError::Connection(error.to_string()))?;
+        #[derive(QueryableByName)]
+        struct ExistsRow {
+            #[diesel(sql_type = BigInt)]
+            one: i64,
+        }
+        // 先用索引查 source item；只有命中才做全链校验，避免每个新候选都 O(N) 全表校验。
+        let exists: Option<ExistsRow> = diesel::sql_query(
+            "SELECT 1 AS one FROM news_ai_assessment a \
+             JOIN news_ai_delivery_event e ON e.assessment_id = a.assessment_id \
+             WHERE a.source_provider = ?1 AND a.source_item_id = ?2 AND a.target_code = ?3 \
+               AND e.state IN ('delivered', 'prediction_linked', 'reserved', 'sink_started', 'post_sink_recovery') \
+             LIMIT 1",
+        )
+        .bind::<Text, _>(source_provider)
+        .bind::<Text, _>(source_item_id)
+        .bind::<Text, _>(target_code)
+        .get_result(&mut conn)
+        .optional()
+        .map_err(NewsAiAssessmentAuditError::from)?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        validate_news_ai_assessment_chain(&mut conn)?;
+        Ok(true)
+    }
+
     pub fn is_news_ai_terminal_denial_for_identity(
         &self,
         identity: &NewsAiIdentityV3,

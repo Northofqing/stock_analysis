@@ -79,6 +79,20 @@ pub const NEWS_AI_SYSTEM_PROMPT_V1: &str = concat!(
     "confidence must be an integer from 0 through 100."
 );
 
+/// 2026-12-08 审计：32% 卡片分析正文为英文（模型随英文新闻输出英文）。
+/// V2 = V1 + 强制简体中文输出 core_logic/uncertainty。V1 保留供 legacy receipt 校验。
+pub const NEWS_AI_SYSTEM_PROMPT_V2: &str = concat!(
+    "You are an evidence-bound A-share news analyst. ",
+    "Use only the supplied normalized evidence. ",
+    "Do not infer missing facts or provide trading instructions. ",
+    "Return exactly one JSON object with no markdown and exactly these fields: ",
+    "{\"impact\":\"major_negative|negative|neutral|positive|major_positive\",",
+    "\"confidence\":0,\"uncertainty\":\"non-empty text\",",
+    "\"core_logic\":\"non-empty text\"}. ",
+    "confidence must be an integer from 0 through 100. ",
+    "Write core_logic and uncertainty in Simplified Chinese (简体中文) regardless of the source news language; do not output English analysis prose (stock codes and proper nouns excepted)."
+);
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum NewsAiError {
     #[error("news evidence mismatch: {0}")]
@@ -498,6 +512,11 @@ impl AdmittedNewsFact {
         self.batch.provider
     }
 
+    /// 数据库 source_provider 的规范化标签；bin 侧 legacy dedup 需要与 `source_identity_from_fact` 同口径。
+    pub fn provider_tag(&self) -> &'static str {
+        provider_tag(self.provider())
+    }
+
     pub fn source(&self) -> &str {
         &self.batch.source
     }
@@ -824,7 +843,7 @@ impl NewsAiAnalysisProfile {
         let profile = Self {
             analysis_version: NEWS_AI_ANALYSIS_VERSION.to_owned(),
             prompt_contract: "news_ai_normalized_prompt_v2_strict_output_v1".to_owned(),
-            system_sha256: sha256_hex(NEWS_AI_SYSTEM_PROMPT_V1.as_bytes()),
+            system_sha256: sha256_hex(NEWS_AI_SYSTEM_PROMPT_V2.as_bytes()),
             model_provider: provider.to_owned(),
             configured_model: model.to_owned(),
             model_profile_revision: "receipt_bearing_json_v1".to_owned(),
@@ -852,7 +871,10 @@ impl NewsAiAnalysisProfile {
         if self.is_critical() || self.is_global_critical() {
             return Ok(());
         }
-        if self.system_sha256 != sha256_hex(NEWS_AI_SYSTEM_PROMPT_V1.as_bytes()) {
+        // V1 = legacy（旧 receipt 兼容校验）；V2 = 新分析（强制中文输出）。
+        if self.system_sha256 != sha256_hex(NEWS_AI_SYSTEM_PROMPT_V1.as_bytes())
+            && self.system_sha256 != sha256_hex(NEWS_AI_SYSTEM_PROMPT_V2.as_bytes())
+        {
             return Err(NewsAiError::AnalysisAuditFailed(
                 "unsupported prompt system contract".to_owned(),
             ));
@@ -1333,9 +1355,12 @@ impl NewsAiAssessment {
     ) -> Result<Self, NewsAiError> {
         let receipt = receipt.ok_or(NewsAiError::ModelReceiptMissing)?;
         let prompt_hash = sha256_hex(request.normalized_prompt().as_bytes());
-        if receipt.system_sha256 != sha256_hex(NEWS_AI_SYSTEM_PROMPT_V1.as_bytes()) {
+        // 接受 V1（legacy）与 V2（新分析）系统 prompt 哈希。
+        if receipt.system_sha256 != sha256_hex(NEWS_AI_SYSTEM_PROMPT_V1.as_bytes())
+            && receipt.system_sha256 != sha256_hex(NEWS_AI_SYSTEM_PROMPT_V2.as_bytes())
+        {
             return Err(NewsAiError::ModelUnavailable(
-                "model receipt system hash differs from NewsAI v1 instruction".to_owned(),
+                "model receipt system hash differs from NewsAI instructions".to_owned(),
             ));
         }
         if receipt.user_sha256 != prompt_hash {
@@ -1361,6 +1386,24 @@ impl NewsAiAssessment {
             receipt,
         })
     }
+
+    /// live 新分析必须绑定当前 profile 的系统 prompt；legacy V1 receipt 只允许走
+    /// `try_from_persisted` 恢复路径。`from_model_response` 保留为旧测试/兼容入口。
+    pub fn from_model_response_with_system(
+        request: &NewsAiRequest,
+        response: &str,
+        receipt: Option<ModelCallReceipt>,
+        expected_system: &str,
+    ) -> Result<Self, NewsAiError> {
+        let assessment = Self::from_model_response(request, response, receipt)?;
+        if assessment.receipt.system_sha256 != sha256_hex(expected_system.as_bytes()) {
+            return Err(NewsAiError::ModelUnavailable(
+                "model receipt system hash differs from expected live prompt".to_owned(),
+            ));
+        }
+        Ok(assessment)
+    }
+
 
     pub fn assessment_id(&self) -> &str {
         &self.assessment_id
@@ -1417,7 +1460,9 @@ impl NewsAiAssessment {
             ));
         }
         let receipt = ModelCallReceipt::try_from_persisted(input.receipt)?;
-        if receipt.system_sha256() != sha256_hex(NEWS_AI_SYSTEM_PROMPT_V1.as_bytes())
+        // 恢复校验接受 V1（legacy receipt）与 V2（新 receipt）系统哈希。
+        if (receipt.system_sha256() != sha256_hex(NEWS_AI_SYSTEM_PROMPT_V1.as_bytes())
+            && receipt.system_sha256() != sha256_hex(NEWS_AI_SYSTEM_PROMPT_V2.as_bytes()))
             || receipt.user_sha256() != input.normalized_prompt_sha256
         {
             return Err(NewsAiError::AnalysisAuditFailed(
@@ -2259,8 +2304,9 @@ impl NewsAIAnalyzer {
         }
         let completed = tokio::time::timeout(
             std::time::Duration::from_secs(MODEL_CALL_TIMEOUT_SECONDS),
+            // 新分析使用 V2（强制中文输出 core_logic/uncertainty）。
             self.provider
-                .chat_json_with_receipt(NEWS_AI_SYSTEM_PROMPT_V1, request.normalized_prompt()),
+                .chat_json_with_receipt(NEWS_AI_SYSTEM_PROMPT_V2, request.normalized_prompt()),
         )
         .await
         .map_err(|_| {
@@ -2292,11 +2338,16 @@ fn assessment_from_receipt_bearing_json(
     let (_parsed, raw_response, provider_receipt) = completed.into_parts();
     let receipt = ModelCallReceipt::try_from_provider(
         provider_receipt,
-        NEWS_AI_SYSTEM_PROMPT_V1,
+        NEWS_AI_SYSTEM_PROMPT_V2,
         request.normalized_prompt(),
         &raw_response,
     )?;
-    NewsAiAssessment::from_model_response(request, &raw_response, Some(receipt))
+    NewsAiAssessment::from_model_response_with_system(
+        request,
+        &raw_response,
+        Some(receipt),
+        NEWS_AI_SYSTEM_PROMPT_V2,
+    )
 }
 
 fn model_call_error(error: LlmError) -> NewsAiError {
