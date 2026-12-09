@@ -7,19 +7,22 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 
 F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中异动告警也一并只展示量价描述；全量 MACD/KDJ/SKDJ/RSI/5日量比只保留在技术卡/分析层。
 
-> **部署状态（2026-12-07 17:23 CST，已核对）**：当前运行根 binary 为
-> `1047560eac3fcd7e300e9ab6d5d945e3f9621b1bf9314d405eba30ae06bb390c`，
-> PID `25857`，来源为当前工作区（HEAD `3270690e0`，含 `f9fdf3ee9` 竞价文案修复
-> 与 `77678b68c` 持仓技术注入口封死）。此前 `3c8f...`/PID `9220` 已停止。
-> 绑定 root 仍为 `/Users/zhangzhen/.local/share/stock-analysis-runtime`；
-> LaunchAgent 尚未加载，仍是手工进程，自动重启未恢复。
-> 未加载原因已确认：当前 Hermes 会话执行 `launchctl bootstrap` 会被网关安全策略拦截，
-> 不是 plist/disabled 问题；需要在独立终端执行授权维护。
-> 严格版已移除持仓摘要的 MA20/ATR 技术参考，并移除竞价正文的 `ma 回踩` 文案。
-> 「只展示量价描述」「量比(含当日)」「RSI≥25 守门」、P1 的 `pct_chg` 未知状态、
+> **部署状态（2026-12-09 09:48 CST，已核对）**：当前运行根 binary 为
+> `2fa9b1043ac566e88ff64707a4d8b2e2cdfc53dfd7d7091c7e901f85c5ae9c65`，
+> PID `83612`，来源为 master `f10b44ae9`（tag `release-20261209-integrated`），
+> 包含 `16a8a9261` 的推送/ticket 冻结改动、`5034698af` 推送可靠性修复合并、
+> `f10b44ae9` 审计性能合并。
+> 当前 `data_mode=Degraded`，缺失 `MoneyFlow/News`；`paper_ledger_integrity_failure=0`。
+> 绑定 root 为 `/Users/zhangzhen/.local/share/stock-analysis-runtime`；
+> LaunchAgent 仍被 bootout，当前是手工 PID `83612`，自动重启未恢复；
+> 需要在独立于 Hermes 网关的终端执行 `launchctl bootstrap` 恢复 KeepAlive。
+> 此前 `6ecfb8b6...`/旧进程已停止；旧 binary 留存于
+> `target/release/monitor.pre-integrated-20261209-6ecfb`，DB 备份为
+> `data/backup/stock_analysis-20261209-0931-pre-integrated.db`。
+> 严格版仍保留：持仓摘要移除 MA20/ATR 技术参考、竞价正文移除 `ma 回踩` 文案、
+> 主推送只展示量价描述；「量比(含当日)」「RSI≥25 守门」、P1 `pct_chg` 未知状态、
 > `external_bars_import` 保留 `pct_chg`、`ticket_regime`/`ticket_card`/`buy_zone`
-> 优先用精确涨停价、`ticket_card` 和 `buy_zone` 的 `adjustment_gap` 标记
-> 均已进入这个 binary；golden 回归已入库，不属于运行 binary。
+> 优先精确涨停价、`adjustment_gap` 标记均已进入此 binary。
 > activation/selection-v2 仍未重发。
 
 ## 1. 数据口径
