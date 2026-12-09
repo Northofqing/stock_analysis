@@ -46,6 +46,9 @@ pub struct EffectiveSellablePosition {
     pub basis: Money,
     pub buy_fee: Money,
     pub first_buy_date: NaiveDate,
+    /// `effective:<paper_trade_id>` lot identities that make up this position.
+    /// Empty for legacy callers that do not need decision linkage.
+    pub lot_ids: Vec<String>,
 }
 impl OpeningInventorySample {
     pub fn sellable_positions(&self) -> Result<Vec<EffectiveSellablePosition>, LedgerError> {
@@ -64,6 +67,7 @@ impl OpeningInventorySample {
                         basis: Money::ZERO,
                         buy_fee: Money::ZERO,
                         first_buy_date: lot.acquired_on,
+                        lot_ids: Vec::new(),
                     });
             group.quantity = group
                 .quantity
@@ -72,6 +76,7 @@ impl OpeningInventorySample {
             group.basis = group.basis.add(lot.basis_price.mul(lot.quantity)?)?;
             group.buy_fee = group.buy_fee.add(lot.buy_fee_remaining)?;
             group.first_buy_date = group.first_buy_date.min(lot.acquired_on);
+            group.lot_ids.push(lot.lot_id.clone());
         }
         Ok(groups.into_values().collect())
     }

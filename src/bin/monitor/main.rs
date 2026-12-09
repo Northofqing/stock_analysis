@@ -7112,6 +7112,8 @@ async fn main() {
         let post_close_fundamentals = tokio::spawn(post_close_fundamentals_scheduler());
         // 明日计划 16:00：独立调度，不再依赖 market_loop 的盘后分支。
         let post_close_plan = tokio::spawn(post_close_plan_scheduler());
+        // 社保/养老金：盘中数据入库后 21:50 由 monitor 自己触发，不再依赖外部 launchd。
+        let social_holdings_push = tokio::spawn(social_holdings_push_scheduler());
         // 观察池定向监控（2026-10-18）：盘中每 30 秒扫异动，只落日志不推送。
         let watch_pool_monitor = tokio::spawn(watch_pool_monitor_loop());
         // 7.4：10:30/14:00 各一次多周期只读评估（ExternalV1 minute）。
@@ -7207,6 +7209,7 @@ async fn main() {
             ("dryrun_reporter", dryrun_reporter),
             ("monitor_event_consumer", event_consumer),
             ("post_close_news", post_close_news),
+            ("social_holdings_push", social_holdings_push),
             ("post_session_review", post_session_review),
             ("review_backfill", review_backfill),
             ("position_chain_refresh", position_chain_refresh),
@@ -16184,6 +16187,106 @@ async fn post_close_fundamentals_scheduler() {
         }
     }
 }
+
+/// 社保/养老金生产 job：monitor 内调度，21:50 等当日日线入库后执行。
+/// 调用仓库内 `run_after_close.sh`；wrapper 已显式 `--send`，失败下一轮 5 分钟后重试。
+fn social_holdings_disclosure_window(date: chrono::NaiveDate) -> bool {
+    use chrono::Datelike;
+    matches!(date.month(), 5 | 9 | 11) && date.day() <= 10
+}
+
+async fn social_holdings_push_scheduler() {
+    use std::time::Duration;
+
+    let enabled = std::env::var("SOCIAL_HOLDINGS_PUSH_ENABLED")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    if !enabled {
+        log::info!("[社保推送] SOCIAL_HOLDINGS_PUSH_ENABLED=0，调度不启动");
+        return;
+    }
+    let runner = std::env::var("SOCIAL_HOLDINGS_RUNNER").unwrap_or_else(|_| {
+        "/Users/zhangzhen/Desktop/Quant/stock_analysis/scripts/sec_holders/run_after_close.sh"
+            .to_owned()
+    });
+    let threshold = chrono::NaiveTime::from_hms_opt(21, 50, 0)
+        .unwrap_or_else(|| chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+    let mut last_attempt: Option<std::time::Instant> = None;
+    log::info!(
+        "[社保推送] 调度启动 (60s tick, 交易日 >= {}, runner={})",
+        threshold.format("%H:%M"),
+        runner
+    );
+
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let now = chrono::Local::now();
+        if now.time() < threshold
+            || !stock_analysis::calendar::is_trading_day(now.date_naive())
+        {
+            continue;
+        }
+        let date_text = now.format("%Y-%m-%d").to_string();
+        // 只在披露截止后的窗口内运行；否则 after_close_job 会 no-op，
+        // 不能让它把当天标记成“已完成”。
+        if !social_holdings_disclosure_window(now.date_naive()) {
+            continue;
+        }
+        let marker = std::path::Path::new("data/social_holdings_pushed").join(&date_text);
+        if marker.exists() {
+            continue;
+        }
+        if let Some(last) = last_attempt {
+            if last.elapsed() < Duration::from_secs(300) {
+                continue;
+            }
+        }
+        last_attempt = Some(std::time::Instant::now());
+        if !std::path::Path::new(&runner).exists() {
+            log::error!("[社保推送] runner 不存在: {runner}");
+            continue;
+        }
+        let mut command = tokio::process::Command::new("bash");
+        command.arg(&runner).kill_on_drop(true);
+        let output = match tokio::time::timeout(Duration::from_secs(420), command.output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                log::warn!("[社保推送] 启动失败 date={date_text}: {error}");
+                continue;
+            }
+            Err(_) => {
+                log::warn!("[社保推送] 超时 420s date={date_text}");
+                continue;
+            }
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            log::warn!(
+                "[社保推送] 失败 date={date_text} status={} stdout={} stderr={}",
+                output.status,
+                stdout.chars().rev().take(600).collect::<String>().chars().rev().collect::<String>(),
+                stderr.chars().rev().take(600).collect::<String>().chars().rev().collect::<String>()
+            );
+            continue;
+        }
+        if stdout.contains("[no-op]") {
+            log::warn!("[社保推送] 数据/窗口未就绪 no-op date={date_text}，5 分钟后重试");
+            continue;
+        }
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(error) = std::fs::write(&marker, stdout.len().to_string()) {
+            log::warn!("[社保推送] marker 写入失败 date={date_text}: {error}");
+        }
+        log::info!(
+            "[社保推送] 完成 date={date_text} stdout_tail={}",
+            stdout.chars().rev().take(600).collect::<String>().chars().rev().collect::<String>()
+        );
+    }
+}
+
 
 /// 2026-11-16：明日计划（16:00）独立调度。
 /// 原实现写在 market_loop 的盘后分支里：只有扫描循环 break 之后才会走到，

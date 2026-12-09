@@ -10,14 +10,21 @@ ALTER TABLE ticket_decision ADD COLUMN sizing_model_version TEXT;
 ALTER TABLE ticket_decision ADD COLUMN context_schema_version INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE ticket_decision ADD COLUMN config_hash TEXT;
 
-ALTER TABLE paper_trades ADD COLUMN decision_id TEXT;
 ALTER TABLE stock_position ADD COLUMN entry_decision_id TEXT;
 ALTER TABLE stock_position ADD COLUMN exit_decision_id TEXT;
 
+-- paper_trades 是 PaperLedgerV1 冻结源目录的一部分，不能加列。
+-- 回链放独立侧表，避免改变 paper_trades 的 sqlite_master SQL。
+CREATE TABLE IF NOT EXISTS paper_trade_decision (
+  plan_id TEXT PRIMARY KEY,
+  decision_id TEXT NOT NULL,
+  linked_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_paper_trade_decision_decision
+  ON paper_trade_decision(decision_id);
+
 CREATE INDEX IF NOT EXISTS idx_ticket_decision_output_kind
   ON ticket_decision(output_kind, proposal_status);
-CREATE INDEX IF NOT EXISTS idx_paper_trades_decision
-  ON paper_trades(decision_id);
 CREATE INDEX IF NOT EXISTS idx_stock_position_entry_decision
   ON stock_position(entry_decision_id);
 
@@ -46,6 +53,9 @@ CREATE TABLE IF NOT EXISTS decision_outcome (
 );
 CREATE INDEX IF NOT EXISTS idx_decision_outcome_decision
   ON decision_outcome(decision_id, source);
+ALTER TABLE decision_outcome ADD COLUMN observed_fill_price REAL;
+ALTER TABLE decision_outcome ADD COLUMN modeled_slippage REAL;
+ALTER TABLE decision_outcome ADD COLUMN cost_model_version TEXT;
 
 -- context_json 写后不可改；修正走 supersedes 新 decision。
 CREATE TRIGGER IF NOT EXISTS decision_context_immutable

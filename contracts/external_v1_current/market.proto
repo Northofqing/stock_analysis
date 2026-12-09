@@ -183,6 +183,9 @@ message ErrorDetail {
   uint32 record_index = 9;
   bool has_record_index = 10;
   repeated ProviderAttemptDetail provider_attempts = 11;
+  // Single-provider no_last_traded_price list. Empty for multi-provider
+  // routes, where each attempt carries its own list, and for other reasons.
+  repeated string instruments = 12;
 }
 
 message ProviderAttemptDetail {
@@ -192,6 +195,9 @@ message ProviderAttemptDetail {
   string reason_code = 4;
   bool retryable = 5;
   bool terminal = 6;
+  // Request-order codes this attempt reported as lacking a last-traded price.
+  // Non-empty only when reason_code = no_last_traded_price.
+  repeated string instruments = 7;
 }
 
 message EventCursor {

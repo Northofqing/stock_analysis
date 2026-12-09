@@ -140,6 +140,11 @@ pub fn create_schema(conn: &mut SqliteConnection) -> Result<(), diesel::result::
          trail_pct REAL,\
          exit_rule TEXT,\
          expected_r REAL,\
+         qty INTEGER,\
+         output_kind TEXT NOT NULL DEFAULT 'reference',\
+         sizing_model_version TEXT,\
+         context_schema_version INTEGER NOT NULL DEFAULT 1,\
+         config_hash TEXT,\
          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,\
          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)",
     )
@@ -168,6 +173,26 @@ pub fn create_schema(conn: &mut SqliteConnection) -> Result<(), diesel::result::
         (
             "expected_r",
             "ALTER TABLE ticket_decision ADD COLUMN expected_r REAL",
+        ),
+        (
+            "qty",
+            "ALTER TABLE ticket_decision ADD COLUMN qty INTEGER",
+        ),
+        (
+            "output_kind",
+            "ALTER TABLE ticket_decision ADD COLUMN output_kind TEXT NOT NULL DEFAULT 'reference'",
+        ),
+        (
+            "sizing_model_version",
+            "ALTER TABLE ticket_decision ADD COLUMN sizing_model_version TEXT",
+        ),
+        (
+            "context_schema_version",
+            "ALTER TABLE ticket_decision ADD COLUMN context_schema_version INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "config_hash",
+            "ALTER TABLE ticket_decision ADD COLUMN config_hash TEXT",
         ),
     ] {
         if !columns.iter().any(|column| column.name == name) {

@@ -8,6 +8,10 @@ use crate::grpc_client::external_pb::magic::market::v1::{
 
 pub(crate) const MAX_PROVIDER_ATTEMPTS: usize = 16;
 const MAX_PROVIDER_IDENTITY_CHARS: usize = 64;
+/// Contract bound for a request's unique instrument codes (grpc-external-api.md:
+/// "每份名单受请求的 1..=60 个唯一代码约束"), so an attempt can never report more.
+const MAX_ATTEMPT_INSTRUMENTS: usize = 60;
+const MAX_INSTRUMENT_CODE_CHARS: usize = 16;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ExternalProviderCatalog {
@@ -102,6 +106,10 @@ pub struct ProviderAttempt {
     pub reason_code: ProviderAttemptValue,
     pub retryable: bool,
     pub terminal: bool,
+    /// Codes this attempt reported as lacking a last-traded price, request
+    /// order preserved, no exchange suffix. Empty unless the attempt's own
+    /// reason_code is `no_last_traded_price`.
+    pub instruments: Vec<String>,
 }
 
 impl std::fmt::Debug for ProviderAttempt {
@@ -114,6 +122,7 @@ impl std::fmt::Debug for ProviderAttempt {
             .field("reason_code", &self.reason_code)
             .field("retryable", &self.retryable)
             .field("terminal", &self.terminal)
+            .field("instruments", &self.instruments)
             .finish()
     }
 }
@@ -161,6 +170,7 @@ impl ProviderAttempts {
                     attempt.retryable,
                     attempt.terminal,
                 )
+                || !valid_attempt_instruments(&attempt.instruments, &attempt.reason_code)
             {
                 return Self::Rejected { observed_count };
             }
@@ -171,6 +181,7 @@ impl ProviderAttempts {
                 reason_code: ProviderAttemptValue::new(attempt.reason_code, true),
                 retryable: attempt.retryable,
                 terminal: attempt.terminal,
+                instruments: attempt.instruments,
             });
         }
         Self::Accepted(projected)
@@ -181,6 +192,30 @@ fn valid_provider_identity(provider: &str) -> bool {
     !provider.is_empty()
         && provider.chars().count() <= MAX_PROVIDER_IDENTITY_CHARS
         && !provider.chars().any(char::is_control)
+}
+
+/// Success-frame contract for the additive `ProviderAttemptDetail.instruments`
+/// field (grpc-external-api.md §"instruments 分两层"):
+/// - non-empty only when the attempt's own reason_code is no_last_traded_price;
+/// - request order, unique, no exchange suffix;
+/// - never longer than the request's 1..=60 unique codes.
+/// An absent/empty list stays valid: pre-2026-11-24 servers never send it.
+fn valid_attempt_instruments(instruments: &[String], reason_code: &str) -> bool {
+    if instruments.is_empty() {
+        return true;
+    }
+    if reason_code != "no_last_traded_price" || instruments.len() > MAX_ATTEMPT_INSTRUMENTS {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    instruments.iter().all(|code| {
+        !code.is_empty()
+            && code.chars().count() <= MAX_INSTRUMENT_CODE_CHARS
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            && seen.insert(code.as_str())
+    })
 }
 
 fn valid_outcome_contract(
@@ -199,6 +234,7 @@ fn valid_outcome_contract(
                     "authentication_rejected"
                         | "query_rejected"
                         | "response_invalid"
+                        | "no_last_traded_price"
                         | "invalid_request"
                         | "unsupported"
                         | "unauthenticated"
@@ -244,5 +280,120 @@ impl std::fmt::Debug for ProviderAttempts {
                 .field("observed_count", observed_count)
                 .finish(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grpc_client::external_pb::magic::market::v1::{
+        AdmissionState, CapabilitiesResponse, Capability, Operation,
+    };
+
+    fn catalog() -> ExternalProviderCatalog {
+        let response = CapabilitiesResponse {
+            request_id: "TEST_CODE_INSTRUMENT_ATTEMPTS".to_owned(),
+            capabilities: ["Sina", "Tencent"]
+                .iter()
+                .map(|provider| Capability {
+                    operation: Operation::RealtimeQuotes as i32,
+                    repository_admission: AdmissionState::Admitted as i32,
+                    runtime_available: true,
+                    provider: (*provider).to_owned(),
+                    exact_scope: "TEST_CODE_INSTRUMENT_SCOPE".to_owned(),
+                    blocker: String::new(),
+                    diagnostic_available: true,
+                })
+                .collect(),
+        };
+        ExternalProviderCatalog::from_request_id_validated_capabilities(&response)
+    }
+
+    fn attempt(
+        ordinal: u32,
+        provider: &str,
+        reason_code: &str,
+        instruments: &[&str],
+    ) -> ProviderAttemptDetail {
+        ProviderAttemptDetail {
+            ordinal,
+            provider: provider.to_owned(),
+            outcome: "rejected".to_owned(),
+            reason_code: reason_code.to_owned(),
+            retryable: false,
+            terminal: false,
+            instruments: instruments.iter().map(|code| (*code).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn attempt_instruments_positive_keeps_request_order() {
+        let catalog = catalog();
+        let attempts = ProviderAttempts::from_external_wire(
+            vec![attempt(
+                1,
+                "Sina",
+                "no_last_traded_price",
+                &["600519", "000016"],
+            )],
+            Some(&catalog),
+        );
+        let accepted = attempts
+            .accepted()
+            .expect("no_last_traded_price attempt with a bounded list must decode");
+        assert_eq!(accepted[0].instruments, ["600519", "000016"]);
+        assert!(!accepted[0].instruments.is_empty());
+    }
+
+    #[test]
+    fn attempt_instruments_absent_stays_accepted_for_old_servers() {
+        let catalog = catalog();
+        let attempts = ProviderAttempts::from_external_wire(
+            vec![attempt(1, "Sina", "query_rejected", &[])],
+            Some(&catalog),
+        );
+        let accepted = attempts
+            .accepted()
+            .expect("absent additive field must not reject the attempt");
+        assert!(accepted[0].instruments.is_empty());
+    }
+
+    #[test]
+    fn attempt_instruments_negative_rejected_off_no_last_traded_price() {
+        let catalog = catalog();
+        let attempts = ProviderAttempts::from_external_wire(
+            vec![attempt(1, "Sina", "query_rejected", &["600519"])],
+            Some(&catalog),
+        );
+        assert!(attempts.is_rejected());
+    }
+
+    #[test]
+    fn attempt_instruments_negative_rejected_on_duplicate_or_oversized_list() {
+        let catalog = catalog();
+        let duplicate = ProviderAttempts::from_external_wire(
+            vec![attempt(
+                1,
+                "Sina",
+                "no_last_traded_price",
+                &["600519", "600519"],
+            )],
+            Some(&catalog),
+        );
+        assert!(
+            duplicate.is_rejected(),
+            "duplicate codes violate request order uniqueness"
+        );
+
+        let oversized: Vec<String> = (0..=MAX_ATTEMPT_INSTRUMENTS)
+            .map(|index| format!("{index:06}"))
+            .collect();
+        let mut detail = attempt(1, "Sina", "no_last_traded_price", &[]);
+        detail.instruments = oversized;
+        let attempts = ProviderAttempts::from_external_wire(vec![detail], Some(&catalog));
+        assert!(
+            attempts.is_rejected(),
+            "a list longer than the request cannot be trusted"
+        );
     }
 }

@@ -131,7 +131,6 @@ tokio-stream = "0.1"
 # tonic 0.14 重构: configure()/compile() 移入 tonic-prost-build
 # (tonic-build 0.14 只保留 Service codegen; tonic-prost-build 传递依赖 tonic-build)
 tonic-prost-build = "0.14"
-toml = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.184" # fixed libc DIR/dirent ABI for descriptor-relative additive census

@@ -12,16 +12,18 @@
 //! 卖出判定统一走 `pipeline::position_tracker::evaluate_sell_rules`（BR-134
 //! 抽离的纯函数），与旧模拟仓 track_position 共用，避免规则漂移。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use diesel::prelude::*;
+use diesel::sql_types::Text;
 use log::{info, warn};
 
 use crate::data_gateway::historical_bars::HistoricalBarsGateway;
 use crate::data_provider::KlineData;
+use crate::database::decision_outcome;
 use crate::database::paper_inventory_failure_audit::{
     append_failure_on_conn, PaperInventoryFailureRecord, PaperInventoryFailureStage,
     PaperInventorySourceFact,
@@ -47,6 +49,9 @@ pub struct PaperPosition {
     pub first_buy_date: chrono::NaiveDate,
     /// 绑定评估日、成交身份与剩余批次的规范化审计证据。
     pub inventory_audit_evidence: String,
+    /// `effective:<paper_trade_id>` lot identities; used for deterministic
+    /// decision linkage on exit. Empty when the caller has no ledger lots.
+    pub lot_ids: Vec<String>,
     /// Required for production execution; legacy diagnostic inventories cannot authorize orders.
     pub checkpoint: Option<crate::trading::paper_ledger_runtime::InventoryCheckpoint>,
 }
@@ -208,6 +213,7 @@ pub fn positions_from_effective(
                 "OpeningInventorySampleV1;effective_projection={};seed={:?}",
                 sample.projection_hash, sample.seed_binding
             ),
+            lot_ids: position.lot_ids,
             checkpoint: None,
         })
         .collect())
@@ -662,6 +668,101 @@ fn scan_and_sell_inner_with_io(
     Ok(sold)
 }
 
+/// 卖出成交后，按实际剩余 lot 写 `decision_outcome` 的 exit_leg=2。
+///
+/// 只接受全部 lot 都是 `effective:<paper_trade_id>`、且这些买入 plan 唯一映射到
+/// 同一条 triggered decision 的情况。多 plan、seed lot、缺映射都跳过并告警，
+/// 不按 code+日期猜。
+fn persist_sell_exit_outcome(
+    conn: &mut diesel::SqliteConnection,
+    pos: &PaperPosition,
+    result: &PaperSellResult,
+    gross_pct: f64,
+    net_pct: f64,
+    today: chrono::NaiveDate,
+) -> Result<(), String> {
+    if pos.lot_ids.is_empty() {
+        return Err("position has no effective lot ids".to_owned());
+    }
+    let mut lot_ids = Vec::with_capacity(pos.lot_ids.len());
+    for lot in &pos.lot_ids {
+        let raw = lot
+            .strip_prefix("effective:")
+            .ok_or_else(|| format!("non-effective lot id: {lot}"))?;
+        let id = raw
+            .parse::<i64>()
+            .map_err(|_| format!("invalid effective lot id: {lot}"))?;
+        lot_ids.push(id);
+    }
+    let placeholders = lot_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    #[derive(QueryableByName)]
+    struct LinkRow {
+        #[diesel(sql_type = Text)]
+        plan_id: String,
+        #[diesel(sql_type = Text)]
+        decision_id: String,
+    }
+
+    let rows: Vec<LinkRow> = diesel::sql_query(format!(
+        "SELECT p.plan_id, l.decision_id \
+         FROM paper_trades p \
+         JOIN paper_trade_decision l ON l.plan_id = p.plan_id \
+         WHERE p.id IN ({placeholders})"
+    ))
+    .load(&mut *conn)
+    .map_err(|error| format!("exit decision link query failed: {error}"))?;
+    if rows.len() != lot_ids.len() {
+        return Err(format!(
+            "not every lot has a paper_trade_decision link: lots={} links={}",
+            lot_ids.len(),
+            rows.len()
+        ));
+    }
+    let decisions = rows
+        .iter()
+        .map(|row| row.decision_id.as_str())
+        .collect::<HashSet<_>>();
+    let plans = rows
+        .iter()
+        .map(|row| row.plan_id.as_str())
+        .collect::<HashSet<_>>();
+    if decisions.len() != 1 || plans.len() != 1 {
+        return Err(format!(
+            "ambiguous exit decision link: decisions={decisions:?} plans={plans:?}"
+        ));
+    }
+    let decision_id = decisions.into_iter().next().expect("one decision");
+    let lot_ref = plans.into_iter().next().expect("one plan");
+    let holding_days = (today - pos.first_buy_date).num_days().max(0);
+    let exit = decision_outcome::PaperExit {
+        decision_id,
+        lot_ref,
+        filled_qty: result.quantity,
+        avg_entry: Some(pos.avg_buy_price),
+        exit_kind: result.reason.as_str(),
+        exit_price: Some(result.price),
+        exit_at: None,
+        gross_pct: Some(gross_pct),
+        net_pct: Some(net_pct),
+        fees: None,
+        mfe_pct: None,
+        mae_pct: None,
+        holding_days: Some(holding_days),
+        opportunity_cost_pct: None,
+        observed_fill_price: Some(result.price),
+        modeled_slippage: None,
+        cost_model_version: Some("paper_sell_evaluate_v1"),
+        no_fill_reason: None,
+        data_version: None,
+    };
+    decision_outcome::record_paper_exit(&mut *conn, &exit)
+}
+
 /// 对单只聚合持仓评估四大铁律并（触发时）虚拟卖出。
 fn evaluate_and_sell(
     pos: &PaperPosition,
@@ -777,7 +878,7 @@ fn evaluate_and_sell(
         "[paper_sell] {} 虚拟卖出 {}股 @{:.2}，收益率 {:+.2}%（毛 {:+.2}%）（原因: {}）",
         pos.name, pos.quantity, quote.price, net_pct, gross_pct, reason
     );
-    Ok(Some(PaperSellResult {
+    let result = PaperSellResult {
         code: pos.code.clone(),
         name: pos.name.clone(),
         quantity: pos.quantity,
@@ -786,7 +887,28 @@ fn evaluate_and_sell(
         // 口径变更后同票同日生成新投递决策行 — 评估 §8.1 已核验无冲突).
         return_rate_pct: net_pct,
         reason,
-    }))
+    };
+    let exit_result = match DatabaseManager::try_get() {
+        Some(db) => match db.get_conn() {
+            Ok(mut conn) => persist_sell_exit_outcome(
+                &mut conn,
+                pos,
+                &result,
+                gross_pct,
+                net_pct,
+                today,
+            ),
+            Err(error) => Err(error.to_string()),
+        },
+        None => Err("DB not initialized".to_owned()),
+    };
+    if let Err(error) = exit_result {
+        warn!(
+            "[paper_sell][decision_outcome] {} 卖出腿未写: {error}",
+            pos.code
+        );
+    }
+    Ok(Some(result))
 }
 
 // ============================================================================

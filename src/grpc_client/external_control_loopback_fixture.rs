@@ -814,7 +814,8 @@ macro_rules! external_control_data_service {
                                 reason_code: "query_rejected".to_owned(),
                                 retryable: false,
                                 terminal: false,
-                            },
+                                                        ..Default::default()
+},
                             ProviderAttemptDetail {
                                 ordinal: 2,
                                 provider: "Eastmoney".to_owned(),
@@ -822,7 +823,8 @@ macro_rules! external_control_data_service {
                                 reason_code: "unavailable".to_owned(),
                                 retryable: true,
                                 terminal: false,
-                            },
+                                                        ..Default::default()
+},
                             ProviderAttemptDetail {
                                 ordinal: 3,
                                 provider: if unpublished_provider {
@@ -835,7 +837,8 @@ macro_rules! external_control_data_service {
                                 reason_code: "selected".to_owned(),
                                 retryable: false,
                                 terminal: false,
-                            },
+                                                        ..Default::default()
+},
                         ],
                         ..ErrorDetail::default()
                     }

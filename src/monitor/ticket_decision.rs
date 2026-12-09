@@ -106,8 +106,8 @@ pub enum OutputKind {
 impl OutputKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ReferencePrice => "reference_price",
-            Self::ExecutablePrice => "executable_price",
+            Self::ReferencePrice => "reference",
+            Self::ExecutablePrice => "executable",
             Self::NoPrice => "no_price",
         }
     }
@@ -201,6 +201,14 @@ pub struct CapacityContext {
     pub max_pct: Option<String>,
 }
 
+fn default_output_kind() -> OutputKind {
+    OutputKind::ReferencePrice
+}
+
+fn default_context_schema_version() -> i64 {
+    1
+}
+
 /// 一次入场决策的完整、可序列化上下文。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionContext {
@@ -247,6 +255,22 @@ pub struct DecisionContext {
     pub exit_rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_r: Option<f64>,
+    /// Phase 1 决策合同（2026-12-05）：计划买入股数（A 股 100 股整数倍）。
+    /// 旧 context 反序列化为 None；不把“不知道买多少”补成 100 股。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qty: Option<i64>,
+    /// 输出语义：reference / executable / no_price。提案阶段默认 reference。
+    #[serde(default = "default_output_kind")]
+    pub output_kind: OutputKind,
+    /// context_json 结构版本；旧行默认 1，新写入 2。
+    #[serde(default = "default_context_schema_version")]
+    pub context_schema_version: i64,
+    /// 仓位模型版本；当前只有 position_sizing::plan_shares。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizing_model_version: Option<String>,
+    /// 规则+配置身份哈希；来源未定时保持 None，不伪造。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_hash: Option<String>,
 }
 
 impl DecisionContext {
@@ -289,6 +313,11 @@ impl DecisionContext {
             trail_pct: None,
             exit_rule: None,
             expected_r: None,
+            qty: None,
+            output_kind: OutputKind::ReferencePrice,
+            context_schema_version: 2,
+            sizing_model_version: None,
+            config_hash: None,
         }
     }
 
@@ -469,8 +498,9 @@ fn persist_proposal_on(
          price_low, price_high, trigger_level, abandon, proposal_status,\
          valid_from, valid_until, source_health, evidence_grade,\
          context_json, rule_version, supersedes, \
-         target_price, trail_pct, exit_rule, expected_r) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+         target_price, trail_pct, exit_rule, expected_r, \
+         qty, output_kind, sizing_model_version, context_schema_version, config_hash) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
     )
     .bind::<Text, _>(&context.decision_id)
     .bind::<BigInt, _>(context.ticket_id)
@@ -495,6 +525,11 @@ fn persist_proposal_on(
     .bind::<Nullable<Double>, _>(context.trail_pct)
     .bind::<Nullable<Text>, _>(&context.exit_rule)
     .bind::<Nullable<Double>, _>(context.expected_r)
+    .bind::<Nullable<BigInt>, _>(context.qty)
+    .bind::<Text, _>(context.output_kind.as_str())
+    .bind::<Nullable<Text>, _>(&context.sizing_model_version)
+    .bind::<BigInt, _>(context.context_schema_version)
+    .bind::<Nullable<Text>, _>(&context.config_hash)
     .execute(conn)
     .map_err(|error| format!("ticket_decision 写入失败: {error}"))?;
     Ok(())
@@ -544,6 +579,137 @@ pub fn update_proposal_status(
     .execute(conn)
     .map_err(|error| format!("ticket_decision 状态更新失败: {error}"))?;
     Ok(changed > 0)
+}
+
+/// Phase 1：给 paper 成交找“唯一一条已触发决策”。
+///
+/// 只做精确匹配：code + proposal_status='triggered' + as_of <= 成交日 +
+/// valid_until 未过期。0 条或多条都返回 None；不按 code+日期猜，
+/// 多义时由调用方记 unlinked 原因。
+pub fn resolve_triggered_decision_id(
+    conn: &mut SqliteConnection,
+    code: &str,
+    business_date: &str,
+) -> Result<Option<String>, String> {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        decision_id: String,
+    }
+    let rows: Vec<Row> = diesel::sql_query(
+        "SELECT decision_id FROM ticket_decision \
+         WHERE code = ?1 AND proposal_status = 'triggered' \
+           AND as_of <= ?2 \
+           AND (valid_until IS NULL OR valid_until >= ?2) \
+         ORDER BY as_of DESC, updated_at DESC, decision_id DESC \
+         LIMIT 2",
+    )
+    .bind::<Text, _>(code)
+    .bind::<Text, _>(business_date)
+    .load(conn)
+    .map_err(|error| format!("triggered decision 查询失败: {error}"))?;
+    match rows.len() {
+        1 => Ok(rows.into_iter().next().map(|row| row.decision_id)),
+        0 => Ok(None),
+        _ => {
+            log::warn!(
+                "[decision_link] {code} {business_date} 命中多条 triggered 决策，保持 NULL 不猜"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Phase 1：读一张决策的计划股数；NULL/非法值返回 None。
+pub fn decision_qty(conn: &mut SqliteConnection, decision_id: &str) -> Result<Option<i64>, String> {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Nullable<BigInt>)]
+        qty: Option<i64>,
+    }
+    let row: Option<Row> = diesel::sql_query("SELECT qty FROM ticket_decision WHERE decision_id = ?1")
+        .bind::<Text, _>(decision_id)
+        .get_result(conn)
+        .optional()
+        .map_err(|error| format!("ticket_decision qty 查询失败: {error}"))?;
+    Ok(row
+        .and_then(|row| row.qty)
+        .filter(|qty| *qty > 0 && *qty % 100 == 0))
+}
+
+/// Phase 1：把 paper_trades.plan_id 回链到唯一 triggered decision。
+///
+/// `paper_trades` 属于 PaperLedgerV1 的冻结源目录，不能加列；回链写独立
+/// `paper_trade_decision` 侧表。返回 Some(decision_id) 表示确实写入/已一致；
+/// None 表示无匹配、多义或 plan_id 已绑到另一条 decision。
+pub fn link_paper_trade_decision(
+    conn: &mut SqliteConnection,
+    plan_id: &str,
+    code: &str,
+    business_date: &str,
+) -> Result<Option<String>, String> {
+    let Some(decision_id) = resolve_triggered_decision_id(conn, code, business_date)? else {
+        return Ok(None);
+    };
+    diesel::sql_query(
+        "INSERT OR IGNORE INTO paper_trade_decision (plan_id, decision_id) VALUES (?1, ?2)",
+    )
+    .bind::<Text, _>(plan_id)
+    .bind::<Text, _>(&decision_id)
+    .execute(conn)
+    .map_err(|error| format!("paper_trade_decision 写入失败: {error}"))?;
+
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        decision_id: String,
+    }
+    let linked: Option<Row> =
+        diesel::sql_query("SELECT decision_id FROM paper_trade_decision WHERE plan_id = ?1")
+            .bind::<Text, _>(plan_id)
+            .get_result(conn)
+            .optional()
+            .map_err(|error| format!("paper_trade_decision 查询失败: {error}"))?;
+    match linked {
+        Some(row) if row.decision_id == decision_id => Ok(Some(decision_id)),
+        Some(_) => {
+            log::warn!(
+                "[decision_link] plan={plan_id} 已绑定到另一条 decision，保持原值不覆盖"
+            );
+            Ok(None)
+        }
+        None => Ok(None),
+    }
+}
+
+/// paper 生产者传入的是未加 epoch 前缀的 plan_id，PaperLedger 落库时会加
+/// `paper:<epoch>:` 前缀。回链必须使用 `paper_trades` 里的真实 plan_id，否则
+/// `paper_trade_decision` 与 `paper_trades` 无法 JOIN。只接受唯一后缀匹配；
+/// 同一后缀有多条（跨 epoch）时返回 None，不猜。
+pub fn resolve_paper_trade_plan_id(
+    conn: &mut SqliteConnection,
+    plan_id: &str,
+) -> Result<Option<String>, String> {
+    if plan_id.trim().is_empty() {
+        return Ok(None);
+    }
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        plan_id: String,
+    }
+    let rows: Vec<Row> = diesel::sql_query(
+        "SELECT plan_id FROM paper_trades \
+         WHERE plan_id = ?1 OR substr(plan_id, -length(?1)) = ?1 \
+         ORDER BY id DESC LIMIT 2",
+    )
+    .bind::<Text, _>(plan_id)
+    .load(conn)
+    .map_err(|error| format!("paper_trades plan_id 解析失败: {error}"))?;
+    match rows.as_slice() {
+        [row] => Ok(Some(row.plan_id.clone())),
+        _ => Ok(None),
+    }
 }
 
 /// 由 `ticket_event` 事件推出的提案状态。事件是事实，`ticket_decision` 只是投影。
@@ -897,6 +1063,71 @@ mod tests {
         assert_eq!(
             decoded.extension.state,
             crate::monitor::selection_context::ExtensionState::Extended
+        );
+    }
+
+    #[test]
+    fn triggered_decision_link_is_unique_and_respects_validity() {
+        use crate::database::ticket_lifecycle;
+        use diesel::connection::SimpleConnection;
+        use diesel::Connection;
+
+        let mut conn = SqliteConnection::establish(":memory:").expect("in-memory sqlite");
+        ticket_lifecycle::create_schema(&mut conn).expect("ticket schema");
+        conn.batch_execute(
+            "CREATE TABLE paper_trade_decision (\
+                plan_id TEXT PRIMARY KEY, decision_id TEXT NOT NULL, linked_at TIMESTAMP);",
+        )
+        .expect("paper link fixture");
+
+        let mut ctx = context(EntryMode::Pullback);
+        ctx.as_of = "2026-12-01".to_owned();
+        ctx.valid_until = Some("2026-12-31".to_owned());
+        ctx.seal();
+        persist_proposal_on(&mut conn, &ctx).expect("persist proposal");
+        update_proposal_status(&mut conn, &ctx.decision_id, ProposalStatus::Triggered)
+            .expect("mark triggered");
+
+        let linked = link_paper_trade_decision(&mut conn, "PLAN-1", "001216", "2026-12-02")
+            .expect("link");
+        assert_eq!(linked.as_deref(), Some(ctx.decision_id.as_str()));
+
+        let expired = resolve_triggered_decision_id(&mut conn, "001216", "2027-01-01")
+            .expect("out of validity");
+        assert!(expired.is_none());
+    }
+
+    #[test]
+    fn paper_plan_id_resolves_unique_epoch_prefixed_suffix() {
+        use diesel::connection::SimpleConnection;
+        use diesel::Connection;
+
+        let mut conn = SqliteConnection::establish(":memory:").expect("in-memory sqlite");
+        conn.batch_execute(
+            "CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL);\
+             INSERT INTO paper_trades(id, plan_id) VALUES \
+               (1, 'paper:epoch-a:pushed-stock-buy-v1:1');",
+        )
+        .expect("paper fixture");
+
+        assert_eq!(
+            resolve_paper_trade_plan_id(&mut conn, "pushed-stock-buy-v1:1").expect("suffix"),
+            Some("paper:epoch-a:pushed-stock-buy-v1:1".to_owned())
+        );
+        assert_eq!(
+            resolve_paper_trade_plan_id(&mut conn, "paper:epoch-a:pushed-stock-buy-v1:1")
+                .expect("exact"),
+            Some("paper:epoch-a:pushed-stock-buy-v1:1".to_owned())
+        );
+
+        conn.batch_execute(
+            "INSERT INTO paper_trades(id, plan_id) VALUES \
+               (2, 'paper:epoch-b:pushed-stock-buy-v1:1');",
+        )
+        .expect("second epoch");
+        assert_eq!(
+            resolve_paper_trade_plan_id(&mut conn, "pushed-stock-buy-v1:1").expect("ambiguous"),
+            None
         );
     }
 

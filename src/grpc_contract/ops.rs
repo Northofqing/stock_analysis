@@ -91,11 +91,10 @@ pub fn implemented_operations() -> Vec<Operation> {
         GlobalIndices,
         BoardDirectory,
         BoardConstituents,
-        // 2026-10-19: BoardMemberships 之前只在 method_name 里映射，没进
-        // implemented_operations，导致客户端在发出请求前就本地返回
-        // Unimplemented { details: 全空 }。Windows e2319f5 已给这个 op 加了
-        // Eastmoney provider（preferred_provider=Eastmoney），必须放行。
-        BoardMemberships,
+        // BoardMemberships 是 BoardConstituents 的外部路由别名（new_memberships
+        // 实际用 Operation::BoardConstituents + preferred_provider=Eastmoney 构图）；
+        // 本地没有 data_call 分支和冻结 schema，不能当独立 implemented op 宣传。
+        // 需要独立 op 时，先补 schema + data_call + server 校验，再加回这里。
         BoardFlows,
         LimitPools,
         StrongStockReasons,

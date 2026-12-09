@@ -161,11 +161,13 @@ mod tests {
         assert_eq!(ExternalMethod::try_from_raw(0), Err(UnknownMethod));
         // 本地枚举到 62（61/62 为本地专有扩展 CHAIN_BATCH / BENCHMARK_BARS）。
         assert_eq!(LocalMethod::try_from_raw(63), Err(UnknownMethod));
-        // 外部枚举到 65（61..65 为拍卖 / 经济数据 / 官方出版物族）。
-        // 原断言为 64，随外部 proto 扩到 65 后已陈旧——62 上验证过与本次改动无关。
+        // 外部枚举到 67（61..67 为拍卖 / 经济数据 / 官方出版物 / 交易日历 /
+        // QualifiedTradingFacts）；68 才是未知。原断言 66 已陈旧。
         assert!(ExternalMethod::try_from_raw(64).is_ok());
         assert!(ExternalMethod::try_from_raw(65).is_ok());
-        assert_eq!(ExternalMethod::try_from_raw(66), Err(UnknownMethod));
+        assert!(ExternalMethod::try_from_raw(66).is_ok());
+        assert!(ExternalMethod::try_from_raw(67).is_ok());
+        assert_eq!(ExternalMethod::try_from_raw(68), Err(UnknownMethod));
     }
 
     #[test]

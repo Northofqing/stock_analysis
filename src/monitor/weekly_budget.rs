@@ -123,7 +123,10 @@ fn monday_of(as_of: &str) -> Result<String, String> {
         .to_string())
 }
 
-fn total_assets(conn: &mut diesel::SqliteConnection, as_of: &str) -> Result<Option<f64>, String> {
+pub(crate) fn total_assets(
+    conn: &mut diesel::SqliteConnection,
+    as_of: &str,
+) -> Result<Option<f64>, String> {
     #[derive(diesel::QueryableByName)]
     struct AssetRow {
         #[diesel(sql_type = diesel::sql_types::Double)]

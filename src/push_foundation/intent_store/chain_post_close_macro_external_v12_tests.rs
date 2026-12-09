@@ -1357,7 +1357,8 @@ async fn single_user_external_v12_macro_provider_attempts_survive_complete_stage
                             reason_code: "query_rejected".to_owned(),
                             retryable: false,
                             terminal: false,
-                        },
+                                                ..Default::default()
+},
                         ProviderAttemptDetail {
                             ordinal: 2,
                             provider: "Eastmoney".to_owned(),
@@ -1365,7 +1366,8 @@ async fn single_user_external_v12_macro_provider_attempts_survive_complete_stage
                             reason_code: "unavailable".to_owned(),
                             retryable: true,
                             terminal: false,
-                        },
+                                                ..Default::default()
+},
                         ProviderAttemptDetail {
                             ordinal: 3,
                             provider: "Eastmoney".to_owned(),
@@ -1373,7 +1375,8 @@ async fn single_user_external_v12_macro_provider_attempts_survive_complete_stage
                             reason_code: "selected".to_owned(),
                             retryable: false,
                             terminal: false,
-                        },
+                                                ..Default::default()
+},
                     ]
                 );
 

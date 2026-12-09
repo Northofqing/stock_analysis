@@ -642,6 +642,7 @@ impl ExternalQueryWireService {
                         reason_code: "query_rejected".to_owned(),
                         retryable: false,
                         terminal: false,
+                        ..Default::default()
                     },
                     ProviderAttemptDetail {
                         ordinal: 2,
@@ -650,6 +651,7 @@ impl ExternalQueryWireService {
                         reason_code: "unavailable".to_owned(),
                         retryable: true,
                         terminal: false,
+                        ..Default::default()
                     },
                     ProviderAttemptDetail {
                         ordinal: 3,
@@ -663,6 +665,7 @@ impl ExternalQueryWireService {
                         reason_code: "selected".to_owned(),
                         retryable: false,
                         terminal: false,
+                        ..Default::default()
                     },
                 ],
                 "Eastmoney",
@@ -942,6 +945,7 @@ fn complete_provider_attempts(provider: &str) -> Vec<ProviderAttemptDetail> {
             reason_code: "query_rejected".to_owned(),
             retryable: false,
             terminal: false,
+            ..Default::default()
         },
         ProviderAttemptDetail {
             ordinal: 2,
@@ -950,6 +954,7 @@ fn complete_provider_attempts(provider: &str) -> Vec<ProviderAttemptDetail> {
             reason_code: "unavailable".to_owned(),
             retryable: true,
             terminal: true,
+            ..Default::default()
         },
         ProviderAttemptDetail {
             ordinal: 3,
@@ -958,6 +963,7 @@ fn complete_provider_attempts(provider: &str) -> Vec<ProviderAttemptDetail> {
             reason_code: "selected".to_owned(),
             retryable: false,
             terminal: false,
+            ..Default::default()
         },
     ]
 }

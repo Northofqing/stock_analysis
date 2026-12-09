@@ -7,12 +7,12 @@ DROP TRIGGER IF EXISTS decision_context_immutable;
 DROP INDEX IF EXISTS idx_decision_outcome_decision;
 DROP TABLE IF EXISTS decision_outcome;
 DROP INDEX IF EXISTS idx_stock_position_entry_decision;
-DROP INDEX IF EXISTS idx_paper_trades_decision;
+DROP INDEX IF EXISTS idx_paper_trade_decision_decision;
 DROP INDEX IF EXISTS idx_ticket_decision_output_kind;
+DROP TABLE IF EXISTS paper_trade_decision;
 
 ALTER TABLE stock_position DROP COLUMN exit_decision_id;
 ALTER TABLE stock_position DROP COLUMN entry_decision_id;
-ALTER TABLE paper_trades DROP COLUMN decision_id;
 
 ALTER TABLE ticket_decision DROP COLUMN config_hash;
 ALTER TABLE ticket_decision DROP COLUMN context_schema_version;

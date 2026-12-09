@@ -25,11 +25,13 @@ use diesel::{QueryableByName, RunQueryDsl, SqliteConnection};
 use crate::database::ticket_lifecycle;
 use crate::database::DatabaseManager;
 use crate::monitor::buy_zone;
+use crate::monitor::position_sizing;
 use crate::monitor::selection_context::{self, ExtensionPolicy, SelectionContext};
 use crate::monitor::ticket_decision::{
     self, DecisionContext, EntryMode, EvidenceGrade, ProposalStatus, SourceHealth, SourceStatus,
 };
 use crate::monitor::ticket_regime::{self, Regime};
+use crate::monitor::weekly_budget;
 
 #[derive(QueryableByName)]
 struct CodeRow {
@@ -482,6 +484,43 @@ pub fn propose_for_observing(db: &DatabaseManager, as_of: &str) -> Result<Propos
         context.supersedes = previous_context
             .as_ref()
             .map(|previous| previous.decision_id.clone());
+
+        // Phase 1：计划买入股数。总资产缺失时保持 NULL，不把“不知道买多少”补成 100 股。
+        context.sizing_model_version = Some("position_sizing_plan_shares_v1".to_owned());
+        match weekly_budget::total_assets(&mut conn, as_of) {
+            Ok(Some(total_assets)) => {
+                let advice = position_sizing::advise(&code, &zone);
+                if advice.suggested_pct > 0.0 {
+                    let plan = position_sizing::plan_shares(
+                        total_assets,
+                        high,
+                        advice.suggested_pct,
+                        advice.max_pct,
+                    );
+                    if plan.shares > 0 {
+                        context.qty = Some(i64::from(plan.shares));
+                    } else {
+                        context.missing_fields.push("qty_below_lot".to_owned());
+                    }
+                } else {
+                    context
+                        .missing_fields
+                        .push("sizing_not_recommended".to_owned());
+                }
+            }
+            Ok(None) => {
+                context.missing_fields.push("total_assets".to_owned());
+            }
+            Err(error) => {
+                context.missing_fields.push("total_assets".to_owned());
+                report
+                    .errors
+                    .push(format!("{code} 总资产查询失败，qty 记 NULL: {error}"));
+            }
+        }
+        if context.config_hash.is_none() {
+            context.missing_fields.push("config_hash".to_owned());
+        }
         context.seal();
 
         log::info!(
@@ -501,10 +540,12 @@ pub fn propose_for_observing(db: &DatabaseManager, as_of: &str) -> Result<Propos
             match ticket_decision::persist_proposal(&db, &context) {
                 Ok(()) => {
                     log::info!(
-                        "[入场参考][shadow] code={} decision_id={} mode={} low={low:.2} high={high:.2} valid_until={:?}",
+                        "[入场参考][shadow] code={} decision_id={} mode={} low={low:.2} high={high:.2} qty={:?} sizing={:?} valid_until={:?}",
                         code,
                         context.decision_id,
                         context.entry_mode.as_str(),
+                        context.qty,
+                        context.sizing_model_version,
                         context.valid_until
                     );
                     if let Some(previous) = previous_context {

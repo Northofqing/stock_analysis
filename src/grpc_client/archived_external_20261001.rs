@@ -130,8 +130,10 @@ pub(crate) fn error_detail(bytes: &[u8]) -> Option<current::ErrorDetail> {
                 reason_code: attempt.reason_code,
                 retryable: attempt.retryable,
                 terminal: attempt.terminal,
+                instruments: Vec::new(),
             })
             .collect(),
+        instruments: Vec::new(),
     })
 }
 

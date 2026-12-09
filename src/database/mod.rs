@@ -2798,6 +2798,7 @@ pub(crate) mod paper_ledger_schema_v1;
 pub(crate) mod paper_snapshot_activation_schema_v1;
 pub mod position_chain;
 mod positions;
+pub mod decision_outcome;
 pub mod ticket_lifecycle; // 2026-10-17: 票的生命周期 (ticket_lifecycle / ticket_event)
                           // BR-215: projection reconciliation is a tool-facing entry point.
 pub(crate) use positions::{
@@ -4224,6 +4225,22 @@ CREATE INDEX IF NOT EXISTS idx_news_items_published ON news_items(published_at);
         )
         .execute(&mut *conn)
         .ok();
+        // PaperLedgerV1 的冻结源目录只允许 paper_trades 原始 DDL；
+        // 决策回链放独立侧表，不能给 paper_trades 加列。
+        diesel::sql_query(
+            "CREATE TABLE IF NOT EXISTS paper_trade_decision (
+                plan_id     TEXT PRIMARY KEY,
+                decision_id TEXT NOT NULL,
+                linked_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )",
+        )
+        .execute(&mut *conn)?;
+        diesel::sql_query(
+            "CREATE INDEX IF NOT EXISTS idx_paper_trade_decision_decision
+             ON paper_trade_decision(decision_id)",
+        )
+        .execute(&mut *conn)
+        .ok();
         diesel::sql_query(
             "CREATE TRIGGER IF NOT EXISTS trg_paper_trades_order_safety_insert
              BEFORE INSERT ON paper_trades
@@ -4294,6 +4311,7 @@ CREATE INDEX IF NOT EXISTS idx_news_items_published ON news_items(published_at);
         // 导致盘中跟踪/次日决策/盈亏复盘都无法回答"这只票的完整历史".
         // 纯新增: 不改任何现有推送链路, 现有表一律不动.
         ticket_lifecycle::create_schema(&mut *conn)?;
+        decision_outcome::create_schema(&mut *conn)?;
 
         // position_adjustments (PR3-3.3)
         diesel::sql_query(

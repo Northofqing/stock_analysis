@@ -32,12 +32,12 @@ impl ExternalQueryLimit {
     }
 }
 const EXTERNAL_WIRE_MATERIAL: &str = "external-unary-response-evidence-v1";
-// The 2026-10-17.1 public bundle (67 market-data RPC, +QualifiedTradingFacts;
-// 74 rpc declarations total) compiles to this client descriptor. The VM build
-// identity's server contract digest (`dde8897c…`) is a distinct release
-// identity — never use it here.
+// The 2026-11-24.1 public bundle (67 market-data RPC; +ErrorDetail.instruments=12
+// and +ProviderAttemptDetail.instruments=7, both additive; 74 rpc declarations
+// total) compiles to this client descriptor. The VM build identity's server
+// contract digest (`3ee2cd2d…`) is a distinct release identity — never use it here.
 pub(crate) const EXTERNAL_V1_CLIENT_DESCRIPTOR_SHA256: &str =
-    "b446a1568f016c49a970cac164d2f9b3558709c1e2a3f9318f15e22b05350af6";
+    "ed5373a5a75b96c48281aea809e1fa58079b7241fce7abca30d8887253d892af";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) enum ExternalQueryMethod {
@@ -1019,7 +1019,7 @@ mod window_limit_tests {
         );
         assert_eq!(
             serde_json::to_string(&old).unwrap(),
-            r#"{"material":"external-unary-response-evidence-v1","profile":"ExternalV1","method":"OPERATION_HISTORICAL_BARS","client_descriptor_sha256":"b446a1568f016c49a970cac164d2f9b3558709c1e2a3f9318f15e22b05350af6","evidence":{"Missing":{"framed_body_limit_bytes":4194309}}}"#
+            r#"{"material":"external-unary-response-evidence-v1","profile":"ExternalV1","method":"OPERATION_HISTORICAL_BARS","client_descriptor_sha256":"ed5373a5a75b96c48281aea809e1fa58079b7241fce7abca30d8887253d892af","evidence":{"Missing":{"framed_body_limit_bytes":4194309}}}"#
         );
         assert!(old.validate(ExternalQueryMethod::HistoricalBars).is_ok());
         assert!(old

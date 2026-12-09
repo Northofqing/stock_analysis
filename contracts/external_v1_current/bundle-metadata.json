@@ -1,6 +1,6 @@
 {
-  "bundle_version": "2026-10-17.1",
-  "source_commit": "5b78abd79e3b22c1d9bd736830711b80545ad672",
+  "bundle_version": "2026-11-24.1",
+  "source_commit": "a8293fab1e5fad4049e31978079a21ac8944f1df",
   "market_data_rpc_count": 67,
   "global_news_schema_version": 2,
   "instrument_news_schema_version": 2,
@@ -20,11 +20,11 @@
   "qualified_trading_facts_schema_version": 1,
   "deployment_build_identity": {
     "service_version": "0.2.0",
-    "source_revision": "e6bd4d65f12bb0e6ac863190ff03baf3fa5f0a2a",
-    "contract_sha256": "dde8897c4559b7a057bd33a26f8fd1d85aef5c3dcfb86195be10115e6af27688",
-    "binary_sha256": "bb28a6c010602be722bf7369b52ee6f1e1a1ee2a0c6810fe60153412d6c99b47",
+    "source_revision": "8c8201a1ca59d3c3a2ca27e031e8b75f0b4c41ac",
+    "contract_sha256": "3ee2cd2df741c1a19ce3dadf86f851a3b766016bf2f8f0ecf4d421afb00548f3",
+    "binary_sha256": "3e527b3e803cc0c45e901c6c9179ea2d5f509cf0b5403015be10dda1ddf06d70",
     "contract_sha256_scope": "SHA-256 of the raw compiled FileDescriptorSet bytes returned by magic_market_grpc_contracts::v1::FILE_DESCRIPTOR_SET",
     "binary_sha256_scope": "SHA-256 of the exact deployed magic-market-grpc-server executable bytes"
   },
-  "generated_at_utc": "2026-10-17T08:43:38.2105054+00:00"
+  "generated_at_utc": "2026-11-24T02:11:04.6791720+00:00"
 }

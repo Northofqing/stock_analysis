@@ -494,21 +494,21 @@ mod tests {
     fn compiled_public_inputs_receipt_binds_exact_current_release_bytes() {
         let receipt = compiled_public_inputs().unwrap();
         assert_eq!(receipt.version, 1);
-        assert_eq!(receipt.bundle_version, "2026-10-16.1");
+        assert_eq!(receipt.bundle_version, "2026-11-24.1");
         assert_eq!(
             receipt.raw_proto_sha256,
-            "77d0c7e8efdfadc7957cc6ac125da3943d4a6b029deea08de7303f16523a45e5"
+            "7340a181b3c6fbd34c687ac7a1f037273dfe0d14f762e573dd9faf58e209781a"
         );
         assert_eq!(
             receipt.raw_metadata_sha256,
-            // 2026-10-16 更新：Windows 侧切到 8523c1e（bundle 2026-10-16.1；
-            // contract dba66a27… 不变 / binary c156c241…；source_revision 填充
-            // 错误已修复），钉死身份随之更新；此处钉的就是该文件当前字节的 sha256。
-            "47ccd2ba358e23da1a94ba27cd24849d0dd2816b56dc2b3401ad2eca97aabefd"
+            // 2026-11-24 更新：Windows 侧交付 bundle 2026-11-24.1（source_commit
+            // a8293fa / 部署身份 8c8201a；contract 3ee2cd2d… / binary 3e527b3e…，
+            // 线上未重启）。此处钉的就是该文件当前字节的 sha256。
+            "173bb858d2cca483a372ff7bbd6c8dab7f9393581363234c2f868bce6b55be92"
         );
         assert_eq!(
             receipt.compiled_descriptor_sha256,
-            "718de5d6a6f61194d01b7d89818d48d0fc624fdbeb61226d275922c0f66217f5"
+            "ed5373a5a75b96c48281aea809e1fa58079b7241fce7abca30d8887253d892af"
         );
         assert_eq!(
             receipt.policy_sha256,

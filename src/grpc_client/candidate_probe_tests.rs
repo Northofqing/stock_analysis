@@ -34,6 +34,8 @@ fn candidate_health(id: &str) -> pb::HealthResponse {
 }
 
 #[test]
+#[ignore = "candidate b7 receipt is bound to the 2026-10-02.3 client contract; \
+            it cannot be reproduced once contracts/external_v1_current advances"]
 fn candidate_b7_probe_compiled_policy_public_bytes_null_and_both_descriptor_scopes_are_exact() {
     let inputs = compiled_candidate_b7_inputs().unwrap();
     assert_eq!(

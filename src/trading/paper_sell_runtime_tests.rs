@@ -22,6 +22,7 @@ impl PaperSellReadIo for SlowQuoteReadIo {
                 buy_fee_cost: 5.0,
                 first_buy_date: today.pred_opt().expect("fixture previous date"),
                 inventory_audit_evidence: "TEST_CODE_UNUSED_NO_QUOTE".to_owned(),
+                lot_ids: Vec::new(),
                 checkpoint: None,
             })
             .collect())
@@ -272,7 +273,7 @@ impl PaperSellReadIo for SaleReadIo {
             };
         }
         Ok(crate::broker::ExecutionQuote {
-            price: 8.0,
+            price: 9.0,
             limit_down_price: 6.0,
             limit_up_price: 12.0,
             observed_at: chrono::Utc::now(),
@@ -377,7 +378,7 @@ async fn paper_runtime_real_sales_preserve_order_and_continue_after_quote_failur
     );
     assert!(sold
         .iter()
-        .all(|sale| sale.price == 8.0 && sale.quantity == 100));
+        .all(|sale| sale.price == 9.0 && sale.quantity == 100));
     assert_eq!(
         io.store.sold_codes(),
         ["TEST_CODE_PAPER_RUNTIME_A", "TEST_CODE_PAPER_RUNTIME_C"]
@@ -472,4 +473,72 @@ async fn paper_runtime_shutdown_retains_real_sale_and_joins_dropped_callers_work
         )
         .await
         .is_err());
+}
+
+#[test]
+fn sell_exit_links_effective_lot_to_unique_decision() {
+    use diesel::connection::SimpleConnection;
+    use diesel::prelude::*;
+    use diesel::Connection;
+
+    let mut conn = diesel::SqliteConnection::establish(":memory:").expect("in-memory sqlite");
+    crate::database::decision_outcome::create_schema(&mut conn).expect("outcome schema");
+    conn.batch_execute(
+        "CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL);\
+         CREATE TABLE paper_trade_decision (plan_id TEXT PRIMARY KEY, decision_id TEXT NOT NULL);\
+         INSERT INTO paper_trades(id, plan_id) VALUES (1, 'paper:epoch:pushed-stock-buy-v1:1');\
+         INSERT INTO paper_trade_decision(plan_id, decision_id) \
+           VALUES ('paper:epoch:pushed-stock-buy-v1:1', 'td-exit');",
+    )
+    .expect("paper link fixture");
+    let pos = PaperPosition {
+        code: "002131".to_owned(),
+        name: "利欧股份".to_owned(),
+        quantity: 100,
+        avg_buy_price: 10.0,
+        buy_fee_cost: 0.0,
+        first_buy_date: chrono::NaiveDate::from_ymd_opt(2026, 12, 7).expect("date"),
+        inventory_audit_evidence: "test".to_owned(),
+        lot_ids: vec!["effective:1".to_owned()],
+        checkpoint: None,
+    };
+    let result = PaperSellResult {
+        code: pos.code.clone(),
+        name: pos.name.clone(),
+        quantity: pos.quantity,
+        price: 9.0,
+        return_rate_pct: -10.0,
+        reason: "stop_loss".to_owned(),
+    };
+    persist_sell_exit_outcome(
+        &mut conn,
+        &pos,
+        &result,
+        -10.0,
+        -10.0,
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 8).expect("date"),
+    )
+    .expect("exit leg");
+
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        exit_leg: i64,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        lot_ref: Option<String>,
+    }
+    let row: Row = diesel::sql_query(
+        "SELECT COUNT(*) AS n, MAX(exit_leg) AS exit_leg, MAX(lot_ref) AS lot_ref \
+         FROM decision_outcome WHERE decision_id='td-exit' AND exit_leg=2",
+    )
+    .get_result(&mut conn)
+    .expect("exit row");
+    assert_eq!(row.n, 1);
+    assert_eq!(row.exit_leg, 2);
+    assert_eq!(
+        row.lot_ref.as_deref(),
+        Some("paper:epoch:pushed-stock-buy-v1:1")
+    );
 }

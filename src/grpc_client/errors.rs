@@ -1422,7 +1422,9 @@ mod tests {
                 reason_code: "provider_unavailable".to_owned(),
                 retryable: true,
                 terminal: false,
+                ..Default::default()
             }],
+            ..Default::default()
         };
         let trailer = ExternalErrorDetail {
             provider_attempts: vec![ProviderAttemptDetail {
@@ -1452,6 +1454,64 @@ mod tests {
             ),
             (None, None, None),
             "conflicting carriers must not authorize provider classification or retry evidence",
+        );
+    }
+
+    /// 2026-11-24.1 additive field acceptance (Mac side, wire level):
+    /// positive = no_last_traded_price attempt carries its own request-order list;
+    /// negative = the same list attached to another reason must reject the trace.
+    #[test]
+    fn external_provider_attempt_instruments_wire_positive_and_negative() {
+        use crate::grpc_client::external_pb::magic::market::v1::{
+            AdmissionState, ErrorDetail as ExternalErrorDetail, ProviderAttemptDetail,
+        };
+
+        let catalog = validated_attempt_catalog(&["Sina"]);
+        let method = ExternalMethod::try_from_operation(
+            crate::grpc_client::external_pb::magic::market::v1::Operation::RealtimeQuotes,
+        )
+        .expect("delivered External RealtimeQuotes method");
+
+        let decode = |reason_code: &str| {
+            let detail = ExternalErrorDetail {
+                request_id: "TEST_CODE_INSTRUMENT_WIRE".to_owned(),
+                operation:
+                    crate::grpc_client::external_pb::magic::market::v1::Operation::RealtimeQuotes
+                        as i32,
+                provider: "Sina".to_owned(),
+                reason_code: "provider_route_exhausted".to_owned(),
+                retryable: false,
+                admission: AdmissionState::Admitted as i32,
+                provider_attempts: vec![ProviderAttemptDetail {
+                    ordinal: 1,
+                    provider: "Sina".to_owned(),
+                    outcome: "rejected".to_owned(),
+                    reason_code: reason_code.to_owned(),
+                    retryable: false,
+                    terminal: false,
+                    instruments: vec!["600519".to_owned(), "000016".to_owned()],
+                }],
+                ..Default::default()
+            };
+            GrpcError::from_status(
+                tonic::Status::with_details(Code::Unavailable, "", detail.encode_to_vec().into()),
+                StatusErrorContext::external_data(method, "TEST_CODE_INSTRUMENT_WIRE", &catalog),
+            )
+        };
+
+        let positive = decode("no_last_traded_price");
+        let accepted = positive
+            .details()
+            .provider_attempts
+            .accepted()
+            .expect("no_last_traded_price attempt must decode from the wire");
+        assert_eq!(accepted[0].instruments, ["600519", "000016"]);
+        assert_eq!(accepted[0].reason_code.as_str(), "no_last_traded_price");
+
+        let negative = decode("query_rejected");
+        assert!(
+            negative.details().provider_attempts.is_rejected(),
+            "instruments off no_last_traded_price must not be trusted"
         );
     }
 
@@ -1757,6 +1817,7 @@ mod tests {
                 reason_code: reason_code.to_owned(),
                 retryable,
                 terminal,
+                ..Default::default()
             }
         };
 
@@ -1903,6 +1964,7 @@ mod tests {
                         reason_code: "TEST_ONLY_UNKNOWN_REASON".to_owned(),
                         retryable: false,
                         terminal: false,
+                        ..Default::default()
                     }],
                 )
                 .encode_to_vec()
@@ -1988,6 +2050,7 @@ mod tests {
             reason_code: reason_code.to_owned(),
             retryable,
             terminal,
+            ..Default::default()
         }
     }
 
@@ -2567,6 +2630,7 @@ mod tests {
                 reason_code: "provider_rate_limited".to_owned(),
                 retryable: true,
                 terminal: false,
+                ..Default::default()
             }],
         )
         .encode_to_vec();

@@ -1283,6 +1283,7 @@ fn historical_wire_provider_attempts(
             reason_code: "query_rejected".to_owned(),
             retryable: false,
             terminal: false,
+            ..Default::default()
         },
         ProviderAttemptDetail {
             ordinal: 2,
@@ -1291,6 +1292,7 @@ fn historical_wire_provider_attempts(
             reason_code: "unavailable".to_owned(),
             retryable: true,
             terminal: false,
+            ..Default::default()
         },
         ProviderAttemptDetail {
             ordinal: 3,
@@ -1304,6 +1306,7 @@ fn historical_wire_provider_attempts(
             reason_code: "selected".to_owned(),
             retryable: false,
             terminal: false,
+            ..Default::default()
         },
     ]
 }

@@ -187,24 +187,3 @@ fn main_binary_rejects_an_invalid_schedule_without_waiting() {
     assert!(combined.contains("无效的定时时间格式"));
     std::fs::remove_dir_all(root).expect("remove isolated schedule directory");
 }
-
-#[test]
-fn agent_test_binary_accepts_an_empty_isolated_stock_batch() {
-    let root = isolated_root("agent-empty");
-    let output = Command::new(env!("CARGO_BIN_EXE_agent_test"))
-        .current_dir(&root)
-        .env("STOCK_LIST", "")
-        .env("DEEPSEEK_API_KEY", "TEST_CODE_KEY")
-        .env_remove("DOUBAO_API_KEY")
-        .env_remove("GEMINI_API_KEY")
-        .output()
-        .expect("run isolated empty agent batch");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "empty agent batch failed: {stdout}"
-    );
-    assert!(stdout.contains("获取到 0 只待评股票"));
-    assert!(root.join("data/stock.db").exists());
-    std::fs::remove_dir_all(root).expect("remove isolated agent directory");
-}

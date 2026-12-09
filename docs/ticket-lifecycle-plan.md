@@ -21,6 +21,8 @@
 - 2026-11-29：按第一性原理重审“证据→决策→订单→成交→持仓→盈亏→归因”闭环；同日完成 Q1–Q11：real 对账、paper-first、context_json、最小 order、不建 position_lot；Q7 20 笔校准作为 D1 例外；Q8 主终点改 lot 净 P&L；Q9 冻结以候选策略为前提；Q10 Kill criteria 写死数字；Q11 合并为单一最终版，旧三版降为附录。只改文档，不改生产行为。
 - 2026-12-06：Phase 1 实施更正——`paper_trades` 属于 PaperLedgerV1 冻结源目录，不能加 `decision_id` 列（会让 `paper_snapshot_activation` 的源目录精确校验失败）。回链改为独立 `paper_trade_decision(plan_id, decision_id)` 侧表；生产已 repair，源目录与迁移前 27/27 对象一致。详见 `docs/research/ticket-go-live-20261204.md`。
 - 2026-12-07：Phase 2 数据层推进——`decision_outcome` 增加 `observed_fill_price`/`modeled_slippage`/`cost_model_version`；新增 `record_paper_exit`（exit_leg=2、幂等、校验未成交原因）。生产 DDL 等收盘后执行；`paper_sell` 的 lot→decision 身份未补，卖出调用方仍不写真实 exit leg（不按 code+日期猜）。
+  16:42 生产 r6 部署（sha256 `1047560e…`，PID 19122）；`decision_outcome` 23 列、2 行买入腿已回填 observed fill/version；`paper_trade_decision`/`paper_trades` JOIN 2/2。今日 45 条旧 binary 决策仍 qty=NULL/schema=1，新 writer 未验证。
+  12-08 16:25 生产 r7 部署（sha256 `da486d67…`，PID 6920）：卖出腿调用方 `persist_sell_exit_outcome` 已接；`paper_sell` 22/22 测试通过。真实 effective lot→decision 的 exit 仍等第一笔 paper 卖出验收。
 
 ## 调整记录
 

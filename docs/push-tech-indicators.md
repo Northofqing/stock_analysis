@@ -7,15 +7,15 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 
 F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中异动告警也一并只展示量价描述；全量 MACD/KDJ/SKDJ/RSI/5日量比只保留在技术卡/分析层。
 
-> **部署状态（2026-12-07 16:00 CST，已核对）**：当前运行根 binary 为
-> `3c8f74ff509254db5742475135916ce4e9fddf9cc65b4f393ced1695cd05230f`，
-> PID `9220`，来源提交 `f9fdf3ee9`；此前 `a9493...`/PID `40976` 已停止。
+> **部署状态（2026-12-07 17:23 CST，已核对）**：当前运行根 binary 为
+> `1047560eac3fcd7e300e9ab6d5d945e3f9621b1bf9314d405eba30ae06bb390c`，
+> PID `25857`，来源为当前工作区（HEAD `3270690e0`，含 `f9fdf3ee9` 竞价文案修复
+> 与 `77678b68c` 持仓技术注入口封死）。此前 `3c8f...`/PID `9220` 已停止。
 > 绑定 root 仍为 `/Users/zhangzhen/.local/share/stock-analysis-runtime`；
 > LaunchAgent 尚未加载，仍是手工进程，自动重启未恢复。
 > 未加载原因已确认：当前 Hermes 会话执行 `launchctl bootstrap` 会被网关安全策略拦截，
 > 不是 plist/disabled 问题；需要在独立终端执行授权维护。
-> 仓库指标口径 HEAD 为 `f9fdf3ee9`；严格版已移除持仓摘要的 MA20/ATR 技术参考，
-> 并移除竞价正文的 `ma 回踩` 文案。
+> 严格版已移除持仓摘要的 MA20/ATR 技术参考，并移除竞价正文的 `ma 回踩` 文案。
 > 「只展示量价描述」「量比(含当日)」「RSI≥25 守门」、P1 的 `pct_chg` 未知状态、
 > `external_bars_import` 保留 `pct_chg`、`ticket_regime`/`ticket_card`/`buy_zone`
 > 优先用精确涨停价、`ticket_card` 和 `buy_zone` 的 `adjustment_gap` 标记

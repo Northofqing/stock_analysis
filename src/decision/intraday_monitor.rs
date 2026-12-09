@@ -13,7 +13,9 @@
 //! 8 Source trait 推迟到 v16.4; Commit 3 直接用 v16.2 现有函数调
 //! (按 plan review 修复: signal_sources 改 None, 4 步过滤用 v16.2 6 函数直接调)
 
+use crate::database::decision_outcome;
 use crate::database::DatabaseManager;
+use crate::monitor::ticket_decision;
 use crate::strategy::v16_4::{
     AuctionAnomalyStrategy, BreakoutStrategy, LLMSelectStrategy, MainNetInflowStrategy,
     MomentumStrategy, NewsCatalystStrategy, SectorLeaderStrategy, Strategy, StrategyInput,
@@ -122,6 +124,102 @@ pub fn drain_buy_notices() -> Vec<PaperBuyNotice> {
             .lock()
             .unwrap_or_else(|error| error.into_inner()),
     )
+}
+
+/// Phase 1：paper 成交后补 decision_id + decision_outcome 买入腿。
+/// 没有唯一 triggered decision 时保持 NULL，只记日志，不影响 paper 本身。
+fn persist_decision_link(
+    conn: &mut diesel::SqliteConnection,
+    plan_id: &str,
+    code: &str,
+    quantity: u32,
+    result: &paper_trade::PaperResult,
+    business_date: &str,
+) {
+    let actual_plan_id = match ticket_decision::resolve_paper_trade_plan_id(conn, plan_id) {
+        Ok(Some(plan_id)) => plan_id,
+        Ok(None) => {
+            log::warn!(
+                "[decision_link] plan={plan_id} code={code} 找不到唯一 paper_trades.plan_id，跳过回链"
+            );
+            return;
+        }
+        Err(error) => {
+            log::warn!("[decision_link] plan={plan_id} code={code} 解析 paper_trades 失败: {error}");
+            return;
+        }
+    };
+    match ticket_decision::link_paper_trade_decision(
+        conn,
+        &actual_plan_id,
+        code,
+        business_date,
+    ) {
+        Ok(Some(decision_id)) => {
+            let (filled_qty, avg_entry) =
+                if result.status == paper_trade::PaperTradeStatus::Filled {
+                    (i64::from(quantity), result.fill_price)
+                } else {
+                    (0, None)
+                };
+            let no_fill_reason = if filled_qty > 0 {
+                None
+            } else {
+                Some(
+                    result
+                        .not_fill_reason
+                        .clone()
+                        .unwrap_or_else(|| "not_filled".to_owned()),
+                )
+            };
+            let costs = decision_outcome::PaperCosts {
+                fees: None,
+                observed_fill_price: avg_entry,
+                modeled_slippage: None,
+                cost_model_version: avg_entry.map(|_| "paper_trade_evaluate_v1"),
+            };
+            if let Err(error) = decision_outcome::record_paper_entry_with_costs(
+                conn,
+                &decision_id,
+                &actual_plan_id,
+                filled_qty,
+                avg_entry,
+                no_fill_reason.as_deref(),
+                Some(&costs),
+            ) {
+                log::warn!(
+                    "[decision_outcome] plan={actual_plan_id} decision={decision_id} 写入失败: {error}"
+                );
+            }
+        }
+        Ok(None) => {
+            log::info!(
+                "[decision_link] plan={actual_plan_id} code={code} {business_date} 无唯一 triggered decision，decision_id 保持 NULL"
+            );
+        }
+        Err(error) => {
+            log::warn!(
+                "[decision_link] plan={actual_plan_id} code={code} 回链失败: {error}"
+            );
+        }
+    }
+}
+
+/// Phase 1：paper 买入数量优先用决策 qty；无唯一决策/NULL/非法值保持 100 股。
+fn paper_quantity_for_decision(
+    conn: &mut diesel::SqliteConnection,
+    code: &str,
+    business_date: &str,
+) -> u32 {
+    let Ok(Some(decision_id)) =
+        ticket_decision::resolve_triggered_decision_id(conn, code, business_date)
+    else {
+        return 100;
+    };
+    match ticket_decision::decision_qty(conn, &decision_id) {
+        Ok(Some(qty)) => u32::try_from(qty).unwrap_or(100),
+        _ => 100,
+    }
 }
 
 /// BR-134: the execution quote is the single source for paper limit flags.
@@ -298,7 +396,11 @@ impl IntradayMonitor {
                     name: cand.name.clone(),
                     direction: Direction::Buy,
                     price: execution_quote.price,
-                    quantity: 100,
+                    quantity: paper_quantity_for_decision(
+                        &mut conn,
+                        &cand.code,
+                        &now.format("%Y-%m-%d").to_string(),
+                    ),
                     virtual_reason: signal.source.to_string(),
                     is_limit_up,
                     is_limit_down,
@@ -311,6 +413,19 @@ impl IntradayMonitor {
                 };
                 match execute(&paper_signal, &execution_quote) {
                     Ok(outcome) => {
+                        let decision_plan_id = outcome
+                            .terminal_receipt
+                            .as_ref()
+                            .map(|receipt| receipt.plan_id.as_str())
+                            .unwrap_or(&paper_signal.plan_id);
+                        persist_decision_link(
+                            &mut conn,
+                            decision_plan_id,
+                            &cand.code,
+                            paper_signal.quantity,
+                            &outcome.result,
+                            &now.format("%Y-%m-%d").to_string(),
+                        );
                         // 4. 标记 consumed (review fix Issue #4: 参数化绑定)
                         let strategy_outcome = signal.source;
                         diesel::sql_query(
@@ -597,7 +712,11 @@ where
             name: cand.name.clone(),
             direction: Direction::Buy,
             price: execution_quote.price,
-            quantity: 100,
+            quantity: paper_quantity_for_decision(
+                &mut conn,
+                &cand.code,
+                &now.format("%Y-%m-%d").to_string(),
+            ),
             virtual_reason: "Momentum".to_string(),
             is_limit_up,
             is_limit_down,
@@ -610,6 +729,19 @@ where
         };
         match execute(&paper_signal, &execution_quote) {
             Ok(outcome) => {
+                let decision_plan_id = outcome
+                    .terminal_receipt
+                    .as_ref()
+                    .map(|receipt| receipt.plan_id.as_str())
+                    .unwrap_or(&paper_signal.plan_id);
+                persist_decision_link(
+                    &mut conn,
+                    decision_plan_id,
+                    &cand.code,
+                    paper_signal.quantity,
+                    &outcome.result,
+                    &now.format("%Y-%m-%d").to_string(),
+                );
                 // review fix Issue #4: 参数化绑定
                 diesel::sql_query(
                     "UPDATE pushed_stocks SET consumed_at = ?, consumed_by = 'evening_review', outcome = 'Momentum' \
