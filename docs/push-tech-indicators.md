@@ -7,17 +7,19 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 
 F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中异动告警也一并只展示量价描述；全量 MACD/KDJ/SKDJ/RSI/5日量比只保留在技术卡/分析层。
 
-> **部署状态（2026-12-09 09:48 CST，已核对）**：当前运行根 binary 为
-> `2fa9b1043ac566e88ff64707a4d8b2e2cdfc53dfd7d7091c7e901f85c5ae9c65`，
-> PID `83612`，来源为 master `f10b44ae9`（tag `release-20261209-integrated`），
+> **部署状态（2026-12-09 11:00 CST，已核对）**：当前运行根 binary 为
+> `f4dba7db09451b684d54afbce90fbb855fa4a31714d5b7cdf709f0ccce90a08e`，
+> PID `99619`，来源为 master `d638a71ab`（tag `release-20261209-integrated`
+> 基于 `f10b44ae9`，`d638a71ab` 追加技术指标文档和社保盘后脚本）。
 > 包含 `16a8a9261` 的推送/ticket 冻结改动、`5034698af` 推送可靠性修复合并、
 > `f10b44ae9` 审计性能合并。
-> 当前 `data_mode=Degraded`，缺失 `MoneyFlow/News`；`paper_ledger_integrity_failure=0`。
+> 当前 `data_mode=Degraded`，缺失 `Kline/MoneyFlow/News`；`paper_ledger_integrity_failure=0`。
 > 绑定 root 为 `/Users/zhangzhen/.local/share/stock-analysis-runtime`；
-> LaunchAgent 仍被 bootout，当前是手工 PID `83612`，自动重启未恢复；
+> LaunchAgent 仍被 bootout，当前是手工 PID `99619`，自动重启未恢复；
 > 需要在独立于 Hermes 网关的终端执行 `launchctl bootstrap` 恢复 KeepAlive。
-> 此前 `6ecfb8b6...`/旧进程已停止；旧 binary 留存于
-> `target/release/monitor.pre-integrated-20261209-6ecfb`，DB 备份为
+> 上一版 `2fa9b104...`/PID `83612` 已停止，保存在
+> `target/release/monitor.pre-d638-2fa9`；更早 `6ecfb8b6...` 保存在
+> `target/release/monitor.pre-integrated-20261209-6ecfb`；DB 备份为
 > `data/backup/stock_analysis-20261209-0931-pre-integrated.db`。
 > 严格版仍保留：持仓摘要移除 MA20/ATR 技术参考、竞价正文移除 `ma 回踩` 文案、
 > 主推送只展示量价描述；「量比(含当日)」「RSI≥25 守门」、P1 `pct_chg` 未知状态、
@@ -114,6 +116,7 @@ ST 票的 5% 涨停：`ticket_regime`、`ticket_card` 和 `buy_zone` 现在都�
 - 竞价参考展示：`src/monitor/ticket_auction_price.rs` 的 `render_auction_*`
 - 技术卡 MA20/ATR14：`src/monitor/ticket_card.rs` 的 `holding_tech_note`（分析层；主推送不调用）
 - 振幅：`src/monitor/ticket_card.rs` 的 `Card::render`
+- 10:30/14:00 多周期只读：`src/bin/monitor/main.rs` 的 `intraday_multi_timeframe_loop`；每条必须以 `名称(代码)` 展示，名称解析先走 security identity Gateway，缺失时从 `stock_position` / `user_position_snapshot_item` / `catalyst_watchlist_daily` / `pushed_stocks` 只读补名，不得只显示代码。
 
 ## 6. VOL / 指标实现状态（2026-12-01）
 
