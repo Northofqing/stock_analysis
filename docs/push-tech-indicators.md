@@ -14,7 +14,7 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 > `39771ae79` 多周期推送股票名称改动已纳入同一 `f4dba7...` binary（重建 hash 不变）。
 > 包含 `16a8a9261` 的推送/ticket 冻结改动、`5034698af` 推送可靠性修复合并、
 > `f10b44ae9` 审计性能合并。
-> 当前 `data_mode=Degraded`，缺失 `Kline/MoneyFlow/News`；`paper_ledger_integrity_failure=0`。
+> 当前 `data_mode=Full`，缺失 `MoneyFlow`；`paper_ledger_integrity_failure=0`。
 > 绑定 root 为 `/Users/zhangzhen/.local/share/stock-analysis-runtime`；
 > LaunchAgent 仍被 bootout，当前是手工 PID `99619`，自动重启未恢复；
 > 需要在独立于 Hermes 网关的终端执行 `launchctl bootstrap` 恢复 KeepAlive。
