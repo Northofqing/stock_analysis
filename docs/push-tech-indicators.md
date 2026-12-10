@@ -7,9 +7,15 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 
 F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中异动告警也一并只展示量价描述；全量 MACD/KDJ/SKDJ/RSI/5日量比只保留在技术卡/分析层。
 
-> **部署状态（2026-12-10 10:00 CST，已核对）**：当前运行根 binary 为
-> `cbf2908b19530477215d1c0c`，PID `7451`，包含 G1 摊薄成本治理与 FIFO/ANCHOR
-> 成本表；上一版 `d9ccb330...`/PID `85874` 已停止并备份为
+> **部署状态（2026-12-10 11:40 CST，已核对）**：当前运行根 binary 为
+> `481734991b71e78a76a0439de6ba34f80275907ceac4980575f948f38b44cffd`，PID `38615`，
+> 包含 `config_hash`/`output_kind` 写入、`ticket_paper_intent` 队列与 ticket→paper
+> 执行器；来源 master 合并 `300da5f44`。上一版 `cbf2908b19530477215d1c0c`/PID `7451`
+> 已停止并备份为 `monitor.pre-deploy-20261210-114000`。启动后在
+> `11:43:17` 完成 core DB 绑定，`ticket_paper_intent` 表已创建；
+> 11:43 午休窗口 `data_mode=Unsafe` 属非连续竞价时段缺行情。
+> 此前 `cbf2908...` 包含 G1 摊薄成本治理与 FIFO/ANCHOR 成本表；更早
+> `d9ccb330...`/PID `85874` 已停止并备份为
 > `monitor.pre-deploy-20261210-095824`。来源为 master `aeaa2ca12`。
 > （tag `release-20261209-integrated` 基于 `f10b44ae9`，`d638a71ab` 追加技术指标文档和社保盘后脚本）；随后
 > `39771ae79` 多周期推送股票名称改动已纳入同一 `f4dba7...` binary（重建 hash 不变）。
