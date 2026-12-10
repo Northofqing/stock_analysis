@@ -130,6 +130,10 @@ pub fn execute_pending_ticket_intents(
                 "[ticket-paper] decision={} plan={actual_plan_id} persist result failed: {error}",
                 intent.decision_id
             );
+            mark_rejected(
+                &intent.decision_id,
+                &format!("persist result failed: {error}"),
+            );
             continue;
         }
 
