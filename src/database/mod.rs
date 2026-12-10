@@ -2780,6 +2780,7 @@ pub mod daily_change_confirmation;
 pub mod daily_change_review;
 pub(crate) mod daily_change_review_schema_v1;
 pub mod data_acquisition_audit;
+pub mod decision_outcome;
 pub mod execution_tracking;
 pub(crate) mod global_schema_catalog_v1;
 pub(crate) mod global_schema_v1;
@@ -2798,9 +2799,9 @@ pub(crate) mod paper_ledger_schema_v1;
 pub(crate) mod paper_snapshot_activation_schema_v1;
 pub mod position_chain;
 mod positions;
-pub mod decision_outcome;
 pub mod ticket_lifecycle; // 2026-10-17: 票的生命周期 (ticket_lifecycle / ticket_event)
-                          // BR-215: projection reconciliation is a tool-facing entry point.
+pub mod ticket_paper_intent;
+// BR-215: projection reconciliation is a tool-facing entry point.
 pub(crate) use positions::{
     read_open_position_rows, valid_sqlite_timestamp, OwnedPositionSourceRow,
 };
@@ -4241,6 +4242,7 @@ CREATE INDEX IF NOT EXISTS idx_news_items_published ON news_items(published_at);
         )
         .execute(&mut *conn)
         .ok();
+        ticket_paper_intent::create_schema(&mut *conn)?;
         diesel::sql_query(
             "CREATE TRIGGER IF NOT EXISTS trg_paper_trades_order_safety_insert
              BEFORE INSERT ON paper_trades

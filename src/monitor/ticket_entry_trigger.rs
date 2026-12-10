@@ -29,7 +29,7 @@ use diesel::sql_types::{BigInt, Double, Nullable, Text};
 
 use crate::data_gateway::grpc_source;
 use crate::data_gateway::{GatewayBatch, RealtimeMarketQuote};
-use crate::database::{ticket_lifecycle, DatabaseManager};
+use crate::database::{ticket_lifecycle, ticket_paper_intent, DatabaseManager};
 use crate::monitor::buy_zone;
 use crate::monitor::ticket_decision::{
     self, Decision, DecisionContext, EntryMode, EntryPolicy, EvidenceGrade, ProposalStatus,
@@ -55,7 +55,6 @@ fn proposal_reopen_enabled() -> bool {
         Ok("on") | Ok("1")
     )
 }
-
 
 fn trigger_policy_mode() -> TriggerPolicyMode {
     match std::env::var("TICKET_ENTRY_POLICY")
@@ -195,7 +194,9 @@ impl TriggerHit {
                     if self.price >= self.entry_low && self.price <= self.entry_high {
                         format!(
                             "进入{}（现价 {:.2}，{:+.2}%）",
-                            self.range_label(), self.price, self.change_pct
+                            self.range_label(),
+                            self.price,
+                            self.change_pct
                         )
                     } else if self.price > self.entry_high {
                         if self.zero_width() {
@@ -209,7 +210,10 @@ impl TriggerHit {
                         } else {
                             format!(
                                 "高于参考区间上沿 {:.2}（现价 {:.2}，{:+.2}%）；{}",
-                                self.entry_high, self.price, self.change_pct, self.range_label()
+                                self.entry_high,
+                                self.price,
+                                self.change_pct,
+                                self.range_label()
                             )
                         }
                     } else if self.zero_width() {
@@ -223,7 +227,10 @@ impl TriggerHit {
                     } else {
                         format!(
                             "低于参考区间下沿 {:.2}（现价 {:.2}，{:+.2}%）；{}",
-                            self.entry_low, self.price, self.change_pct, self.range_label()
+                            self.entry_low,
+                            self.price,
+                            self.change_pct,
+                            self.range_label()
                         )
                     }
                 }
@@ -231,19 +238,27 @@ impl TriggerHit {
                     || {
                         format!(
                             "突破昨高 {:.2}（现价 {:.2}，{:+.2}%）；{}",
-                            self.prev_high, self.price, self.change_pct, self.range_label()
+                            self.prev_high,
+                            self.price,
+                            self.change_pct,
+                            self.range_label()
                         )
                     },
                     |level| {
                         format!(
                             "站上触发位 {level:.2}（现价 {:.2}，{:+.2}%）；{}",
-                            self.price, self.change_pct, self.range_label()
+                            self.price,
+                            self.change_pct,
+                            self.range_label()
                         )
                     },
                 ),
                 EntryMode::AuctionReference | EntryMode::Unknown => format!(
                     "突破昨高 {:.2}（现价 {:.2}，{:+.2}%）；{}",
-                    self.prev_high, self.price, self.change_pct, self.range_label()
+                    self.prev_high,
+                    self.price,
+                    self.change_pct,
+                    self.range_label()
                 ),
             },
             HitAction::Invalidated => format!(
@@ -484,7 +499,12 @@ pub fn warm(db: &DatabaseManager, as_of: &str) -> Result<TriggerCache, String> {
             .iter()
             .filter(|row| row.proposal_status.as_deref() == Some("open"))
             .count();
-        let sample = blocked.iter().take(8).cloned().collect::<Vec<_>>().join(",");
+        let sample = blocked
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
         log::info!(
             "[触发确认][state-v1] mode={} stage_targets={} open={} blocked={} sample={}",
             if state_filter { "on" } else { "shadow" },
@@ -833,19 +853,20 @@ fn write_trigger_evidence(
     use crate::monitor::ticket_evidence_bundle as evidence;
 
     let business_date = as_of.get(..10).unwrap_or(as_of).to_owned();
-    let streak_src = crate::monitor::market_regime::streak_with_source_on(
-        conn,
-        &business_date,
-        &hit.code,
-    );
-    let phase_src =
-        crate::monitor::market_regime::phase_with_source_on(conn, &business_date);
+    let streak_src =
+        crate::monitor::market_regime::streak_with_source_on(conn, &business_date, &hit.code);
+    let phase_src = crate::monitor::market_regime::phase_with_source_on(conn, &business_date);
 
     let (positions, position_error) = match crate::portfolio::load_positions() {
         Ok(positions) => (
             positions
                 .into_iter()
-                .map(|position| (position.code.clone(), (position.shares, position.cost_price)))
+                .map(|position| {
+                    (
+                        position.code.clone(),
+                        (position.shares, position.cost_price),
+                    )
+                })
                 .collect::<std::collections::HashMap<_, _>>(),
             None,
         ),
@@ -956,9 +977,7 @@ fn write_trigger_evidence(
         holding: None,
         missing,
     };
-    if let Err(error) =
-        evidence::write_bundle(std::path::Path::new("."), conn, &bundle, 3)
-    {
+    if let Err(error) = evidence::write_bundle(std::path::Path::new("."), conn, &bundle, 3) {
         log::warn!("[证据包] 盘中触发 {} 写入失败: {error}", hit.code);
     }
     if let Some(filings) = filings {
@@ -991,6 +1010,82 @@ fn write_trigger_evidence(
             }
         }
     }
+}
+
+/// 生产者直连：triggered decision -> pending paper intent。
+///
+/// 只接受 `executable + qty>0 + 未过期`；`reference`/`no_price` 不生成 paper
+/// 订单。写入失败只告警，不回滚已提交的 trigger 事件（事件已落库，重试可由
+/// trigger 去重保护；缺 intent 必须显式可见）。
+fn enqueue_ticket_paper_intent(
+    conn: &mut crate::database::DbConnection,
+    hit: &TriggerHit,
+    as_of: &str,
+) -> Result<bool, String> {
+    let Some(decision_id) = hit.decision_id.as_deref() else {
+        log::info!(
+            "[ticket-paper] code={} 无 decision_id，跳过 intent",
+            hit.code
+        );
+        return Ok(false);
+    };
+    let Some(context) = ticket_decision::load_context_by_id(conn, decision_id)? else {
+        log::warn!(
+            "[ticket-paper] decision={} code={} context 不存在，跳过 intent",
+            decision_id,
+            hit.code
+        );
+        return Ok(false);
+    };
+    if context.output_kind.as_str() != "executable" {
+        log::info!(
+            "[ticket-paper] decision={} code={} output_kind={}，不生成 paper intent",
+            decision_id,
+            hit.code,
+            context.output_kind.as_str()
+        );
+        return Ok(false);
+    }
+    let Some(qty) = context.qty.filter(|qty| *qty > 0 && *qty % 100 == 0) else {
+        log::warn!(
+            "[ticket-paper] decision={} code={} qty 缺失/非法，不生成 paper intent",
+            decision_id,
+            hit.code
+        );
+        return Ok(false);
+    };
+    if let Some(valid_until) = context.valid_until.as_deref() {
+        if valid_until.get(0..10).unwrap_or(valid_until) < as_of.get(0..10).unwrap_or(as_of) {
+            log::warn!(
+                "[ticket-paper] decision={} code={} 已过期 valid_until={} as_of={}",
+                decision_id,
+                hit.code,
+                valid_until,
+                as_of
+            );
+            return Ok(false);
+        }
+    }
+    let intent = ticket_paper_intent::TicketPaperIntent {
+        decision_id: decision_id.to_owned(),
+        ticket_id: hit.ticket_id,
+        code: hit.code.clone(),
+        name: hit.name.clone(),
+        qty,
+        limit_price: hit.price,
+        valid_until: context.valid_until.clone(),
+    };
+    let inserted = ticket_paper_intent::insert_pending(conn, &intent)?;
+    if inserted {
+        log::info!(
+            "[ticket-paper] decision={} code={} qty={} limit={:.2} intent=pending",
+            decision_id,
+            hit.code,
+            qty,
+            hit.price
+        );
+    }
+    Ok(inserted)
 }
 
 /// 把一次命中写进库。同日同票同动作只记一次。
@@ -1037,6 +1132,13 @@ pub fn record(
             db.record_candidate_trigger(as_of, &hit.code, &hit.name, &basis)?;
             // 6.3：触发决策也留证据包（best-effort，不影响记账）。
             write_trigger_evidence(&mut conn, as_of, hit, filings);
+            if let Err(error) = enqueue_ticket_paper_intent(&mut conn, hit, as_of) {
+                log::warn!(
+                    "[ticket-paper] code={} decision={:?} 写入 intent 失败: {error}",
+                    hit.code,
+                    hit.decision_id
+                );
+            }
             Ok(RecordOutcome::Recorded)
         }
         HitAction::Invalidated => {
@@ -1280,8 +1382,11 @@ pub fn invalidate_expired(db: &DatabaseManager, as_of: &str) -> Result<ExpiryRep
                 Some(&reason),
             )?;
             if let Some(decision_id) = decision_id.as_deref() {
-                let changed =
-                    ticket_decision::update_proposal_status(conn, decision_id, ProposalStatus::Expired)?;
+                let changed = ticket_decision::update_proposal_status(
+                    conn,
+                    decision_id,
+                    ProposalStatus::Expired,
+                )?;
                 if !changed {
                     return Err(format!(
                         "entry_expired 已记账但 ticket_decision 不存在: {decision_id}"

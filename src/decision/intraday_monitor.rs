@@ -145,23 +145,20 @@ fn persist_decision_link(
             return;
         }
         Err(error) => {
-            log::warn!("[decision_link] plan={plan_id} code={code} 解析 paper_trades 失败: {error}");
+            log::warn!(
+                "[decision_link] plan={plan_id} code={code} 解析 paper_trades 失败: {error}"
+            );
             return;
         }
     };
-    match ticket_decision::link_paper_trade_decision(
-        conn,
-        &actual_plan_id,
-        code,
-        business_date,
-    ) {
+    match ticket_decision::link_paper_trade_decision(conn, &actual_plan_id, code, business_date) {
         Ok(Some(decision_id)) => {
-            let (filled_qty, avg_entry) =
-                if result.status == paper_trade::PaperTradeStatus::Filled {
-                    (i64::from(quantity), result.fill_price)
-                } else {
-                    (0, None)
-                };
+            let (filled_qty, avg_entry) = if result.status == paper_trade::PaperTradeStatus::Filled
+            {
+                (i64::from(quantity), result.fill_price)
+            } else {
+                (0, None)
+            };
             let no_fill_reason = if filled_qty > 0 {
                 None
             } else {
@@ -198,9 +195,7 @@ fn persist_decision_link(
             );
         }
         Err(error) => {
-            log::warn!(
-                "[decision_link] plan={actual_plan_id} code={code} 回链失败: {error}"
-            );
+            log::warn!("[decision_link] plan={actual_plan_id} code={code} 回链失败: {error}");
         }
     }
 }
@@ -303,14 +298,31 @@ impl IntradayMonitor {
             return Ok(0);
         }
         let binding = paper_ledger_runtime::active_binding()?;
-        self.tick_with_executor(risk_context, &binding, |signal, quote| {
+        let emitted = self.tick_with_executor(risk_context, &binding, |signal, quote| {
             paper_ledger_runtime::execute(
                 &binding,
                 signal,
                 quote,
                 &std::sync::atomic::AtomicBool::new(false),
             )
-        })
+        })?;
+        let report = crate::decision::ticket_paper_execution::execute_pending_ticket_intents(
+            &binding,
+            risk_context,
+            Local::now(),
+        )?;
+        if report.seen > 0 || report.expired > 0 || report.errors > 0 {
+            log::info!(
+                "[ticket-paper] seen={} filled={} not_filled={} rejected={} expired={} errors={}",
+                report.seen,
+                report.filled,
+                report.not_filled,
+                report.rejected,
+                report.expired,
+                report.errors
+            );
+        }
+        Ok(emitted + report.filled)
     }
 
     /// The seam replaces execution I/O, not the ledger's financial authority.

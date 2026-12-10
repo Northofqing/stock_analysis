@@ -21,6 +21,7 @@ pub(crate) mod pushed_candidate_scope_v1;
 pub mod rotation;
 pub mod sector_score;
 pub mod t0_advisor; // v12 MVP2-2.1
+pub mod ticket_paper_execution;
 pub mod trading_fact_denial;
 
 mod investment_decision_codec_v1;

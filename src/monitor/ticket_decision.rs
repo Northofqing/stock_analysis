@@ -564,6 +564,31 @@ pub fn latest_open_proposal(
     }
 }
 
+/// 读取指定 decision 的 context；触发后状态已变为 triggered，不能只用
+/// `latest_open_proposal`，否则生产者无法把 qty/价格带到 paper 队列。
+pub fn load_context_by_id(
+    conn: &mut SqliteConnection,
+    decision_id: &str,
+) -> Result<Option<DecisionContext>, String> {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        context_json: String,
+    }
+    let row: Option<Row> =
+        diesel::sql_query("SELECT context_json FROM ticket_decision WHERE decision_id = ?1")
+            .bind::<Text, _>(decision_id)
+            .get_result::<Row>(conn)
+            .optional()
+            .map_err(|error| format!("ticket_decision context 查询失败: {error}"))?;
+    match row {
+        Some(row) => serde_json::from_str(&row.context_json)
+            .map(Some)
+            .map_err(|error| format!("ticket_decision context 解析失败: {error}")),
+        None => Ok(None),
+    }
+}
+
 /// 更新提案状态；只更新已存在的 decision，不创建新行。
 pub fn update_proposal_status(
     conn: &mut SqliteConnection,
@@ -627,11 +652,12 @@ pub fn decision_qty(conn: &mut SqliteConnection, decision_id: &str) -> Result<Op
         #[diesel(sql_type = Nullable<BigInt>)]
         qty: Option<i64>,
     }
-    let row: Option<Row> = diesel::sql_query("SELECT qty FROM ticket_decision WHERE decision_id = ?1")
-        .bind::<Text, _>(decision_id)
-        .get_result(conn)
-        .optional()
-        .map_err(|error| format!("ticket_decision qty 查询失败: {error}"))?;
+    let row: Option<Row> =
+        diesel::sql_query("SELECT qty FROM ticket_decision WHERE decision_id = ?1")
+            .bind::<Text, _>(decision_id)
+            .get_result(conn)
+            .optional()
+            .map_err(|error| format!("ticket_decision qty 查询失败: {error}"))?;
     Ok(row
         .and_then(|row| row.qty)
         .filter(|qty| *qty > 0 && *qty % 100 == 0))
@@ -673,9 +699,7 @@ pub fn link_paper_trade_decision(
     match linked {
         Some(row) if row.decision_id == decision_id => Ok(Some(decision_id)),
         Some(_) => {
-            log::warn!(
-                "[decision_link] plan={plan_id} 已绑定到另一条 decision，保持原值不覆盖"
-            );
+            log::warn!("[decision_link] plan={plan_id} 已绑定到另一条 decision，保持原值不覆盖");
             Ok(None)
         }
         None => Ok(None),
@@ -1088,8 +1112,8 @@ mod tests {
         update_proposal_status(&mut conn, &ctx.decision_id, ProposalStatus::Triggered)
             .expect("mark triggered");
 
-        let linked = link_paper_trade_decision(&mut conn, "PLAN-1", "001216", "2026-12-02")
-            .expect("link");
+        let linked =
+            link_paper_trade_decision(&mut conn, "PLAN-1", "001216", "2026-12-02").expect("link");
         assert_eq!(linked.as_deref(), Some(ctx.decision_id.as_str()));
 
         let expired = resolve_triggered_decision_id(&mut conn, "001216", "2027-01-01")
