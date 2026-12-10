@@ -122,6 +122,18 @@ fn validate_trade(trade: &CostTrade) -> Result<(), FifoError> {
 /// Replay one code's confirmed trades in chronological order. Fees are
 /// included in lot cost (buy) and realized P&L (sell), never silently dropped.
 pub fn replay_fifo(code: &str, trades: &[CostTrade]) -> Result<FifoResult, FifoError> {
+    replay_fifo_with_anchor(code, None, trades)
+}
+
+/// Snapshot-anchored replay: treat the last confirmed snapshot as one opening
+/// lot at its broker cost, then replay only trades after that snapshot. This
+/// closes current positions when pre-snapshot lot history is unavailable, but
+/// the anchor cost remains a diluted broker cost and must be labelled as such.
+pub fn replay_fifo_with_anchor(
+    code: &str,
+    anchor: Option<(&str, u64, f64)>,
+    trades: &[CostTrade],
+) -> Result<FifoResult, FifoError> {
     let mut ordered = trades
         .iter()
         .filter(|trade| trade.code == code)
@@ -130,16 +142,34 @@ pub fn replay_fifo(code: &str, trades: &[CostTrade]) -> Result<FifoResult, FifoE
     // `trades` has both `YYYY-MM-DD HH:MM:SS` and RFC3339 `T` timestamps.
     // Normalize only for ordering; the original timestamp stays in the lot.
     fn order_key(value: &str) -> String {
-        value
-            .get(0..19)
-            .unwrap_or(value)
-            .replace('T', " ")
+        value.get(0..19).unwrap_or(value).replace('T', " ")
     }
     ordered.sort_by(|left, right| {
         order_key(&left.traded_at)
             .cmp(&order_key(&right.traded_at))
             .then_with(|| left.code.cmp(&right.code))
     });
+    if let Some((opened_at, shares, unit_cost)) = anchor {
+        if shares == 0 || !unit_cost.is_finite() || unit_cost <= 0.0 {
+            return Err(FifoError::InvalidTrade(format!(
+                "{} invalid anchor shares={} cost={}",
+                code, shares, unit_cost
+            )));
+        }
+        let anchor_at = order_key(opened_at);
+        ordered.retain(|trade| order_key(&trade.traded_at) > anchor_at);
+        ordered.insert(
+            0,
+            CostTrade {
+                code: code.to_owned(),
+                direction: "buy".to_owned(),
+                price: unit_cost,
+                shares,
+                fees: 0.0,
+                traded_at: opened_at.to_owned(),
+            },
+        );
+    }
 
     let mut lots: Vec<FifoLot> = Vec::new();
     let mut realized = Vec::new();
@@ -303,5 +333,23 @@ mod tests {
                 snapshot_shares: 1100
             }]
         );
+    }
+
+    #[test]
+    fn anchor_closes_current_position_and_ignores_older_trades() {
+        let trades = vec![
+            trade("000001", "buy", 8.0, 1000, "2026-06-01"),
+            trade("000001", "sell", 9.0, 1000, "2026-06-02"),
+            trade("000001", "buy", 4.8, 1000, "2026-12-09"),
+        ];
+        let result = replay_fifo_with_anchor(
+            "000001",
+            Some(("2026-12-07T17:15:48+08:00", 100, 5.37)),
+            &trades,
+        )
+        .expect("anchor replay");
+        assert_eq!(result.shares_for("000001"), 1100);
+        let expected = (100.0 * 5.37 + 1000.0 * 4.8) / 1100.0;
+        assert!((result.average_cost_for("000001").unwrap() - expected).abs() < 1e-9);
     }
 }

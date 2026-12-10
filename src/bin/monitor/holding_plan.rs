@@ -468,6 +468,35 @@ pub(super) fn prepare_holding_plan_messages_with(
     )
 }
 
+fn load_exact_fifo_costs() -> std::collections::HashMap<String, (u64, f64)> {
+    use diesel::RunQueryDsl;
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        code: String,
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        shares: i64,
+        #[diesel(sql_type = diesel::sql_types::Double)]
+        avg_cost: f64,
+    }
+    let Some(db) = stock_analysis::database::DatabaseManager::try_get() else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(mut connection) = db.get_conn() else {
+        return std::collections::HashMap::new();
+    };
+    let rows: Vec<Row> = diesel::sql_query(
+        "SELECT code, shares, avg_cost FROM position_cost_basis
+          WHERE basis_kind = 'FIFO' AND confidence = 'exact'",
+    )
+    .load(&mut connection)
+    .unwrap_or_default();
+    rows.into_iter()
+        .filter(|row| row.shares >= 0)
+        .map(|row| (row.code, (row.shares as u64, row.avg_cost)))
+        .collect()
+}
+
 fn prepare_fresh_subset(
     banner: &push_templates::BannerCtx,
     snapshot: &UserPositionSnapshot,
@@ -508,6 +537,7 @@ fn prepare_fresh_subset(
     let business_date = observed_at.date_naive();
     let business_text = business_date.to_string();
     let hhmm = observed_at.format("%H:%M").to_string();
+    let exact_fifo_costs = load_exact_fifo_costs();
     let mut out = Vec::new();
     for item in snapshot
         .items
@@ -523,26 +553,34 @@ fn prepare_fresh_subset(
             continue;
         }
         // G1：用户快照里的 cost_price 是券商摊薄成本，不是剩余批次成本。
-        // FIFO 批次账本接入前，禁止用它推导止损/减仓/浮盈亏；持仓动作先不生成。
-        // 未来接入 FIFO 后可用 STOCK_ANALYSIS_FIFO_COST_READY=1 显式放行。
+        // 优先使用 position_cost_basis 中完整 FIFO 闭合的成本；否则不得由
+        // 摊薄成本推导止损/减仓/浮盈亏。STOCK_ANALYSIS_FIFO_COST_READY=1
+        // 仅用于 FIFO 批次账本已确认后的显式放行。
+        let exact_fifo_cost = exact_fifo_costs
+            .get(&item.code)
+            .and_then(|(shares, cost)| (*shares == item.quantity).then_some(*cost));
         let fifo_cost_ready = std::env::var("STOCK_ANALYSIS_FIFO_COST_READY")
             .map(|value| value == "1")
             .unwrap_or(false);
-        if !fifo_cost_ready {
+        let effective_cost = if let Some(cost) = exact_fifo_cost {
+            cost
+        } else if fifo_cost_ready {
+            item.cost_price
+        } else {
             log::warn!(
                 "[T-03] code={} 成本口径=摊薄，跳过成本型持仓建议（等待 FIFO 批次成本）",
                 item.code
             );
             continue;
-        }
+        };
         let held_qty = u32::try_from(item.quantity).unwrap_or(u32::MAX);
-        let stop = item.cost_price * 0.92;
+        let stop = effective_cost * 0.92;
         // T+1：当日买入的股数当天不能卖（A 股交割制度）。
         let locked = t1_locked.get(&item.code).copied().unwrap_or(0);
         let fully_locked = locked > 0 && locked >= item.quantity;
         let (intent, pnl_pct) = stock_analysis::decision::holding_plan::position_intent(
             quote.price,
-            item.cost_price,
+            effective_cost,
             fully_locked,
         );
         let intent = match intent {
@@ -585,12 +623,12 @@ fn prepare_fresh_subset(
                 hhmm: &hhmm,
                 intent,
                 price: quote.price,
-                cost: item.cost_price,
+                cost: effective_cost,
                 avail: held_qty,
                 reduce_zone: (intent != push_templates::Intent::StopLossReview)
-                    .then_some((item.cost_price * 1.02, item.cost_price * 1.05)),
-                support: item.cost_price * 0.95,
-                pressure: item.cost_price * 1.10,
+                    .then_some((effective_cost * 1.02, effective_cost * 1.05)),
+                support: effective_cost * 0.95,
+                pressure: effective_cost * 1.10,
                 stop,
                 invalidations: &[],
                 reasons: &reasons,
