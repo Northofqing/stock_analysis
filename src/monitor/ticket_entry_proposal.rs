@@ -28,7 +28,8 @@ use crate::monitor::buy_zone;
 use crate::monitor::position_sizing;
 use crate::monitor::selection_context::{self, ExtensionPolicy, SelectionContext};
 use crate::monitor::ticket_decision::{
-    self, DecisionContext, EntryMode, EvidenceGrade, ProposalStatus, SourceHealth, SourceStatus,
+    self, DecisionContext, EntryMode, EvidenceGrade, OutputKind, ProposalStatus, SourceHealth,
+    SourceStatus,
 };
 use crate::monitor::ticket_regime::{self, Regime};
 use crate::monitor::weekly_budget;
@@ -518,8 +519,9 @@ pub fn propose_for_observing(db: &DatabaseManager, as_of: &str) -> Result<Propos
                     .push(format!("{code} 总资产查询失败，qty 记 NULL: {error}"));
             }
         }
-        if context.config_hash.is_none() {
-            context.missing_fields.push("config_hash".to_owned());
+        context.config_hash = Some(ticket_decision::config_hash_for(&context));
+        if ticket_decision::executable_output_allowed(&context) {
+            context.output_kind = OutputKind::ExecutablePrice;
         }
         context.seal();
 
