@@ -610,7 +610,8 @@ pub fn config_hash_for(context: &DecisionContext) -> String {
 /// 只有数量、配置、价格区间和有效期都齐时才允许 executable；任何一项缺失
 /// 都保持 reference，不能让下游 paper 执行器凭空补值。
 pub fn executable_output_allowed(context: &DecisionContext) -> bool {
-    context.qty.is_some_and(|qty| qty > 0 && qty % 100 == 0)
+    !matches!(context.entry_mode, EntryMode::AuctionReference)
+        && context.qty.is_some_and(|qty| qty > 0 && qty % 100 == 0)
         && context
             .config_hash
             .as_deref()
@@ -1278,6 +1279,9 @@ mod tests {
         context.qty = Some(100);
         context.valid_until = Some("2026-10-27".to_owned());
         assert!(executable_output_allowed(&context));
+        let mut auction = context.clone();
+        auction.entry_mode = EntryMode::AuctionReference;
+        assert!(!executable_output_allowed(&auction));
         context.qty = None;
         assert!(!executable_output_allowed(&context));
         context.qty = Some(100);
