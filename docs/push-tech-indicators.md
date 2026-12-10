@@ -7,10 +7,10 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 
 F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中异动告警也一并只展示量价描述；全量 MACD/KDJ/SKDJ/RSI/5日量比只保留在技术卡/分析层。
 
-> **部署状态（2026-12-09 18:00 CST，已核对）**：当前运行根 binary 为
-> `d9ccb330d77f21f54e7c1e5c`，PID `85874`，包含 G1 摊薄成本治理；上一版
-> `f4dba7db...`/PID `8944` 已停止并备份为
-> `monitor.pre-deploy-20261209-175913`。来源为 master `f5ebfdecf`
+> **部署状态（2026-12-10 10:00 CST，已核对）**：当前运行根 binary 为
+> `cbf2908b19530477215d1c0c`，PID `7451`，包含 G1 摊薄成本治理与 FIFO/ANCHOR
+> 成本表；上一版 `d9ccb330...`/PID `85874` 已停止并备份为
+> `monitor.pre-deploy-20261210-095824`。来源为 master `aeaa2ca12`。
 > （tag `release-20261209-integrated` 基于 `f10b44ae9`，`d638a71ab` 追加技术指标文档和社保盘后脚本）；随后
 > `39771ae79` 多周期推送股票名称改动已纳入同一 `f4dba7...` binary（重建 hash 不变）。
 > 包含 `16a8a9261` 的推送/ticket 冻结改动、`5034698af` 推送可靠性修复合并、
@@ -33,8 +33,9 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 > 优先精确涨停价、`adjustment_gap` 标记均已进入此 binary。
 > G1 摊薄成本治理：`stock_position.buy_price` 只作为券商摊薄成本展示；
 > ticket card、09:25 竞价参考、明日计划、HoldingPlan 不再由它推导止损线、
-> 减仓区、移动止盈或浮盈亏。FIFO 批次账本接入前 HoldingPlan 默认跳过成本型建议；
-> 仅 `STOCK_ANALYSIS_FIFO_COST_READY=1` 才显式放行。
+> 减仓区、移动止盈或浮盈亏。完整 FIFO 的 4 只票（001216/600396/600667/600703）
+> 已从 `position_cost_basis` 恢复成本型 HoldingPlan；002131/002421 只有 12/7
+> snapshot anchor，标 `ANCHOR/estimated`，仍跳过成本型建议。
 > activation/selection-v2 仍未重发。
 
 ## 1. 数据口径
