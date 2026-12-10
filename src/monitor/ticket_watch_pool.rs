@@ -111,15 +111,36 @@ pub fn render_selection_notice(
         "【观察池入选 {business_date}】15:40 新入选 {} 只\n",
         rows.len()
     );
+    // 票名不在 ticket_lifecycle 里：按持仓/快照/推送/stock_name/F10 的既有
+    // `resolve_name` 顺序取，避免摘要只剩代码。名称确实缺失时不编造。
+    let mut resolved = Vec::with_capacity(rows.len());
     for row in rows {
+        let name = crate::monitor::buy_zone::resolve_name(&mut conn, &row.code)
+            .unwrap_or_default();
+        if !name.is_empty() {
+            resolved.push((row.code.clone(), name.clone()));
+        }
         let note = row.note.trim();
         let note: String = note.chars().take(160).collect();
+        let name_label = if name.is_empty() {
+            "名称未收录".to_owned()
+        } else {
+            name
+        };
         text.push_str(&format!(
-            "- {} | {} | {}\n",
+            "- {} {} | {} | {}\n",
             row.code,
+            name_label,
             source_label(&row.source),
-            if note.is_empty() { "无理由摘要" } else { &note }
+            if note.is_empty() {
+                "无理由摘要"
+            } else {
+                note.as_str()
+            }
         ));
+    }
+    if !resolved.is_empty() {
+        crate::monitor::buy_zone::cache_stock_names(&mut conn, &resolved);
     }
     Ok(Some(text))
 }
