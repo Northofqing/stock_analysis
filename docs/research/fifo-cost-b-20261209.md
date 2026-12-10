@@ -17,42 +17,47 @@
   - 读取最新 `user_position_snapshot`
   - 每个代码输出 FIFO 数量、平均成本、已实现盈亏、闭合状态
 
-## 生产只读结果（2026-12-09）
+## 生产只读结果（2026-12-10）
+
+先尝试完整 FIFO；不闭合时用 **12/7 已确认快照作为 opening anchor**：
 
 ```text
-001216  OK   fifo=100  snapshot=100  avg_cost=16.5047  realized=-5138.48
-600396  OK   fifo=500  snapshot=500  avg_cost=9.0551   realized=-12413.90
-600667  OK   fifo=100  snapshot=100  avg_cost=12.0101  realized=-5051.47
-600703  OK   fifo=100  snapshot=100  avg_cost=8.3322   realized=-6230.09
-002131  MISMATCH  fifo 数量不足，历史卖出超过买入
-002421  MISMATCH  fifo 数量不足，历史卖出超过买入
+001216  OK  basis=FIFO    shares=100  avg_cost=16.5047  realized=-5138.48
+002131  OK  basis=ANCHOR  shares=1100 avg_cost=4.8564   realized=-6803.26
+002421  OK  basis=ANCHOR  shares=3100 avg_cost=4.7552   realized=-0.00
+600396  OK  basis=FIFO    shares=500  avg_cost=9.0551   realized=-12413.90
+600667  OK  basis=FIFO    shares=100  avg_cost=12.0101  realized=-5051.47
+600703  OK  basis=FIFO    shares=100  avg_cost=8.3322   realized=-6230.09
 ```
 
-002131/002421 不是代码缺陷，是历史成交不完整：
+6/6 闭合：4 个完整 FIFO，2 个 ANCHOR。
+
+- `002131` anchor 是 `12/7 6800@5.370`，12/8 卖出 6700 后 remaining 100 股 +
+  12/9 买入 1000 股；`4.8564` 不是券商摊薄成本，但起点仍是摊薄平均，
+  不能用于成本型止损。
+- `002421` anchor 是 `12/7 100@65.161` + `12/9 3000@2.740`，结果 `4.7552`；
+  该票窗口内无卖出，批次构成可由这两笔确定。
+
+`position_cost_basis` 只把 `basis_kind='FIFO' AND confidence='exact'` 的 4 行
+供给 `HoldingPlan`；002131/002421 继续按“成本待校准”跳过成本型建议。
+
+## 接线状态
+
+master `37bc8dd02` 已合入：
+
+- `fifo_cost_report` 支持完整 FIFO + snapshot-anchored 回退；
+- `position_cost_basis` 表保留 `FIFO/ANCHOR` 来源；
+- `HoldingPlan` 读取 exact FIFO 成本，恢复 001216/600396/600667/600703；
+- 002131/002421 仍不生成成本型止损/减仓/浮盈亏。
+
+## 历史数据边界
+
+完整 FIFO 在 002131/002421 不闭合：
 
 ```text
 002131 快照 1100，台账净额 -900 → 期初应有 2000 股
 002421 快照 3100，台账净额 4100 → 台账多卖出/少买入 1000 股
 ```
 
-期初批次的买入价、公司行动和缺失成交没有数据，不能从当前摊薄成本反推。
-
-## 进入 B 接线所需数据
-
-至少需要以下之一：
-
-1. 券商完整历史交割单（覆盖期初持仓及窗口内全部买卖）
-2. 期初持仓清单（数量 + 批次/成本或期初估值） + 完整成交流水 + 除权/送转记录
-3. 券商 API 导出的逐笔成交与公司行动
-
-数据补齐后：
-
-- 用 `fifo_cost_report` 让所有代码 `OK`
-- 再把 FIFO `lots` 接入：
-  - `stock_position` 成本展示
-  - `ticket_card` 的持仓成本
-  - `buy_zone_dispatch` 的移动止盈
-  - `HoldingPlan`
-  - `decision_outcome` 的 lot/exit leg
-
-在闭合前不得用 FIFO 结果替代真实成本，也不得用摊薄成本继续生成止损/目标。
+ANCHOR 只解决“当前持仓从 12/7 起的闭合”，不解决开户以来的真实已实现盈亏。
+若要精确 FIFO，仍需完整历史交割单或期初批次组成。
