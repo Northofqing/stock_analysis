@@ -30,6 +30,7 @@
 //!
 //! 不给"买/不买"的绝对结论。规则只回答"什么价位算合理"，判断仍由人做。
 
+use chrono::NaiveDate;
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Double, Integer, Nullable, Text};
 
@@ -426,6 +427,14 @@ SELECT code, MIN(source) AS source, MIN(open_date) AS open_date
    AND (proposal_status IS NULL OR proposal_status = 'open')
  GROUP BY code";
 
+/// 明日计划的执行日：生成日之后的下一交易日。解析失败时保留生成日。
+fn plan_date_label(as_of: &str) -> String {
+    NaiveDate::parse_from_str(as_of, "%Y-%m-%d")
+        .map(crate::calendar::next_trading_day)
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|_| as_of.to_string())
+}
+
 /// 生成明日计划文本。空池返回提示文本（不是错误）。
 pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> {
     let mut conn = db.get_conn().map_err(|error| error.to_string())?;
@@ -494,8 +503,11 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
 
     // 新买入的最终数量要等 C/B 过滤后才确定——标题只报持仓与观察池规模，
     // 真实候选数在下面的「🎯 新买入候选」行。
+    // 标题日期是「计划执行日」，不是生成日：16:00 生成的是下一交易日计划。
+    // 周五生成应显示下周一；解析失败时退回 as_of，避免凭空改日期。
+    let plan_date = plan_date_label(as_of);
     parts.push(format!(
-        "【明日计划 {as_of}】持仓 {} 只 · 观察池 {} 只",
+        "【明日计划 {plan_date}】持仓 {} 只 · 观察池 {} 只",
         holdings.len(),
         watching.len()
     ));
@@ -896,6 +908,13 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_date_uses_next_trading_day() {
+        assert_eq!(plan_date_label("2026-12-10"), "2026-12-11");
+        assert_eq!(plan_date_label("2026-12-11"), "2026-12-14");
+        assert_eq!(plan_date_label("not-a-date"), "not-a-date");
+    }
 
     #[test]
     fn budget_cost_uses_fraction_not_percent() {
