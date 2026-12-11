@@ -16,6 +16,7 @@
 use crate::database::decision_outcome;
 use crate::database::DatabaseManager;
 use crate::monitor::ticket_decision;
+use crate::monitor::{buy_zone, position_sizing, weekly_budget};
 use crate::strategy::v16_4::{
     AuctionAnomalyStrategy, BreakoutStrategy, LLMSelectStrategy, MainNetInflowStrategy,
     MomentumStrategy, NewsCatalystStrategy, SectorLeaderStrategy, Strategy, StrategyInput,
@@ -200,21 +201,48 @@ fn persist_decision_link(
     }
 }
 
-/// Phase 1：paper 买入数量优先用决策 qty；无唯一决策/NULL/非法值保持 100 股。
+/// Paper 买入数量：优先使用唯一 triggered decision 的 qty；没有决策时按
+/// `position_sizing::plan_shares` 同一风险预算规则现算，拿不到买点/总资产/一手
+/// 就拒绝本次买入，绝不回退固定 100 股。
 fn paper_quantity_for_decision(
     conn: &mut diesel::SqliteConnection,
     code: &str,
     business_date: &str,
-) -> u32 {
-    let Ok(Some(decision_id)) =
+    quote_price: f64,
+) -> Result<u32, String> {
+    if let Ok(Some(decision_id)) =
         ticket_decision::resolve_triggered_decision_id(conn, code, business_date)
-    else {
-        return 100;
-    };
-    match ticket_decision::decision_qty(conn, &decision_id) {
-        Ok(Some(qty)) => u32::try_from(qty).unwrap_or(100),
-        _ => 100,
+    {
+        if let Ok(Some(qty)) = ticket_decision::decision_qty(conn, &decision_id) {
+            return u32::try_from(qty).map_err(|_| format!("{code} 决策 qty 超出 u32"));
+        }
     }
+
+    let zone = buy_zone::compute(conn, code, business_date)?
+        .ok_or_else(|| format!("{code} 缺少日线买点，无法按风险预算计算 qty"))?;
+    let advice = position_sizing::advise(code, &zone);
+    if advice.suggested_pct <= 0.0 {
+        return Err(format!("{code} 仓位建议为 0: {}", advice.basis));
+    }
+    let total_assets = weekly_budget::total_assets(conn, business_date)?
+        .ok_or_else(|| format!("{code} 缺少账户总资产，无法按风险预算计算 qty"))?;
+    // 票级建议上限与 paper 账户单票硬线取小；再留 5% 仓位余量，避免报价/费用
+    // 让实际成交刚好越过 10% 硬线。只做一次统一 sizing。
+    let cap_pct = advice
+        .max_pct
+        .min(*crate::trading::risk_adapter::MAX_POSITION_PCT / 100.0)
+        * 0.95;
+    let plan =
+        position_sizing::plan_shares(total_assets, quote_price, advice.suggested_pct, cap_pct);
+    if plan.shares == 0 {
+        return Err(format!(
+            "{code} 预算 {:.2} 元不足一手（price={:.3}, cap={:.0}%）",
+            plan.budget,
+            quote_price,
+            cap_pct * 100.0
+        ));
+    }
+    Ok(plan.shares)
 }
 
 /// BR-134: the execution quote is the single source for paper limit flags.
@@ -402,17 +430,30 @@ impl IntradayMonitor {
                     }
                 };
                 let (is_limit_up, is_limit_down) = paper_limit_flags(&execution_quote);
+                let quantity = match paper_quantity_for_decision(
+                    &mut conn,
+                    &cand.code,
+                    &now.format("%Y-%m-%d").to_string(),
+                    execution_quote.price,
+                ) {
+                    Ok(quantity) => quantity,
+                    Err(error) => {
+                        log::warn!(
+                            "[intraday_monitor] 跳过 {}({}): 仓位计算失败: {}",
+                            cand.name,
+                            cand.code,
+                            error
+                        );
+                        continue;
+                    }
+                };
                 let paper_signal = PaperSignal {
                     plan_id: cand.buy_plan_id(),
                     code: cand.code.clone(),
                     name: cand.name.clone(),
                     direction: Direction::Buy,
                     price: execution_quote.price,
-                    quantity: paper_quantity_for_decision(
-                        &mut conn,
-                        &cand.code,
-                        &now.format("%Y-%m-%d").to_string(),
-                    ),
+                    quantity,
                     virtual_reason: signal.source.to_string(),
                     is_limit_up,
                     is_limit_down,
@@ -718,17 +759,30 @@ where
             }
         };
         let (is_limit_up, is_limit_down) = paper_limit_flags(&execution_quote);
+        let quantity = match paper_quantity_for_decision(
+            &mut conn,
+            &cand.code,
+            &today.to_string(),
+            execution_quote.price,
+        ) {
+            Ok(quantity) => quantity,
+            Err(error) => {
+                log::warn!(
+                    "[evening_review] 跳过 {}({}): 仓位计算失败: {}",
+                    cand.name,
+                    cand.code,
+                    error
+                );
+                continue;
+            }
+        };
         let paper_signal = PaperSignal {
             plan_id: cand.buy_plan_id(),
             code: cand.code.clone(),
             name: cand.name.clone(),
             direction: Direction::Buy,
             price: execution_quote.price,
-            quantity: paper_quantity_for_decision(
-                &mut conn,
-                &cand.code,
-                &now.format("%Y-%m-%d").to_string(),
-            ),
+            quantity,
             virtual_reason: "Momentum".to_string(),
             is_limit_up,
             is_limit_down,
@@ -895,6 +949,9 @@ mod tests {
                     let _ = diesel::sql_query("DELETE FROM paper_trades WHERE code = ?")
                         .bind::<diesel::sql_types::Text, _>(code)
                         .execute(&mut conn);
+                    let _ = diesel::sql_query("DELETE FROM stock_daily WHERE code = ?")
+                        .bind::<diesel::sql_types::Text, _>(code)
+                        .execute(&mut conn);
                 }
                 let _ = diesel::sql_query("DELETE FROM ledger WHERE date = ?")
                     .bind::<diesel::sql_types::Text, _>(&self.ledger_date)
@@ -967,6 +1024,61 @@ mod tests {
             codes: Vec::new(),
             ledger_date,
         }
+    }
+
+    /// 给 paper sizing 的 `buy_zone::compute` 准备 25 根确定性日线；测试代码没有
+    /// 生产日线时，新的风险预算路径会按 fail-closed 拒绝买入。
+    fn seed_sizing_history(code: &str, as_of: &str, price: f64) {
+        let date = NaiveDate::parse_from_str(as_of, "%Y-%m-%d").expect("valid sizing date");
+        let mut conn = DatabaseManager::get()
+            .get_conn()
+            .expect("test database connection");
+        // The global unit-test schema intentionally omits the optional fact
+        // snapshot; buy_zone still requires the relation to exist.
+        diesel::sql_query(
+            "CREATE TABLE IF NOT EXISTS trading_fact_snapshot \
+             (code TEXT NOT NULL, trade_date TEXT NOT NULL, limit_up REAL, limit_down REAL, \
+              PRIMARY KEY (code, trade_date))",
+        )
+        .execute(&mut conn)
+        .expect("create sizing fact snapshot");
+        for offset in (0..25).rev() {
+            let day = (date - Duration::days(offset)).to_string();
+            diesel::sql_query(
+                "INSERT OR REPLACE INTO stock_daily \
+                    (code, date, open, high, low, close, volume, amount, pct_chg, \
+                     ma5, ma10, ma20, volume_ratio, data_source) \
+                 VALUES (?, ?, ?, ?, ?, ?, 100000, 1000000, 0, ?, ?, ?, 1.0, 'test_fixture')",
+            )
+            .bind::<diesel::sql_types::Text, _>(code)
+            .bind::<diesel::sql_types::Text, _>(day)
+            .bind::<diesel::sql_types::Double, _>(price)
+            .bind::<diesel::sql_types::Double, _>(price * 1.02)
+            .bind::<diesel::sql_types::Double, _>(price * 0.98)
+            .bind::<diesel::sql_types::Double, _>(price)
+            .bind::<diesel::sql_types::Double, _>(price * 1.02)
+            .bind::<diesel::sql_types::Double, _>(price)
+            .bind::<diesel::sql_types::Double, _>(price * 0.98)
+            .execute(&mut conn)
+            .expect("seed sizing daily history");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn paper_sizing_uses_risk_budget_not_one_lot() {
+        let mut guard = prepare_execution_account();
+        let code = unique_code("SIZING_RULE");
+        guard.codes.push(code.clone());
+        let date = Local::now().date_naive().to_string();
+        seed_sizing_history(&code, &date, 10.0);
+        let mut conn = DatabaseManager::get()
+            .get_conn()
+            .expect("test database connection");
+        let quantity = paper_quantity_for_decision(&mut conn, &code, &date, 10.0)
+            .expect("seeded buy zone must yield a risk-budget quantity");
+        // 10 万总资产、10% 单票硬线、留 5% 余量、10 元价格 → 900 股，而不是固定 100 股。
+        assert_eq!(quantity, 900);
     }
 
     fn test_binding() -> AccountBinding {
@@ -1265,6 +1377,7 @@ mod tests {
         let good_code = unique_code("INTRADAY_GOOD");
         let bad_code = unique_code("INTRADAY_BAD");
         guard.codes.extend([good_code.clone(), bad_code.clone()]);
+        seed_sizing_history(&good_code, &Local::now().date_naive().to_string(), 10.0);
         let good_id =
             crate::signal::push_recorder::record(&crate::signal::push_recorder::PushRecordMeta {
                 code: good_code,
@@ -1339,6 +1452,7 @@ mod tests {
         let mut guard = prepare_execution_account();
         let code = unique_code("CRASH_REPLAY");
         guard.codes.push(code.clone());
+        seed_sizing_history(&code, &Local::now().date_naive().to_string(), 10.0);
         let id =
             crate::signal::push_recorder::record(&crate::signal::push_recorder::PushRecordMeta {
                 code: code.clone(),
@@ -1454,6 +1568,7 @@ mod tests {
         let mut guard = prepare_execution_account();
         let code = unique_code("REDUCE_ONLY");
         guard.codes.push(code.clone());
+        seed_sizing_history(&code, &Local::now().date_naive().to_string(), 10.0);
         let id =
             crate::signal::push_recorder::record(&crate::signal::push_recorder::PushRecordMeta {
                 code,
@@ -1504,6 +1619,7 @@ mod tests {
         let mut guard = prepare_execution_account();
         let code = unique_code("EVENING");
         guard.codes.push(code.clone());
+        seed_sizing_history(&code, "2098-01-02", 10.0);
         let id =
             crate::signal::push_recorder::record(&crate::signal::push_recorder::PushRecordMeta {
                 code,

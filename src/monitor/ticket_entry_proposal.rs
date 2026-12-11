@@ -492,11 +492,15 @@ pub fn propose_for_observing(db: &DatabaseManager, as_of: &str) -> Result<Propos
             Ok(Some(total_assets)) => {
                 let advice = position_sizing::advise(&code, &zone);
                 if advice.suggested_pct > 0.0 {
+                    let cap_pct = advice
+                        .max_pct
+                        .min(*crate::trading::risk_adapter::MAX_POSITION_PCT / 100.0)
+                        * 0.95;
                     let plan = position_sizing::plan_shares(
                         total_assets,
                         high,
                         advice.suggested_pct,
-                        advice.max_pct,
+                        cap_pct,
                     );
                     if plan.shares > 0 {
                         context.qty = Some(i64::from(plan.shares));
