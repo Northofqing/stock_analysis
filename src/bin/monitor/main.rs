@@ -11175,6 +11175,43 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                     }
                 }
             }
+            // 2026-12-11: 周五收盘虚拟盘周报。必须等 15:35 的 paper close 结算出
+            // 当日收盘权益后再读；15:40 后全天可重试，成功才写归档 marker。
+            if (now.hour() > 15 || (now.hour() == 15 && now.minute() >= 40))
+                && chrono::Datelike::weekday(&now) == chrono::Weekday::Fri
+                && calendar::is_trading_day(now.date_naive())
+            {
+                let date_text = now.date_naive().format("%Y-%m-%d").to_string();
+                let archive = std::path::Path::new("data/perf_log")
+                    .join(format!("{date_text}_paper_weekly.txt"));
+                if !archive.exists() {
+                    if let Some(db) = stock_analysis::database::DatabaseManager::try_get() {
+                        match stock_analysis::monitor::weekly_paper_report::render(&db, &date_text) {
+                            Ok(text) => {
+                                if crate::notify::push_wechat(&text).await {
+                                    if let Some(parent) = archive.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    match std::fs::write(&archive, &text) {
+                                        Ok(()) => log::info!(
+                                            "[虚拟盘周报] {date_text} 已推送并归档 {} 字",
+                                            text.chars().count()
+                                        ),
+                                        Err(error) => log::warn!(
+                                            "[虚拟盘周报] 推送成功但归档失败（可能重推）: {error}"
+                                        ),
+                                    }
+                                } else {
+                                    log::warn!("[虚拟盘周报] 推送失败，当日剩余时间重试");
+                                }
+                            }
+                            Err(error) => log::warn!(
+                                "[虚拟盘周报] 生成失败 date={date_text}: {error}"
+                            ),
+                        }
+                    }
+                }
+            }
             // Attribution Research Loop (2026-08-20 spec §4.6): 15:05 归因闭环。
             // 与 PerformanceEngine 同点运行, 当日一次, 失败出声。
             // 重试窗口 15:05-15:20: 失败后每个 tick 重试直到成功 (2026-08-22 实测

@@ -85,5 +85,6 @@ pub mod market_regime; // 2026-10-24: 市场情绪周期（涨停池快照 + 五
 pub mod commodity_price; // 2026-10-24: 产业链商品价格日更（5.1，新浪 hq.sinajs.cn）
 pub mod watch_pool_intraday; // 2026-10-24: 14:50 盘中选票（实时涨幅 + 当日实时板块榜）
 pub mod weekly_budget; // 2026-10-24: 周预算/板块集中度（批 3.1/3.2/3.3）
+pub mod weekly_paper_report; // 2026-12-11: 周五收盘虚拟盘周报
 pub mod watch_pool_monitor; // 2026-10-18: 观察池定向监控 (30s 异动扫描)
 pub mod watch_pool_perf; // 2026-10-20: 观察池选股表现 (N 日收益/胜率)
