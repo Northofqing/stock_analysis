@@ -14,6 +14,15 @@ impl AuditedNewsCritical {
             Self::Global(s) => s.evidence_sha256(),
         }
     }
+
+    /// Score used for same-tick critical ordering. Equity uses strength,
+    /// global uses importance; both are the authoritative audited fields.
+    pub fn strength(&self) -> u8 {
+        match self {
+            Self::Equity(s) => s.evidence().strength(),
+            Self::Global(s) => s.evidence().importance(),
+        }
+    }
 }
 impl From<AuditedCriticalNews> for AuditedNewsCritical {
     fn from(value: AuditedCriticalNews) -> Self {

@@ -669,7 +669,17 @@ impl NewsFlashGate {
                     continue;
                 }
                 let mut sorted = self.buffer.to_vec();
-                sorted.sort_by_key(|item| std::cmp::Reverse(item.event().strength));
+                // Top3 先按权威强度降序；同强度再按确定性、发布时间降序，
+                // 避免相同强度的条目因到达顺序不同而出现不稳定排序。
+                sorted.sort_by(|left, right| {
+                    let left = left.event();
+                    let right = right.event();
+                    right
+                        .strength
+                        .cmp(&left.strength)
+                        .then_with(|| right.certainty.cmp(&left.certainty))
+                        .then_with(|| right.occurred_at.cmp(&left.occurred_at))
+                });
                 let top3 = sorted.into_iter().take(3).collect::<Vec<_>>();
                 let lines = top3
                     .iter()

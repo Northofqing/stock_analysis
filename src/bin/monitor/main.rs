@@ -10138,10 +10138,17 @@ async fn drain_ready_critical_completions(
     threshold: u8,
     max_per_day: u32,
 ) {
+    let mut ready = Vec::new();
     for _ in 0..5 {
         let Some(score) = receiver.try_receive() else {
             break;
         };
+        ready.push(score);
+    }
+    // 同一轮到达的多条高分快讯按权威强度降序处理；否则完成顺序会让
+    // 85 先于 88 入队。跨轮次仍按到达时间，实时告警不等待未来分数。
+    ready.sort_by_key(|score| std::cmp::Reverse(score.strength()));
+    for score in ready {
         reserve_completed_critical_news(gate, score, threshold, max_per_day).await;
     }
 }
