@@ -7,13 +7,13 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 
 F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中异动告警也一并只展示量价描述；全量 MACD/KDJ/SKDJ/RSI/5日量比只保留在技术卡/分析层。
 
-> **部署状态（2026-12-10 17:34 CST，已核对）**：当前运行根 binary 为
-> `b021aa6710654c4893bbeb39a26ed2c6da7fb41e8730312a3cd1769141b0bfcc`，PID `96607`，
-> 包含 `config_hash`/`output_kind` 写入、`ticket_paper_intent` 队列、ticket→paper
-> 执行器、明日计划标题「下一交易日」修复，以及观察池入选摘要补股票名称；
-> 来源 master `950834b22`。`17:34:11` core DB 绑定完成，`17:34:20` health OK。
-> 上一版 `56faed8e...`/PID `86644` 已停止，备份为
-> `monitor.pre-deploy-20261210-173223`。
+> **部署状态（2026-12-11 09:55 CST，已核对）**：当前运行根 binary 为
+> `6504f278e20a4c2cbd6edb1be32347bab8d1291d333cb4c4d1c6c3e47394eaec`，PID `962`，
+> 包含 NewsFlash 同批高分强度排序、N02 Top3 同强度确定性/时间排序，以及此前的
+> `config_hash`/`output_kind`、ticket_paper_intent、明日计划日期和观察池名修复；
+> 来源 master `302025685`。`09:55:34` core DB 绑定完成，`09:55:40` health OK。
+> 上一版 `b021aa67...`/PID `96607` 已停止，备份为
+> `monitor.pre-deploy-20261211-095005`。
 > （tag `release-20261209-integrated` 基于 `f10b44ae9`，`d638a71ab` 追加技术指标文档和社保盘后脚本）；随后
 > `39771ae79` 多周期推送股票名称改动已纳入同一 `f4dba7...` binary（重建 hash 不变）。
 > 包含 `16a8a9261` 的推送/ticket 冻结改动、`5034698af` 推送可靠性修复合并、
