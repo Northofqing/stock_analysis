@@ -3,8 +3,7 @@
 //! 每个 op 一个 fetch_xxx(params: &Value) -> Result<Fetched, DelegateError> (M1 起;
 //! 既有 24 个 fetch 保持无参签名 → dispatch 里包 DelegateError::Fetch)。
 //!
-//! 签名说明 (实测, 非计划假设): data_gateway 全部是 async fn (内部自行
-//! spawn_blocking), 所以 fetch 本身是 async, handler 直接 await, 不套 spawn_blocking。
+//! 异步网关直接 await。同步 T0 连接由委托层移到阻塞线程。
 //! 记录结构体没有 derive Serialize → 逐字段 json! 映射 (字段名 = 结构体字段名);
 //! M1 扩展的 14 个 fetch 中，已 derive Serialize 的 record
 //! (FinancialStatement/GeneralWebResearchRecord) 用 serde_json::to_value 直出；
@@ -304,12 +303,15 @@ pub async fn fetch(op: Operation, _schema: &str, params: &Value) -> Result<Fetch
         Operation::MoneyFlows => fetch_money_flows(params).await,
         Operation::SecurityMetadata => fetch_security_metadata(params).await,
         Operation::GlobalIndices => fetch_global_indices().await.map_err(DelegateError::Fetch),
-        // MarketAnnouncements 与旧 Announcements 同一数据源；客户端 v2 走前者的
-        // 覆盖语义（complete=false 允许有界前缀），此前漏了这个分支，导致
-        // monitor 每次公告拉取都拿到 UNIMPLEMENTED → reason_code=invalid_evidence。
-        Operation::Announcements | Operation::MarketAnnouncements => fetch_market_announcements()
+        Operation::Announcements => fetch_market_announcements(today(), 100)
             .await
             .map_err(DelegateError::Fetch),
+        Operation::MarketAnnouncements => {
+            let (date, limit) = resolve_market_announcements_request(params)?;
+            fetch_market_announcements(date, limit)
+                .await
+                .map_err(DelegateError::Fetch)
+        }
         Operation::GlobalNews => fetch_global_news(params).await,
         Operation::EconomicCalendar => fetch_economic_calendar()
             .await
@@ -580,10 +582,33 @@ async fn fetch_global_indices() -> Result<Fetched, FetchFailure> {
     pack_ev(records, &batch)
 }
 
-async fn fetch_market_announcements() -> Result<Fetched, FetchFailure> {
+// 旧客户端空参数沿用当日默认值。有范围时，本地网关只支持单日查询。
+fn resolve_market_announcements_request(
+    params: &Value,
+) -> Result<(NaiveDate, u32), crate::grpc_contract::params::ParamsError> {
+    use crate::grpc_contract::params::{resolve_required_date, resolve_u32, ParamsError};
+    let date = if params.get("start").is_none() && params.get("end").is_none() {
+        today()
+    } else {
+        let start = resolve_required_date(params, "start")?;
+        if start != resolve_required_date(params, "end")? {
+            return Err(ParamsError::InvalidArgument(
+                "全市场公告只支持单日查询".into(),
+            ));
+        }
+        start
+    };
+    let limit = resolve_u32(params, "limit", 100)?;
+    if limit == 0 {
+        return Err(ParamsError::InvalidArgument("公告条数必须为正数".into()));
+    }
+    Ok((date, limit))
+}
+
+async fn fetch_market_announcements(date: NaiveDate, limit: u32) -> Result<Fetched, FetchFailure> {
     let gateway = EventCalendarGateway::new();
     let batch = gateway
-        .market_announcements(today(), 100)
+        .market_announcements(date, limit)
         .await
         .map_err(|e| {
             let message = format!("公告 Gateway 不可用: {e}");
@@ -2050,13 +2075,16 @@ async fn fetch_intraday_shape(params: &Value) -> Result<Fetched, DelegateError> 
     pack_retained_evidence(records, evidence_first).map_err(DelegateError::Fetch)
 }
 
-/// T0 证据: MagicTdxGateway::get_t0_evidence_batch (同步阻塞, 直接调用)。
+/// T0 行情连接和批量读取是阻塞操作，不能占用异步请求线程。
 /// 通过显式 wire DTO 输出，已验证的五分钟 civil label 固定标注为 +08:00。
 async fn fetch_t0_evidence(params: &Value) -> Result<Fetched, DelegateError> {
     let codes = crate::grpc_contract::params::resolve_codes(params)?;
-    let batch = MagicTdxGateway::new()
-        .get_t0_evidence_batch(&codes, chrono::Utc::now())
-        .map_err(|e| DelegateError::Fetch(FetchFailure::unknown(format!("T0 证据不可用: {e}"))))?;
+    let batch = tokio::task::spawn_blocking(move || {
+        MagicTdxGateway::new().get_t0_evidence_batch(&codes, chrono::Utc::now())
+    })
+    .await
+    .map_err(|e| DelegateError::Fetch(FetchFailure::unknown(format!("T0 取数任务失败: {e}"))))?
+    .map_err(|e| DelegateError::Fetch(FetchFailure::unknown(format!("T0 证据不可用: {e}"))))?;
     let data = crate::grpc_server::t0_wire::encode_t0_batch_v2(&batch).map_err(|error| {
         DelegateError::Fetch(FetchFailure::unknown(format!(
             "T0 v2 batch serialization failed: {error}"
@@ -2236,21 +2264,21 @@ mod tests {
             "missing provider source time uses only the proto absence encoding"
         );
         let query = crate::grpc_client::envelope::QueryResult {
-            admission: crate::grpc_client::pb::magic::market::v1::AdmissionState::Admitted,
+            admission: crate::grpc_client::envelope::QueryAdmission::Admitted,
             selected_provider: fetched.provider,
             batch_id: fetched.batch_id,
             complete: true,
             observed_at: fetched.observed_at,
             source_at: fetched.source_at,
-            records: vec![
-                crate::grpc_client::pb::magic::market::v1::CanonicalPayload {
-                    schema: "market.benchmark_bars".to_owned(),
-                    schema_version: 1,
-                    content_type: "application/json; charset=utf-8".to_owned(),
-                    data: fetched.data,
-                },
-            ],
-            source: fetched.source,
+            records: vec![crate::grpc_client::envelope::CanonicalRecord {
+                schema: "market.benchmark_bars".to_owned(),
+                schema_version: 1,
+                content_type: "application/json; charset=utf-8".to_owned(),
+                data: fetched.data,
+            }],
+            provenance: crate::grpc_client::envelope::AcquisitionProvenance::LocalWireSource(
+                fetched.source,
+            ),
             diagnostic_blocker: String::new(),
         };
         let admitted = crate::data_gateway::grpc_source::convert::benchmark_bars_for_test(
@@ -2391,6 +2419,26 @@ mod tests {
                 resolve_limit_pools_request(&invalid).is_err(),
                 "invalid LimitPools request must fail closed: {invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn market_announcements_keep_the_requested_day_and_limit() {
+        let request = json!({"start":"2026-09-23","end":"2026-09-23","limit":17});
+        assert_eq!(
+            resolve_market_announcements_request(&request).unwrap(),
+            (NaiveDate::from_ymd_opt(2026, 9, 23).unwrap(), 17)
+        );
+        assert_eq!(
+            resolve_market_announcements_request(&json!({})).unwrap().1,
+            100
+        );
+        for invalid in [
+            json!({"start":"2026-09-23"}),
+            json!({"start":"2026-09-23","end":"2026-09-24"}),
+            json!({"limit":0}),
+        ] {
+            assert!(resolve_market_announcements_request(&invalid).is_err());
         }
     }
 

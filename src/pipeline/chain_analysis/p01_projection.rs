@@ -693,6 +693,7 @@ mod tests {
             seal_state: None,
             reseal_count: None,
             reason: None,
+            #[cfg(not(feature = "magic-gateway"))]
             is_st: None,
             evidence: SourceEvidence::new(
                 ProviderId::Eastmoney,

@@ -779,22 +779,18 @@ impl NotificationService {
                 lines.push(format!("💰 {}", val_parts.join(" | ")));
             }
 
-            if let Some(reason) = &result.buy_reason {
-                let truncated = if reason.len() > 80 {
-                    format!("{}...", &reason[..77])
-                } else {
-                    reason.clone()
-                };
-                lines.push(format!("💡 {}", truncated));
-            }
-
-            if let Some(risk) = &result.risk_warning {
-                let truncated = if risk.len() > 50 {
-                    format!("{}...", &risk[..47])
-                } else {
-                    risk.clone()
-                };
-                lines.push(format!("⚠️ {}", truncated));
+            for (prefix, value, limit) in [
+                ("💡", result.buy_reason.as_deref(), 80),
+                ("⚠️", result.risk_warning.as_deref(), 50),
+            ] {
+                if let Some(value) = value {
+                    if value.len() > limit {
+                        let end = value.floor_char_boundary(limit - 3);
+                        lines.push(format!("{prefix} {}...", &value[..end]));
+                    } else {
+                        lines.push(format!("{prefix} {value}"));
+                    }
+                }
             }
 
             lines.push(String::new());
@@ -1027,6 +1023,17 @@ mod tests {
             assert!(report.contains(expected), "missing {expected}");
         }
         assert!(report.find("TEST_CODE_BUY").unwrap() < report.find("TEST_CODE_HOLD").unwrap());
+    }
+
+    #[test]
+    fn wechat_summary_respects_utf8_at_both_byte_limits() {
+        let service = NotificationService::new(NotificationConfig::default());
+        let mut item = result("TEST_CODE_UTF8", "观望", 50);
+        item.buy_reason = Some("中".repeat(30));
+        item.risk_warning = Some("📊".repeat(14));
+        let report = service.generate_wechat_summary(&[item]);
+        assert!(report.contains(&format!("💡 {}...", "中".repeat(25))));
+        assert!(report.contains(&format!("⚠️ {}...", "📊".repeat(11))));
     }
 
     #[test]

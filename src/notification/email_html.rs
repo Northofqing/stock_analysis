@@ -41,16 +41,20 @@ fn cells(line: &str) -> impl Iterator<Item = &str> {
 
 fn cell(out: &mut String, value: &str) {
     let color = if ["合理", "正常", "低估"].iter().any(|v| value.contains(v)) {
-        Some("#27ae60")
+        Some(("#12603b", "#27ae60"))
     } else if ["偏高", "较高", "亏损"].iter().any(|v| value.contains(v)) {
-        Some("#e74c3c")
+        Some(("#9f2920", "#e74c3c"))
     } else if ["适中", "中性"].iter().any(|v| value.contains(v)) {
-        Some("#b06500")
+        Some(("#814800", "#d68b20"))
     } else {
         None
     };
-    if let Some(color) = color {
-        write!(out, "<td style='color:{color}'>").unwrap();
+    if let Some((ink, accent)) = color {
+        write!(
+            out,
+            "<td style='color:{ink};border-left:3px solid {accent}'>"
+        )
+        .unwrap();
     } else {
         out.push_str("<td>");
     }
@@ -117,6 +121,7 @@ ul{padding-left:1.4em}
                     })
             })
         {
+            let columns = cells(line).count();
             lines.next();
             out.push_str(r#"<div role="region" aria-label="数据表" tabindex="0" style="overflow-x:auto;margin:12px 0">
 <table cellpadding="8" style="border-collapse:collapse;width:100%;font-size:15px;text-align:left;font-variant-numeric:tabular-nums"><thead style="background:#185268;color:#fff"><tr>"#);
@@ -126,7 +131,8 @@ ul{padding-left:1.4em}
                 out.push_str("</th>");
             }
             out.push_str("</tr></thead><tbody>");
-            while let Some(row) = lines.next_if(|r| r.contains('|')) {
+            while let Some(row) = lines.next_if(|r| r.contains('|') && cells(r).count() == columns)
+            {
                 out.push_str("<tr>");
                 for value in cells(row) {
                     cell(&mut out, value);
@@ -185,7 +191,7 @@ mod tests {
     #[test]
     fn empty_cells_do_not_shift_values_or_turn_following_prose_into_a_table() {
         let html = markdown_to_html(
-            "| 项目 | 数值 | 评估 |\r\n|:---|---:|---|\r\n| 甲 || **暂无** |\r\n|| 0 ||\r\n\r\n A | B\n---\n- 结论", "TEST_CODE",
+            "| 项目 | 数值 | 评估 |\r\n|:---|---:|---|\r\n| 甲 || **暂无** |\r\n|| 0 ||\r\n A | B\n---\n- 结论", "TEST_CODE",
         );
         assert!(html.contains("<td>甲</td><td></td><td><strong>暂无</strong></td>"));
         assert!(html.contains("<td></td><td>0</td><td></td>"));

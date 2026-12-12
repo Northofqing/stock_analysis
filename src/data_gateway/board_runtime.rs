@@ -1150,7 +1150,7 @@ mod tests {
 
 // library-only 是进程级单向开关。子进程隔离这项测试，避免影响客户端用例。
 #[tokio::test]
-async fn board_server_mode_never_calls_its_own_bridge() {
+async fn board_and_t0_server_mode_never_calls_its_own_bridge() {
     const CHILD: &str = "TEST_CODE_BOARD_SERVER_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1171,6 +1171,13 @@ async fn board_server_mode_never_calls_its_own_bridge() {
 
     crate::database::DatabaseManager::init(None).unwrap();
     super::grpc_source::enter_library_only_mode();
+    #[cfg(feature = "magic-gateway")]
+    {
+        let error = super::MagicTdxGateway::new()
+            .get_t0_evidence_batch(&[], chrono::Utc::now())
+            .unwrap_err();
+        assert!(error.to_string().contains("requires at least one code"));
+    }
     let gateway = BoardDataGateway::new();
     // 零条数在 provider 请求构造处被拒绝，不会请求外部行情。
     let directory = gateway.directory(BoardKind::Industry, 0).await.unwrap_err();
