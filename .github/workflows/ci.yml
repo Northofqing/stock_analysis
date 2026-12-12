@@ -17,8 +17,19 @@ jobs:
       - name: Check architecture documents
         run: ruby scripts/architecture-docs/check.rb --check
 
+      # Agent-facing text is executable input: links, paths, .env keys, budget,
+      # cardinalities, skill frontmatter. Replaces the AGENTS.md paragraphs.
+      - name: Agent docs contract
+        run: python3 scripts/agent-docs/check.py
+
+      - name: No nohup-started services
+        run: bash tools/compliance/lib/check_no_nohup_monitor.sh
+
       - name: Performance SLI comparator contract
         run: python3 -m unittest discover -s scripts/tests -p test_performance_sli.py
+
+      - name: Agent docs + scope contract tests
+        run: python3 -m unittest scripts.tests.test_agent_docs scripts.tests.test_verify_scope
 
       # Keep the compiler identical to the BR-252 coverage/release identity.
       - name: Install pinned Rust

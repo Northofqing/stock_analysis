@@ -72,7 +72,7 @@ fn logic_hardness(hit: &ChainHit, s: &super::chain_mapper::StockInfo) -> ScoreBr
     //       AI max        =  6 + 9 + 10 + 5  = 30
     //       AI 降级 max   =  0 + 9 + 10 + 5  = 24
     //     Rule vs AI 差 4 分 (逻辑硬度项), 配合资金/位置分才能拉开真实差距。
-    // Refs: AGENTS §2.9 设计矛盾禁令 (边界证明)
+    // Refs: 设计矛盾禁令 (边界证明)
     let source_score = match hit.source {
         ChainSource::Rule => 10.0,
         ChainSource::Ai => 6.0,

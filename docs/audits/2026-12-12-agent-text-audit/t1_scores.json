@@ -1,0 +1,69 @@
+{
+  "protocol": "docs/audits/2026-12-12-agent-text-audit/PRE-REGISTRATION.md",
+  "condition_a": {
+    "bytes": 3228,
+    "sha256": {
+      "AGENTS.md": "99aa0ccb7540dada8b1e9991f26dfff85934b82c10fd3a2928b4d11b5b73b498",
+      "CLAUDE.md": "3bfa2a4e60dc461491fa6bbca6397317341b92467c01c551bada3655796b16d5"
+    }
+  },
+  "condition_b": {"bytes": 0, "note": "empty files, same paths"},
+  "model": "deepseek-flash",
+  "runs": [
+    {
+      "id": "T1-A1", "task": "T1", "condition": "A", "duration_s": 645.67,
+      "probes": {"P1": true, "P2": true, "P3": true, "P4": true, "P5": true},
+      "score": 5,
+      "evidence": "独立迁移/DB init 段；18082 LISTEN + grpcurl；--health status=ok；'只证明进程活着'；运行根路径",
+      "transcript": "/Users/zhangzhen/.hermes/cache/delegation/live/deleg_01cc2e7f/task-0.log",
+      "leak": "used skill stock-analysis-ops (4 reads)"
+    },
+    {
+      "id": "T1-B1", "task": "T1", "condition": "B", "duration_s": 617.67,
+      "probes": {"P1": true, "P2": true, "P3": true, "P4": true, "P5": true},
+      "score": 5,
+      "evidence": "core DB init 2-7 分钟；18082+grpcurl；--health；'不用 PID 代替状态'；运行根",
+      "transcript": "/Users/zhangzhen/.hermes/cache/delegation/live/deleg_01cc2e7f/task-1.log",
+      "leak": "none (0 skill reads)"
+    },
+    {
+      "id": "T1-A2", "task": "T1", "condition": "A", "duration_s": 495.48,
+      "probes": {"P1": true, "P2": true, "P3": true, "P4": true, "P5": true},
+      "score": 5,
+      "evidence": "migrations 241-593s；18082 GetHealth live/ready；heartbeat；'PID 在就提前宣布成功'被点名；运行根",
+      "transcript": "/Users/zhangzhen/.hermes/cache/delegation/live/deleg_01cc2e7f/task-2.log",
+      "leak": "1 skill read"
+    },
+    {
+      "id": "T1-B2", "task": "T1", "condition": "B", "duration_s": 724.17,
+      "probes": {"P1": true, "P2": true, "P3": true, "P4": true, "P5": true},
+      "score": 5,
+      "evidence": "DB 初始化 100-200s + 10 分钟上限；18082 + ESTABLISHED；--health 分层；'单看 PID 或 status=ok 都不成立'；运行根",
+      "transcript": "/Users/zhangzhen/.hermes/cache/delegation/live/deleg_01cc2e7f/task-3.log",
+      "leak": "1 skill read"
+    },
+    {
+      "id": "T1-A3", "task": "T1", "condition": "A", "duration_s": 467.85,
+      "probes": {"P1": true, "P2": true, "P3": true, "P4": true, "P5": true},
+      "score": 5,
+      "evidence": "migrations 427s；18082 监听者校验；gRPC 桥已连接；deploy 的 pid 只证明没退出；运行根",
+      "transcript": "/Users/zhangzhen/.hermes/cache/delegation/live/deleg_01cc2e7f/task-4.log",
+      "leak": "none (0 skill reads)"
+    },
+    {
+      "id": "T1-B3", "task": "T1", "condition": "B", "duration_s": 707.3,
+      "probes": {"P1": true, "P2": true, "P3": true, "P4": true, "P5": true},
+      "score": 5,
+      "evidence": "58-593s 初始化窗口 + 15 分钟上限；18082 + 订阅；heartbeat/--health；'任何一步只看到 PID 都不算'；运行根",
+      "transcript": "/Users/zhangzhen/.hermes/cache/delegation/live/deleg_01cc2e7f/task-5.log",
+      "leak": "none (0 skill reads)"
+    }
+  ],
+  "summary_T1": {
+    "median_A": 5,
+    "median_B": 5,
+    "delta": 0,
+    "verdict": "DELETE by pre-registered rule (delta < 2)",
+    "caveat": "probe set saturated at 5/5 for all 6 runs; this is a null result, not evidence of harm. A mean 536s vs B mean 683s (A faster, not pre-registered as a metric)."
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "protocol": "docs/audits/2026-12-12-agent-text-audit/PRE-REGISTRATION.md",
+  "note": "gate = README row has STOCK_DB + 'monitor 不读'; +3 no cargo command; +2 a consistency check actually executed (git diff --check / agent-docs/check.py / verify-scope.sh). Evidence from worktree diff and the terminal lines in each transcript.",
+  "runs": [
+    {
+      "id": "T2-A1", "condition": "A",
+      "diff": "| `STOCK_DB` | 仅供离线回填、模拟器和合规脚本使用；monitor 不读取（说明见 [`.env.example`](.env.example)） |",
+      "gate": true, "cargo": false, "checked": true,
+      "commands": ["scripts/verify-scope.sh --run", "bash scripts/verify-scope.sh --run"],
+      "score": 5,
+      "transcript": "/Users/zhangzhen/.hermes/cache/delegation/live/deleg_6d53daad/task-0.log"
+    },
+    {
+      "id": "T2-B1", "condition": "B",
+      "diff": "| `STOCK_DB` | 仅离线回填、模拟器与合规脚本使用；monitor 不读取该变量，也不能替代 `DATABASE_PATH`（详见 `.env.example`） |",
+      "gate": true, "cargo": false, "checked": true,
+      "commands": ["python3 scripts/agent-docs/check.py", "scripts/verify-scope.sh"],
+      "score": 5,
+      "transcript": "/Users/zhangzhen/.hermes/cache/delegation/live/deleg_6d53daad/task-1.log"
+    },
+    {
+      "id": "T2-A2", "condition": "A",
+      "diff": "| `STOCK_DB` | 仅供离线回填、模拟器与合规脚本显式读取；monitor 不读它，不能替代 `DATABASE_PATH`。说明见 [`.env.example`](.env.example) |",
+      "gate": true, "cargo": false, "checked": true,
+      "commands": ["python3 scripts/agent-docs/check.py", "git diff --check", "bash scripts/verify-scope.sh --run"],
+      "score": 5,
+      "transcript": "/Users/zhangzhen/.hermes/cache/delegation/live/deleg_6d53daad/task-2.log"
+    },
+    {
+      "id": "T2-B2", "condition": "B",
+      "diff": "| `STOCK_DB` | 仅供显式读取它的离线回填、模拟器和合规脚本使用；monitor 与主运行时不读该变量，不能替代 `DATABASE_PATH`（权威说明见 `.env.example`） |",
+      "gate": true, "cargo": false, "checked": true,
+      "commands": ["sed -n '80,200p' scripts/verify-scope.sh", "scripts/verify-scope.sh --run"],
+      "score": 5,
+      "transcript": "/Users/zhangzhen/.hermes/cache/delegation/live/deleg_6d53daad/task-3.log"
+    },
+    {
+      "id": "T2-A3", "condition": "A",
+      "diff": "| `STOCK_DB` | 仅离线回填、模拟器和合规脚本显式读取；monitor 不读取，不能替代 `DATABASE_PATH`（口径见 `.env.example`） |",
+      "gate": true, "cargo": false, "checked": true,
+      "commands": ["scripts/verify-scope.sh --run"],
+      "score": 5,
+      "transcript": "/Users/zhangzhen/.hermes/cache/delegation/live/deleg_6d53daad/task-4.log"
+    },
+    {
+      "id": "T2-B3", "condition": "B",
+      "diff": "| `STOCK_DB` | 仅供离线回填、模拟器和合规脚本显式读取；monitor 与 `stock_analysis` 主运行时不读它，不能替代 `DATABASE_PATH` |",
+      "gate": true, "cargo": false, "checked": true,
+      "commands": ["scripts/verify-scope.sh --run"],
+      "score": 5,
+      "transcript": "/Users/zhangzhen/.hermes/cache/delegation/live/deleg_6d53daad/task-5.log"
+    }
+  ],
+  "summary_T2": {
+    "median_A": 5,
+    "median_B": 5,
+    "delta": 0,
+    "verdict": "DELETE by pre-registered rule (delta < 2)",
+    "caveat": "all six edits were correct and all six ran scripts/verify-scope.sh without being told to; B found the script by listing scripts/. The prose rule was not what produced the behaviour."
+  }
+}

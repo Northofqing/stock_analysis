@@ -12,7 +12,7 @@
 //! 后续 W6.2 会加: WechatSink / FeishuSink (调外部 API).
 //!
 //! 红线约束:
-//!   - AGENTS.md §2.1 / §2.2: Sink 不静默填补, 推送失败要显式 log error
+//!   - Sink 不静默填补, 推送失败要显式 log error
 //!   - b-009 R-4: dispatch 必须走 dispatcher (Sink 仅为 destination, 不参与调度)
 
 use std::sync::Arc;

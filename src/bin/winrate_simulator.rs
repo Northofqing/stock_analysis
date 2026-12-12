@@ -372,7 +372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !dyn_recommendations.is_empty() {
         println!("\n  建议: 经 2.9 设计/配置互证后更新 config/chain.toml 的 priority 字段.");
         println!("  注意: dyn_prior 只反映历史胜率, 不包含 forward-looking 因子 (市场风格切换 / 政策催化).");
-        println!("  使用 AGENTS §2.9 边界证明模板: dyn_prior=? ± ? (95% CI), 与样本量=?");
+        println!("  使用边界证明模板: dyn_prior=? ± ? (95% CI), 与样本量=?");
     }
     println!();
     println!("═══════════════════════════════════════════════════════════════");

@@ -12,7 +12,7 @@
 //!
 //! 红线约束:
 //!   - b-009 R-4: v13 入口强制走 v14.2 dispatcher
-//!   - AGENTS.md §2.1 / §2.2: dedup 命中必须显式返回 Deduped + 原因, 不静默吞
+//!   - dedup 命中必须显式返回 Deduped + 原因, 不静默吞
 
 use std::time::{Duration, Instant};
 

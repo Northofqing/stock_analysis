@@ -208,7 +208,7 @@ pub struct MonitorConfig {
     pub topic_history_memory_size: usize,
     #[serde(default = "default_topic_history_db_limit")]
     pub topic_history_db_limit: usize,
-    /// 主题/Web 搜索新闻的新鲜度窗口（天）：超过该阈值且能解析出发布日期的旧闻被丢弃（AGENTS.md §2.4）
+    /// 主题/Web 搜索新闻的新鲜度窗口（天）：超过该阈值且能解析出发布日期的旧闻被丢弃
     #[serde(default = "default_topic_news_max_age_days")]
     pub topic_news_max_age_days: i64,
     #[serde(default = "default_dq_quote_stale_sec")]

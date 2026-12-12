@@ -16,9 +16,9 @@
 //!
 //! ## 红线约束
 //!
-//! - AGENTS.md §§2.1/2.2: provider failure remains `Unavailable`; it is never
+//! - provider failure remains `Unavailable`; it is never
 //!   converted to a successful empty notification batch.
-//! - AGENTS.md §§2.4/2.7: publication, observation, provider and batch identity
+//! - publication, observation, provider and batch identity
 //!   remain attached to raw source facts.
 
 #![allow(

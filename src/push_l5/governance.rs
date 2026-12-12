@@ -9,7 +9,7 @@
 //!   - 复用 push_l2::TemplateMetadata (W3.1 已落地)
 //!
 //! 红线约束:
-//!   - AGENTS.md §2.1 / §2.2: governance 不静默填补, 缺失数据模式 → Deny
+//!   - governance 不静默填补, 缺失数据模式 → Deny
 //!   - b-008 §4.1: data_mode = Down 时, 仅 always_send_on_data_source_down=true 且 event_kind=data_source_down 才放行
 
 use chrono::{DateTime, Local, Timelike};

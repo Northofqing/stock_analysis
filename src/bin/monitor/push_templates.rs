@@ -2362,7 +2362,7 @@ pub fn render_sector_top(hhmm: &str, boards: &[(String, f64, f64)]) -> String {
 /// - T-13: 盘中实时换手率 (真数据, data_provider 拉取)
 /// - R-04: 盘后龙虎榜席位 (东方财富 API, 盘后 21:00 才更新)
 ///
-/// AGENTS.md §2.1 红线: 不允许用换手率编造"龙虎榜"假数据.
+/// 红线: 不允许用换手率编造"龙虎榜"假数据.
 pub fn render_turnover_top(hhmm: &str, entries: &[TurnoverEntry]) -> String {
     let mut out = format!("🔄 盘中换手率 Top10 ({})\n", hhmm);
     if entries.is_empty() {

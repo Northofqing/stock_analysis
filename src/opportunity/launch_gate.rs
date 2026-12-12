@@ -78,7 +78,7 @@ impl LaunchGate {
                 // (= 84 calendar days). metrics_from_db 用 (now.date_naive()
                 // - min_date).num_days() 计算 calendar days, 阈值必须对齐到 84
                 // (12 周). 60 会让 Shadow→Gray 在 ~8.5 周触发, 与文档矛盾,
-                // 违反 AGENTS §2.9 设计矛盾禁令.
+                // 违反设计矛盾禁令.
                 if m.shadow_days >= 84
                     && m.winrate_samples >= 200
                     && m.winrate_pct >= 0.60

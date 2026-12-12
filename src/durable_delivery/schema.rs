@@ -1257,7 +1257,7 @@ fn migrate_schema_v4_to_v5(transaction: &Transaction<'_>) -> Result<()> {
 /// Only the policy catalog is replayed. Existing decisions, cooldown heads,
 /// business-date claims and audit rows are left untouched: the `POLICY_VERSION`
 /// bump already yields fresh `decision_identity` values for new envelopes, and
-/// historical rows must remain readable for audit (AGENTS §2.7).
+/// historical rows must remain readable for audit.
 /// BR-237 (2026-08-13): rebuild `delivery_policy_catalog` with the relaxed
 /// `counts_against_daily_budget IN (0,1)` CHECK.
 ///
@@ -1266,7 +1266,7 @@ fn migrate_schema_v4_to_v5(transaction: &Transaction<'_>) -> Result<()> {
 /// migration. SQLite cannot ALTER a CHECK constraint, so the table is rebuilt
 /// via the standard 12-step rename/create/copy/drop. No FK references the
 /// policy catalog, so the rebuild is safe. Existing decisions, cooldown heads,
-/// claims and audit rows are untouched (AGENTS §2.7), mirroring the v5→v6
+/// claims and audit rows are untouched, mirroring the v5→v6
 /// replay semantics: the `POLICY_VERSION` bump yields fresh decision identity.
 fn migrate_schema_v6_to_v7(transaction: &Transaction<'_>) -> Result<()> {
     let table_exists: i64 = transaction.query_row(
@@ -1312,7 +1312,7 @@ fn migrate_schema_v6_to_v7(transaction: &Transaction<'_>) -> Result<()> {
 ///
 /// Delivery decisions, attempts, business-date claims, sink results, cooldown
 /// heads and immutable audits are intentionally outside this migration and
-/// remain untouched (AGENTS §2.7).
+/// remain untouched.
 fn migrate_schema_v7_to_v8(transaction: &Transaction<'_>) -> Result<()> {
     let table_exists: i64 = transaction.query_row(
         "SELECT COUNT(*) FROM sqlite_master
@@ -1332,7 +1332,7 @@ fn migrate_schema_v7_to_v8(transaction: &Transaction<'_>) -> Result<()> {
 ///
 /// Historical delivery authority is immutable: decisions, attempts,
 /// business-date claims, sink results, cooldown projections and immutable
-/// audit outbox rows are deliberately outside this migration (AGENTS §2.7).
+/// audit outbox rows are deliberately outside this migration.
 fn migrate_schema_v8_to_v9(transaction: &Transaction<'_>) -> Result<()> {
     let table_exists: i64 = transaction.query_row(
         "SELECT COUNT(*) FROM sqlite_master

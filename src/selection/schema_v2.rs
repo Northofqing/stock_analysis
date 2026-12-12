@@ -5,9 +5,9 @@
 //! required/NULL matrices that the later SQLite repository must enforce.
 //!
 //! Data-redline coverage:
-//! - AGENTS §2.2: unavailable values remain `None` and serialize as JSON `null`;
-//! - AGENTS §2.3: invalid state/evidence combinations fail explicitly;
-//! - AGENTS §2.7: every identity and receipt has a fixed, auditable preimage.
+//! - unavailable values remain `None` and serialize as JSON `null`;
+//! - invalid state/evidence combinations fail explicitly;
+//! - every identity and receipt has a fixed, auditable preimage.
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};

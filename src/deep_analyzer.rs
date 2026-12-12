@@ -22,7 +22,7 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-// 修复 P0-E (2026-06-30 codex review): 多 Agent 研判必须 freshness 校验 (AGENTS §2.4, BR-010).
+// 修复 P0-E (2026-06-30 codex review): 多 Agent 研判必须 freshness 校验 (BR-010).
 // 之前 deep_analyzer 走 service::get_kline 拿缓存, 无任何新鲜度检查.
 // 现在加 daily freshness gate: 日线数据超过 1 交易日 (= dq_daily_stale_sec, 默认 86400s) 直接 bail.
 use crate::config;
@@ -54,7 +54,7 @@ fn check_kline_freshness(code: &str, kline: &[KlineData]) -> Result<()> {
     validate_daily_freshness(latest_date, chrono::Local::now(), &freshness, &stats)
         .map_err(|reason| {
             anyhow::anyhow!(
-                "[MultiAgent] {} K 线过期 (data_date={}, reason={}), 拒绝研判 (AGENTS §2.4 / BR-010)",
+                "[MultiAgent] {} K 线过期 (data_date={}, reason={}), 拒绝研判 (BR-010)",
                 code, latest_date, reason.label()
             )
         })?;
@@ -105,7 +105,7 @@ async fn fetch_kline_via_gateway(code: &str, days: usize) -> Result<Vec<KlineDat
     Ok(kline)
 }
 
-// 修复 P1-F (2026-06-30 codex review): 6 Tool 失败显式标注 (AGENTS §2.1, BR-011).
+// 修复 P1-F (2026-06-30 codex review): 6 Tool 失败显式标注 (BR-011).
 // 之前 `unwrap_or_warn` 把 `Ok(json!({"error": ...}))` 当成功, LLM 拿到错误 JSON 照样编造.
 // 现在 collect 返回 ToolResult{ok, data, err}, 拼装 data_inventory 注入 LLM prompt,
 // 强制 LLM 在 MISSING 字段标 [数据缺失] 而非编造.
@@ -312,7 +312,7 @@ pub async fn run_multi_agent_analysis(code: &str) -> Result<String> {
     if kline.is_empty() {
         anyhow::bail!("K 线数据为空，无法进行多角色分析");
     }
-    // 修复 P0-E: freshness gate (AGENTS §2.4 / BR-010)
+    // 修复 P0-E: freshness gate (BR-010)
     check_kline_freshness(code, &kline)?;
 
     // 2. 6 个工具并行
@@ -478,7 +478,7 @@ pub async fn run_multi_agent_analysis_with_seed(seed: &DeepAnalysisSeed) -> Resu
     if seed.kline.is_empty() {
         anyhow::bail!("K 线数据为空，无法进行多角色分析");
     }
-    // 修复 P0-E: freshness gate (AGENTS §2.4 / BR-010)
+    // 修复 P0-E: freshness gate (BR-010)
     check_kline_freshness(&seed.code, &seed.kline)?;
 
     let mut slices = build_slices(
@@ -571,7 +571,7 @@ mod report_date_tests {
 #[cfg(test)]
 mod tests_br006 {
     //! 修复 P0-E 业务规则 BR-010 单元测试:
-    //! 多 Agent 研判必须 freshness 校验, 拒绝过期 K 线 (AGENTS §2.4).
+    //! 多 Agent 研判必须 freshness 校验, 拒绝过期 K 线。
     //! 注: 完整构造 KlineData 字段过多 (25+ 字段), 这里直接测 validate_daily_freshness
     //! 单元, check_kline_freshness 只多一层 Option/unwrap 包装, 编译时已覆盖.
     use super::*;
@@ -706,7 +706,7 @@ mod tests_br006 {
 #[cfg(test)]
 mod tests_br011 {
     //! 修复 P1-F 业务规则 BR-011 单元测试:
-    //! 6 Tool 失败显式标注 (AGENTS §2.1, 假实现禁令).
+    //! 6 Tool 失败显式标注 (假实现禁令).
     use super::*;
 
     /// 测试 1: Ok("正常数据") → ok=true, data 保留

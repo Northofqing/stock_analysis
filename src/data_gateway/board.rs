@@ -8,10 +8,10 @@
 //! checked-in binding is backed by a still-valid release audit artifact.
 //!
 //! Data-redline coverage:
-//! - AGENTS §2.1: no mock/static production fallback;
-//! - AGENTS §2.2: absent binding remains explicit `DirectOnly`;
-//! - AGENTS §2.3: incomplete/truncated/conflicting batches fail admission;
-//! - AGENTS §2.4: provider evidence is retained byte-for-byte and chronology is checked.
+//! - no mock/static production fallback;
+//! - absent binding remains explicit `DirectOnly`;
+//! - incomplete/truncated/conflicting batches fail admission;
+//! - provider evidence is retained byte-for-byte and chronology is checked.
 
 pub use super::board_runtime::{
     BoardDataGateway, BoardDirectoryFact, BoardDirectoryRecordEvidence, BoardFlowFact, BoardKind,

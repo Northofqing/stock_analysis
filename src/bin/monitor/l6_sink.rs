@@ -27,7 +27,7 @@
 //!
 //! ## 红线约束
 //!
-//! - AGENTS.md §2.1: 推送失败显式 log error, 不静默吞
+//! - 推送失败显式 log error, 不静默吞
 //! - CLAUDE.md Completion Rule: 本模块由 `src/bin/monitor/` 集成 (grep ≥1),
 //!   不能只活在测试 binary (`v14_e2e`) 里
 

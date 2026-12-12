@@ -3,7 +3,7 @@
 //! 读 `advice_outcome_tracking` 已回填行 → 转
 //! `market_analyzer::performance_feedback::ExecutionRow` → `evaluate()` → 渲染推送文本.
 //!
-//! 约束: `performance_feedback.rs:4` / AGENTS §2.10 —— **仅审计输出, 不自动改规则**.
+//! 约束: `performance_feedback.rs:4` —— **仅审计输出, 不自动改规则**.
 //!       本模块只产出"给人看的结论", 不修改任何规则/权重/阈值.
 //!
 //! 口径: 全部是"假设执行"的建议质量 (以推送日收盘为基准, 看后续交易日表现),

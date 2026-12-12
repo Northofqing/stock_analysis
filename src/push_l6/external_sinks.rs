@@ -9,7 +9,7 @@
 //!   - 失败重试走 SinkRouter 内置机制
 //!
 //! 红线约束:
-//!   - AGENTS.md §2.1 / §2.2: HTTP 失败必须显式返回 Err, 不允许静默吞错
+//!   - HTTP 失败必须显式返回 Err, 不允许静默吞错
 //!   - b-009 R-4: dispatcher 必须走 dispatcher (Sink 仅为 destination)
 //!
 //! 注: W6.2 是骨架, 不实跑 HTTP. reqwest 客户端创建 / URL 配置等需要 W8 (运维) 落地.

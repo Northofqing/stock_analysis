@@ -15,7 +15,7 @@
 //!   - 附带一次 ConsoleSink 假路由 + 同步 block_on 开销 (纯影子, 已删)
 //!
 //! 红线约束:
-//!   - AGENTS.md §2.1 / §2.2: 不静默填补, gate/record 结果必须显式 log
+//!   - 不静默填补, gate/record 结果必须显式 log
 //!   - b-009 R-4: v13 入口强制走 v14.2 dispatcher (notify::push_governor_inner 调本模块)
 //!
 //! 调用链:

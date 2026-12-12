@@ -4,7 +4,7 @@
 //! W3.1 范围: trait 骨架 + 简单 InlineRegistry (W3.2 才加 build.rs TOML).
 //!
 //! 红线约束:
-//!   - AGENTS.md §2.1 / §2.2 — Validate trait 仅允许 Drop + RetryWithBackoff
+//!   - Validate trait 仅允许 Drop + RetryWithBackoff
 //!   - BR-004 (no silent fallback to cost_price) — 模板渲染绝不静默填 0.0
 //!   - 所有 Input 字段必须显式 Option<T>, 不允许 unwrap_or(0.0)
 
@@ -95,7 +95,7 @@ pub enum DataMode {
 
 /// 数据契约验证失败处理策略 (b-009 R-1 修订: 仅 Drop + RetryWithBackoff)
 ///
-/// **红线**: DegradeWithDefault / DegradeWithNa 已从 v14.2 删除 (触犯 AGENTS.md §2.1/§2.2)
+/// **红线**: DegradeWithDefault / DegradeWithNa 已从 v14.2 删除（触犯数据红线）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FailureStrategy {
     /// 验证失败 → 丢弃 + log warn (合规默认)

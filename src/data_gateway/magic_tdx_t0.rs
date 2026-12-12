@@ -1294,7 +1294,7 @@ mod tests {
 
     #[test]
     fn stale_first_sighting_is_rejected_without_cache_pollution() {
-        // BR-231 / AGENTS §2.4: 没有 cache anchor 不能把过期 quote 变成
+        // BR-231: 没有 cache anchor 不能把过期 quote 变成
         // “首次播种”证据；拒绝路径也不得污染诊断 cache。
         let observed_at = Utc.with_ymd_and_hms(2026, 7, 23, 2, 0, 1).unwrap();
         let source_at = Utc.with_ymd_and_hms(2026, 7, 23, 1, 59, 55).unwrap(); // age=6s

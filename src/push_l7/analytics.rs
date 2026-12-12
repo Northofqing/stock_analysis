@@ -12,7 +12,7 @@
 //! 后续 W7.2 会加: SQLiteStore (持久化到 push_analytics 表, 与 v10 governance_log 兼容).
 //!
 //! 红线约束:
-//!   - AGENTS.md §2.1 / §2.2: analytics 不静默填补, 验证失败必须显式记录 (ValidationStatus::Dropped)
+//!   - analytics 不静默填补, 验证失败必须显式记录 (ValidationStatus::Dropped)
 //!   - b-009 R-1: validation_status 字段必填, 不允许 None (除可选错误详情)
 
 use std::sync::Arc;
@@ -51,7 +51,7 @@ pub struct PushAnalytics {
     pub sink_name: String,
     /// 用户 ID
     pub user_id: String,
-    /// 验证错误详情 (仅 failed 时填, AGENTS.md §2.7 audit trail)
+    /// 验证错误详情 (仅 failed 时填, audit trail)
     pub validation_errors: Vec<String>,
 }
 

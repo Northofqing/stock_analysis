@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Derive the smallest sufficient verification set from the changed paths.
+#
+# This replaces the "按改动范围验证" checklist: the mapping lives in code so it
+# cannot drift from the repo layout. It plans by default; --run executes.
+#
+#   scripts/verify-scope.sh              # print the plan
+#   scripts/verify-scope.sh --run        # execute, stop at first failure
+#   scripts/verify-scope.sh --base HEAD~1
+#
+# Scope is a floor, not a ceiling: it cannot see cross-module contracts,
+# trading/risk/push behaviour, or runtime state. Say what you did not run.
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+BASE="HEAD"
+RUN=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --run) RUN=1 ;;
+        --base)
+            [ "$#" -ge 2 ] || { echo "--base needs a revision" >&2; exit 2; }
+            BASE="$2"; shift
+            ;;
+        -h|--help)
+            sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *) echo "unknown arg: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+changed="$(
+    {
+        git diff --name-only "$BASE" --
+        git ls-files --others --exclude-standard
+    } | sed '/^$/d' | sort -u
+)"
+
+if [ -z "$changed" ]; then
+    echo "no changes against $BASE; nothing to verify"
+    exit 0
+fi
+
+plan=("git diff --check")
+code=0
+docs_check=0
+src_changed=0
+lib_changed=0
+modules=()
+test_targets=()
+bins=()
+selection_touched=0
+cargo_manifest=0
+
+while IFS= read -r path; do
+    case "$path" in
+        *.md|docs/*|AGENTS.md|CLAUDE.md) docs_check=1 ;;
+        src/*)
+            code=1; src_changed=1
+            case "$path" in
+                src/bin/*)
+                    bin="${path#src/bin/}"; bin="${bin%%/*}"
+                    bins+=("$bin")
+                    ;;
+                src/lib.rs|src/main.rs) lib_changed=1 ;;
+                *)
+                    mod="${path#src/}"; mod="${mod%%/*}"; mod="${mod%.rs}"
+                    modules+=("$mod")
+                    ;;
+            esac
+            ;;
+        tests/*.rs)
+            code=1
+            name="${path#tests/}"
+            test_targets+=("${name%.rs}")
+            ;;
+        Cargo.toml|Cargo.lock|build.rs|.cargo/*)
+            code=1; cargo_manifest=1
+            ;;
+        config/selection/*)
+            selection_touched=1
+            ;;
+        config/*|contracts/*)
+            ;;
+        scripts/agent-docs/*|tools/compliance/*)
+            docs_check=1
+            ;;
+    esac
+done <<< "$changed"
+
+case " ${modules[*]-} " in *" selection "*) selection_touched=1 ;; esac
+
+if [ "$docs_check" -eq 1 ]; then
+    plan+=("python3 scripts/agent-docs/check.py")
+fi
+
+if [ "$code" -eq 1 ]; then
+    plan+=("cargo fmt --all -- --check")
+fi
+
+if [ "$cargo_manifest" -eq 1 ]; then
+    plan+=("cargo check --locked --all-targets")
+else
+    for bin in $(printf '%s\n' "${bins[@]:-}" | sed '/^$/d' | sort -u); do
+        plan+=("cargo test --bin $bin")
+    done
+    unique_modules="$(printf '%s\n' "${modules[@]:-}" | sed '/^$/d' | sort -u)"
+    if [ -n "$unique_modules" ]; then
+        count="$(printf '%s\n' "$unique_modules" | wc -l | tr -d ' ')"
+        if [ "$count" -gt 3 ]; then
+            plan+=("cargo test --lib")
+        else
+            for mod in $unique_modules; do
+                plan+=("cargo test --lib $mod::")
+            done
+        fi
+    elif [ "$lib_changed" -eq 1 ] || { [ "$src_changed" -eq 1 ] && [ "${#bins[@]}" -eq 0 ]; }; then
+        plan+=("cargo check --lib")
+    fi
+    for target in $(printf '%s\n' "${test_targets[@]:-}" | sed '/^$/d' | sort -u); do
+        plan+=("cargo test --test $target")
+    done
+fi
+
+if [ "$selection_touched" -eq 1 ]; then
+    echo "note: src/+config/ changes invalidate the selection activation (monitor" >&2
+    echo "      fail-closes on hash mismatch); reissue before restart:" >&2
+    echo "      ./target/release/selection_activation_prepare print-activation <reviewer> <future-rfc3339>" >&2
+fi
+
+echo "changed: $(grep -c . <<< "$changed") path(s) vs $BASE"
+printf '  %s\n' "${plan[@]}"
+
+if [ "$RUN" -eq 1 ]; then
+    for cmd in "${plan[@]}"; do
+        echo "==> $cmd"
+        if ! bash -c "$cmd"; then
+            echo "FAILED: $cmd" >&2
+            exit 1
+        fi
+    done
+    echo "scope verification passed"
+fi

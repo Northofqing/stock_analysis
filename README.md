@@ -94,9 +94,11 @@ cargo test --locked --offline --test grpc_bridge_e2e
 > 注：全量 `cargo test --lib` 存在预存 flaky（顺序依赖失败的集合每次不同，与改动无关）；
 > 判断回归时优先运行被改模块的模块级测试。
 
-## 生产启动
+## 本地启动（非生产）
 
-provider-host 在本仓库之外独立构建和部署。先确认其地址及客户端凭据，再运行探针和 monitor：
+provider-host 在本仓库之外独立构建和部署。先确认其地址及客户端凭据，再运行探针和 monitor。
+生产实例由 launchd 管理、只允许 `scripts/deploy_monitor_manual.sh` 部署；下面的直启只用于开发环境，
+不要在有生产实例运行时执行（会争用同一个数据库）。
 
 ```bash
 GRPC_MARKET_ADDR=https://market-data.example.internal:443 \
@@ -114,17 +116,11 @@ DATABASE_PATH=/absolute/path/to/data/stock_analysis.db \
 开发环境也可用 `grpc_local_readiness_probe --addr <URL>` 检查一个已运行的外部服务。
 账户、证书、token、持仓列表和 webhook 等敏感值不要写入 README、命令历史或日志。
 
-### 配置激活（BR-183 部署仪式）
+### 配置激活（BR-183）
 
-selection 配置受哈希激活保护：**每次改动 `src/` 后重启前必须重新生成 activation**
-（`config/selection/selection_activation.v1.json`，`effective_from` 必须为未来时刻，等待窗口
-过后再重启），否则生产进程拒绝启用 selection 配置并静默关闭相关 producer：
-
-```bash
-./target/release/selection_activation_prepare print-activation <reviewed_by> <RFC3339未来时刻>
-```
-
-重启后验证 banner 中 `producer_scheduling=enabled` 及对应 producer 状态。
+`src/` 或 `config/` 的改动都会使 `config/selection/selection_activation.v1.json` 失效，monitor 启动时
+hash 不匹配即 fail-closed。重签用 `selection_activation_prepare print-activation`（`effective_from`
+必须是未来时刻，等待窗口过后再重启），就绪检查与部署见 `scripts/deploy_monitor_manual.sh`。
 
 ### 自检与复盘
 
@@ -133,23 +129,10 @@ cargo run --bin monitor -- --test --push-dry-run   # 推送链路自检（不真
 cargo run --bin monitor -- --review                # 盘后复盘任务
 ```
 
-## 数据源已知问题与处置
+## 数据源已知问题
 
-| 问题 | 处置 |
-| --- | --- |
-| GlobalNews-ThePaper 失败折叠为 `internal` (audit reason_code) | 已归因：magic-market-data-rs 服务端偶发 500，经 reason_code 保真传递；本地 fail-closed 正确，生产已恢复（8/31 后无复现） |
-| BR-178: selection-v2 recovery 每 60s GlobalSchema authority 失配刷屏 | **已修复** (6e69fea)：authority 未接线时明确跳过 recovery/due tick 并打一次性 banner，不再每 60s failed closed |
-| CompanyFinancialStatements/Sina 证据不匹配 → `invalid_evidence` | 已归因并部分修复：consensus/research 缺评级整批拒绝已修复（2026-08-31）；R-08 CFFEX 为上游 FuturesDelivery 服务端 500（本地 fail-closed 正确，复盘失败审计每次出声属设计，待上游修复） |
-
-2026-08-31: consensus/research 数据问题已修复并部署验证 —
-缺评级记录不再整批拒绝 (BR-119/688548, 剔除后其余记录保留); 上游空响应
-(`data=[]`) 按 VerifiedEmpty 业务态分类而非 Protocol/invalid_evidence
-(605178/300128); `no_current_reports` 业务态在 gRPC wire 保真, 不再折叠为
-`internal`。上游修复位于 magic-market-data-rs 48ae41b。
-
-2026-09-01: BR-178 修复部署 (6e69fea, PID 15810) — 启动打印一次性
-`[selection-v2][BR-178] GlobalSchema authority 未接线` banner 后，每 60s 刷屏终止；
-selection-v2 未发布阶段该模块明确跳过而非反复失败。
+历史处置与归因见 [gRPC 已知问题](docs/operations/2026-08-18-data-grpc-known-issues.md)。README 不跟踪
+"当前是否已恢复"，那类状态会过期。
 
 ## 常用工具
 

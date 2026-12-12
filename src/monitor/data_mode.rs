@@ -330,7 +330,7 @@ impl Capability {
     }
 }
 
-/// BR-216: Kline 属 AGENTS §2.4 的"日线/历史"档, 新鲜度按 1 个交易日计。
+/// BR-216: Kline 属"日线/历史"档, 新鲜度按 1 个交易日计。
 /// 沿用 120s 关键窗口会让日频数据结构上不可能新鲜。
 pub const KLINE_MAX_AGE_SECS: u64 = 24 * 60 * 60;
 

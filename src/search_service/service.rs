@@ -782,7 +782,7 @@ impl SearchService {
             return Vec::new();
         }
 
-        // 新鲜度门（AGENTS.md §2.4）：主题/Web 新闻超过 N 天视为过期（窗口可配置）。
+        // 新鲜度门：主题/Web 新闻超过 N 天视为过期（窗口可配置）。
         // 能解析出发布日期且超阈值 → 丢弃并告警；解析不出 → 保留（不静默当成功）。
         let max_age_days = get_monitor_config().topic_news_max_age_days.max(1);
         let before = aggregated.len();

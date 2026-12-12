@@ -34,7 +34,7 @@ pub(super) fn validate_quote_batch_codes(
 
 /// BR-218: a freshness-partitioned quote batch may legitimately be a strict
 /// subset of the request. Consumers that only monitor a list of instruments
-/// accept the subset; excluded codes stay absent (AGENTS §2.2) and are
+/// accept the subset; excluded codes stay absent and are
 /// re-acquired next round. Duplicates and unrequested codes remain failures.
 pub(super) fn validate_quote_batch_subset(
     requested: &[String],

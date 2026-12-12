@@ -3,7 +3,7 @@
 //! 量化产品经理要求 (P0-2):
 //!  - chain_score = elasticity_score × direction_match × confidence (可证伪)
 //!  - direction_match 量化"事件方向 vs 环节方向"的对齐度
-//!  - 表/toml 缺失时 const fallback (AGENTS.md §配置纪律)
+//!  - 表/toml 缺失时 const fallback（配置纪律）
 
 use serde::{Deserialize, Serialize};
 
@@ -84,7 +84,7 @@ impl BomNode {
 /// lead_days 是 BOM 节点响应滞后期 (e.g. 锂矿涨价对电池的传导 ~10 天, 对整车 ~30 天).
 /// 衰减让短滞后节点优先 — 短期股价反应更敏感. 公式:
 ///   lead_decay = exp(-lead_days / 30)  (lead_days=0 → 1.0, 30 → 0.37, 60 → 0.14)
-/// AGENTS §2.9 边界证明: 50 节点 BOM 平均 lead_days ~15, 平均 lead_decay ≈ 0.61,
+/// 边界证明: 50 节点 BOM 平均 lead_days ~15, 平均 lead_decay ≈ 0.61,
 /// 整体评分下降 ~39%, 与 v3.5 校准后的真实胜率 49% (v9.2) 仍接近, 不破坏现有推荐.
 pub fn chain_score_with_direction(node: &BomNode, event_dir: EventDirection) -> f64 {
     let dir_match = match (node.direction, event_dir) {

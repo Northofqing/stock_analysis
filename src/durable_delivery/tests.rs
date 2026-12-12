@@ -9230,45 +9230,46 @@ pub(super) fn reconcile_terminal(
 }
 
 #[test]
-fn policy_catalog_has_forty_five_kinds_and_forty_eight_rows() {
-    // 2026-08-07: I-09 SectorTop / I-09A SectorAnomaly 升级 counted,
-    // policy catalog 15 kind/18 row → 17 kind/20 row。
-    // 2026-08-12: R-03/R-11/R-12/R-13/A-10 复盘 dispatcher 升级 counted
-    // (重启错过补偿重复推送修复) → 17 kind/20 row → 22 kind/25 row。
-    // 2026-08-18: BR-241 P-01 durable owner → 23 kind/26 row。
-    // 2026-09-19: T-16 ST 涨跌幅变更提醒升级 counted → 24 kind/27 row。
-    // 2026-09-20: A-12 归因日推升级 counted → 25 kind/28 row。
-    // 2026-09-20: G5b 深链归因升级 counted → 26 kind/29 row。
-    // 2026-09-20: I-01 盘中轮动升级 counted → 27 kind/30 row。
-    // 2026-09-20: I-02 新闻催化升级 counted → 28 kind/31 row。
-    // 2026-09-20: BR-033 大宗盘中确认升级 counted → 29 kind/32 row。
-    // 2026-09-20: A-11 IPO 阶段催化升级 counted → 30 kind/33 row。
-    // 2026-09-20: 快照过期提醒升级 counted → 31 kind/34 row。
-    // 2026-09-20: 涨停板板数榜升级 counted → 32 kind/35 row。
-    // 2026-09-20: 数据模式变化卡升级 counted → 33 kind/36 row。
-    // 2026-09-20: 竞价重推升级 counted → 34 kind/37 row。
-    // 2026-09-20: 候选失效升级 counted → 35 kind/38 row。
-    // 2026-09-20: 公告源事实升级 counted → 36 kind/39 row。
-    // 2026-09-20: 分析师上调升级 counted → 37 kind/40 row。
-    // 2026-09-20: 新闻到灵感升级 counted → 38 kind/41 row。
-    // 2026-09-20: 竞价热点量能升级 counted → 39 kind/42 row。
-    // 2026-09-20: 盘中涨停扩散升级 counted → 40 kind/43 row。
-    // 2026-09-20: 新闻聚合升级 counted → 41 kind/44 row。
-    // 2026-09-20: 虚拟盘卖出升级 counted → 42 kind/45 row。
-    // 2026-09-20: 实盘异常告警升级 counted → 43 kind/46 row。
-    // 2026-09-20: 账户模式卡升级 counted → 44 kind/47 row。
-    // 2026-09-20: 候选台升级 counted → 45 kind/48 row。
-    // 2026-09-22: NewsAI 分析卡升级 counted → 46 kind/49 row。
+fn policy_catalog_covers_every_push_kind_once() {
+    let rows = compiled_policy_catalog();
+    let base: Vec<PushKind> = rows
+        .iter()
+        .filter(|row| row.sub_kind == DeliverySubKind::None)
+        .map(|row| row.push_kind)
+        .collect();
+    let mut unique = base.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), base.len(), "duplicate base policy row");
+
+    let mut expected = PushKind::ALL.to_vec();
+    expected.sort();
+    assert_eq!(
+        unique, expected,
+        "every PushKind needs exactly one base policy row"
+    );
+
+    for row in &rows {
+        if row.sub_kind != DeliverySubKind::None {
+            assert!(
+                base.contains(&row.push_kind),
+                "sub-kind row without a base row: {:?}/{:?}",
+                row.push_kind,
+                row.sub_kind
+            );
+        }
+    }
+
+    // The seeded table must mirror the compiled catalog exactly.
     let fixture = Fixture::new("CATALOG");
     assert_eq!(
         fixture.query_i64("SELECT COUNT(*) FROM delivery_policy_catalog"),
-        49
+        rows.len() as i64
     );
     assert_eq!(
         fixture.query_i64("SELECT COUNT(DISTINCT push_kind) FROM delivery_policy_catalog"),
-        46
+        expected.len() as i64
     );
-    assert_eq!(compiled_policy_catalog().len(), 49);
 }
 
 #[test]

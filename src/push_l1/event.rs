@@ -7,7 +7,7 @@
 //!   - make_source_fact_event_id 用独立 provider identity 生成稳定 ID，禁止冒充 code
 //!
 //! 红线约束:
-//!   - AGENTS.md §2.1 / §2.2 数据红线 — 本模块不静默填补任何字段
+//!   - 数据红线 — 本模块不静默填补任何字段
 //!   - 所有字段缺失 → Option::None / FailureStrategy::Drop (在 L3 validate 层处理)
 
 use chrono::{DateTime, Local};

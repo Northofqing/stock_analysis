@@ -121,6 +121,8 @@ run_check "check_business_rules.sh"
 run_check "check_backfill_failure_propagation.sh"
 run_check "check_no_silent_fallback_push.sh"
 run_check "check_no_silent_fallback_global.sh"
+run_check "check_no_nohup_monitor.sh"
+run_check "check_agent_docs.sh"
 run_check "check_br174_legacy_callers.sh"
 run_check "check_br194_review_dependency.sh"
 

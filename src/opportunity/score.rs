@@ -240,7 +240,7 @@ pub fn compute_dual_score_with_threshold(
 
 #[cfg(test)]
 mod tests_r2 {
-    //! 修复 R-2 (2026-06-30 codex review, AGENTS §2.9, BR-014):
+    //! 修复 R-2 (2026-06-30 codex review, BR-014):
     //! event_risk_score clamp 不能 > threshold (防数据不足票被 push).
     use super::*;
 

@@ -1,7 +1,7 @@
 //! v12 MVP5-5.1: performance_feedback (反馈进化).
 //!
 //! 设计: 跟踪 execution_tracking (PR3 新增) 计算执行率 / MFE / MAE / 规则改动建议.
-//!       **仅审计输出**, 不自动改规则 (AGENTS §2.10 业务规则文档化).
+//!       **仅审计输出**, 不自动改规则 (业务规则文档化).
 //!
 //! 输入: execution_tracking 行 + 当前规则集.
 //! 输出: FeedbackReport (执行率 + MFE/MAE + 规则建议).

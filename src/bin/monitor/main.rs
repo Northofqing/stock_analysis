@@ -7318,7 +7318,7 @@ fn apply_durable_review_hydrations_and_acknowledge(
 async fn run_review_only() -> Result<(), String> {
     log::info!("[复盘] 手动触发盘后分析...");
 
-    // 修复 P0-G (2026-06-30 codex review): 顶层 5min fast-fail (AGENTS §2.1, BR-009).
+    // 修复 P0-G (2026-06-30 codex review): 顶层 5min fast-fail (BR-009).
 
     // 沙箱 / 数据源全失联时, 进程可能在 reqwest 内部回调里死锁,
 
