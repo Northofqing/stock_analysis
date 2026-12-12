@@ -46,8 +46,9 @@ python3 -m unittest scripts.tests.test_agent_docs scripts.tests.test_verify_scop
 | 合计 | | 1,239 | 25,142,444 |
 
 另有不在 `.md` 口径里的注入层：`.trellis/` 42 KB（hook 注入 + 按需 `get_context.py`）、
-`.superpowers/` 172 份 md（13 MB）、`.planning/` 479 份 md（86 MB，未入 git、无保留策略）、
-`.cursor/skills` 9 个 trellis 技能（380 KB，48 份 md）、`.claude/skills` 43 个符号链接。
+`.superpowers/` 172 份 md（13 MB，工具工作区，未动）、`.planning/` 已归档到
+`docs/_archive/planning-2026-10/`（2,276 份文件 86 MB；`.planning/` 只留 `.active_plan` 与它指向的
+一个目录，92 KB）、`.cursor/skills` 9 个 trellis 技能（380 KB，48 份 md）、`.claude/skills` 43 个符号链接。
 
 关键单件：
 
@@ -259,13 +260,15 @@ rubric 分辨不出差异。时长上 A 均值 536s、B 均值 683s（A 快 2.5 
 
 ## 7. 残留与未覆盖
 
-- 49 处代码注释仍引用 `AGENTS.md §2.x`（该编号体系已不存在）。未批量改：机械替换会动 25 个文件，
-  且不影响行为；建议下一步加"文档锚点可解析"检查后一次清掉。
-- `.planning/` 86 MB、`.superpowers/` 13 MB 无保留策略，未审计（不在 git 内）。
-- **既有门禁失败**：`check_business_rules.sh` 报
-  `BR-094 active path missing: src/agent/loop_runner.rs` / `src/agent/validation.rs`。
-  两个文件在 HEAD 就不存在（`src/agent/` 只有 tools*/multi_agent），说明 BR-094 的登记早于文件删除就过期了。
-  修法有两条，属产品判断，未擅自改：删掉这两个路径（保留六个 tools 路径），或把该行标为 `spec-only`。
+- 代码注释里的 `AGENTS.md §2.x` 引用已清掉：48 行按行号 + 原文断言替换，1 行补漏，`src/` 剩余
+  `AGENTS §` 引用 0。第一次用正则批改把缩进吃掉了，已全量回滚再改用显式映射；`rustfmt --check`
+  31 个文件无解析错误。
+- `.planning/` 已按"留最近 30 天 + 活跃 spec"归档：2,276 份移到 `docs/_archive/planning-2026-10/`
+  （86 MB，未删），`.planning/` 只留 `.active_plan` 及其指向目录（92 KB）。`.superpowers/`（13 MB）
+  是工具工作区，未动。
+- **BR-094 已修**：删掉 `src/agent/loop_runner.rs`、`src/agent/validation.rs` 两条失效路径，保留
+  六个 tools 路径；`check_business_rules.sh` 通过（247 rules / 179 warnings）。文本里"ReAct 失败/
+  validator"两句仍描述已删除的代码；若该规则不再由代码强制，下一步应整行标 `spec-only`。
 - 消融只覆盖中文运营/文档两类任务，未覆盖交易、风控、推送链路的编码任务；单模型（deepseek-flash），
   n=3，评判者与执行者同族。T1 的 A 组为冻结版（3,228 B）：之后补进 `CLAUDE.md` 的 3 行判断性条目、
   以及"托管方式"与"部署"两条（因发现 launchd 事实错误而重写）都**未经实验**。
