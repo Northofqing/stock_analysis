@@ -20,10 +20,12 @@ use magic_tdx_rs::{TdxBoardProvider, TdxError, TdxHqClient};
 const DIRECTORY_CAPABILITY: &str = "board-directory";
 const MEMBERSHIP_CAPABILITY: &str = "board-memberships";
 const FLOW_CAPABILITY: &str = "board-flows";
+#[cfg(feature = "magic-gateway")]
 const PRODUCTION_TDX_CONNECT_TIMEOUT_SECONDS: f64 = 5.0;
 /// BR-243: connect_to_any 遍历 10 台 PRIMARY + 101 台 ALL_KNOWN (每台 5s 超时)
 /// 实测 9-15s — 超过 gRPC 桥客户端 15s deadline 导致 CANCELLED。缓存已验证
 /// 可达的 (server, port), 缓存命中直接复用, 不再逐调用遍历。
+#[cfg(feature = "magic-gateway")]
 const TDX_BOARD_SERVER_CACHE_TTL_SECS: u64 = 60;
 const BOARD_CONNECTION_POLICY_VERSION: &str = "selection-board-tdx-production-v1";
 const BOARD_DIRECTORY_PROVIDER: &str = "tdx";
@@ -180,30 +182,19 @@ impl BoardDataGateway {
                 "board_code 不能为空",
             ));
         }
-        let request_hash = acquisition_request_hash(
-            MEMBERSHIP_CAPABILITY,
-            format!("board:{board_code}:{limit}"),
-        );
+        let request_hash =
+            acquisition_request_hash(MEMBERSHIP_CAPABILITY, format!("board:{board_code}:{limit}"));
         let gateway = *self;
-        let worker_hash = request_hash.clone();
-        let joined = tokio::task::spawn_blocking(move || {
-            let result = build_constituents_request(&board_code, limit)
-                .and_then(|request| fetch_constituents(gateway, request));
-            audit_gateway_result(MEMBERSHIP_CAPABILITY, ProviderId::Tdx, &worker_hash, result)
-        })
-        .await;
-        match joined {
-            Ok(result) => result,
-            Err(error) => {
-                audit_blocking_join_failure(
-                    MEMBERSHIP_CAPABILITY,
-                    ProviderId::Tdx,
-                    request_hash,
-                    error.to_string(),
-                )
-                .await
-            }
-        }
+        run_local(
+            MEMBERSHIP_CAPABILITY,
+            ProviderId::Tdx,
+            request_hash,
+            move || {
+                build_constituents_request(&board_code, limit)
+                    .and_then(|request| fetch_constituents(gateway, request))
+            },
+        )
+        .await
     }
 
     pub async fn directory(
@@ -213,129 +204,58 @@ impl BoardDataGateway {
     ) -> Result<GatewayBatch<BoardDirectoryFact>, GatewayError> {
         let request_hash =
             acquisition_request_hash(DIRECTORY_CAPABILITY, format!("{kind:?}:{limit}"));
-        // P4 M3: gRPC 桥 (DATA_GATEWAY_GRPC=1 时替换 transport; audit 留客户端)。
-        match super::grpc_source::bridge_for("BoardDirectory") {
-            Ok(bridge) => {
-                let result = bridge.board_directory_async(kind, limit).await;
-                let audit_provider = result
-                    .as_ref()
-                    .map(|b| b.evidence().provider)
-                    .unwrap_or(ProviderId::Tdx);
-                return audit_gateway_result(
-                    DIRECTORY_CAPABILITY,
-                    audit_provider,
-                    &request_hash,
-                    result,
-                );
-            }
-            Err(error) => {
-                return audit_gateway_result(
+        let result = match super::grpc_source::bridge_for_server("BoardDirectory") {
+            Ok(Some(bridge)) => bridge.board_directory_async(kind, limit).await,
+            Err(error) => Err(error),
+            #[cfg(feature = "magic-gateway")]
+            Ok(None) => {
+                let gateway = *self;
+                return run_local(
                     DIRECTORY_CAPABILITY,
                     ProviderId::Tdx,
-                    &request_hash,
-                    Err(error),
-                );
+                    request_hash,
+                    move || {
+                        build_directory_request(kind, limit)
+                            .and_then(|request| fetch_directory(gateway, request))
+                    },
+                )
+                .await;
             }
-        }
-        // no-feature (monitor 零 magic): library transport 不存在。
-        // 无 bridge 时显式失败 (fail-closed), 绝不静默回退。
-        #[cfg(not(feature = "magic-gateway"))]
-        {
-            return Err(GatewayError::classified(
-                DIRECTORY_CAPABILITY,
-                Some(ProviderId::Tdx),
-                "unavailable",
-                "provider_transport",
-                true,
-                "library transport disabled: DATA_GATEWAY_GRPC=1 required",
-            ));
-        }
-        #[cfg(feature = "magic-gateway")]
-        {
-            let worker_hash = request_hash.clone();
-            let gateway = *self;
-            let joined = tokio::task::spawn_blocking(move || {
-                let result = build_directory_request(kind, limit)
-                    .and_then(|request| fetch_directory(gateway, request));
-                audit_gateway_result(DIRECTORY_CAPABILITY, ProviderId::Tdx, &worker_hash, result)
-            })
-            .await;
-            match joined {
-                Ok(result) => result,
-                Err(error) => {
-                    audit_blocking_join_failure(
-                        DIRECTORY_CAPABILITY,
-                        ProviderId::Tdx,
-                        request_hash,
-                        error.to_string(),
-                    )
-                    .await
-                }
-            }
-        }
+            #[cfg(not(feature = "magic-gateway"))]
+            Ok(None) => Err(local_disabled(DIRECTORY_CAPABILITY, ProviderId::Tdx)),
+        };
+        audit_board(DIRECTORY_CAPABILITY, ProviderId::Tdx, &request_hash, result)
     }
 
     pub async fn memberships(
         &self,
         code: &str,
     ) -> Result<GatewayBatch<BoardMembershipRecord>, GatewayError> {
-        let code = validate_code(code, MEMBERSHIP_CAPABILITY)?.to_owned();
-        let request_hash = acquisition_request_hash(MEMBERSHIP_CAPABILITY, &code);
-        // P4 M3: gRPC 桥 (DATA_GATEWAY_GRPC=1 时替换 transport; audit 留客户端)。
-        match super::grpc_source::bridge_for("BoardConstituents") {
-            Ok(bridge) => {
-                let result = bridge.board_constituents_async(&code).await;
-                let audit_provider = result
-                    .as_ref()
-                    .map(|b| b.evidence().provider)
-                    .unwrap_or(ProviderId::Tdx);
-                return audit_gateway_result(
-                    MEMBERSHIP_CAPABILITY,
-                    audit_provider,
-                    &request_hash,
-                    result,
-                );
-            }
-            Err(error) => {
-                return audit_gateway_result(
+        let _instrument = build_instrument(code)?;
+        let request_hash = acquisition_request_hash(MEMBERSHIP_CAPABILITY, code);
+        let result = match super::grpc_source::bridge_for_server("BoardConstituents") {
+            Ok(Some(bridge)) => bridge.board_constituents_async(code).await,
+            Err(error) => Err(error),
+            #[cfg(feature = "magic-gateway")]
+            Ok(None) => {
+                let gateway = *self;
+                return run_local(
                     MEMBERSHIP_CAPABILITY,
                     ProviderId::Tdx,
-                    &request_hash,
-                    Err(error),
-                );
+                    request_hash,
+                    move || fetch_memberships(gateway, _instrument),
+                )
+                .await;
             }
-        }
-        // no-feature (monitor 零 magic): library transport 不存在。
-        // 无 bridge 时显式失败 (fail-closed), 绝不静默回退。
-        #[cfg(not(feature = "magic-gateway"))]
-        {
-            return Err(GatewayError::classified(
-                MEMBERSHIP_CAPABILITY,
-                Some(ProviderId::Tdx),
-                "unavailable",
-                "provider_transport",
-                true,
-                "library transport disabled: DATA_GATEWAY_GRPC=1 required",
-            ));
-        }
-        #[cfg(feature = "magic-gateway")]
-        {
-            let gateway = *self;
-            let joined =
-                tokio::task::spawn_blocking(move || fetch_memberships_audited(gateway, code)).await;
-            match joined {
-                Ok(result) => result,
-                Err(error) => {
-                    audit_blocking_join_failure(
-                        MEMBERSHIP_CAPABILITY,
-                        ProviderId::Tdx,
-                        request_hash,
-                        error.to_string(),
-                    )
-                    .await
-                }
-            }
-        }
+            #[cfg(not(feature = "magic-gateway"))]
+            Ok(None) => Err(local_disabled(MEMBERSHIP_CAPABILITY, ProviderId::Tdx)),
+        };
+        audit_board(
+            MEMBERSHIP_CAPABILITY,
+            ProviderId::Tdx,
+            &request_hash,
+            result,
+        )
     }
 
     /// Blocking entry for existing synchronous target-symbol consumers.
@@ -347,50 +267,22 @@ impl BoardDataGateway {
         &self,
         code: &str,
     ) -> Result<GatewayBatch<BoardMembershipRecord>, GatewayError> {
-        let code = validate_code(code, MEMBERSHIP_CAPABILITY)?.to_owned();
-        let request_hash = acquisition_request_hash(MEMBERSHIP_CAPABILITY, &code);
-        // BR-238: 同步消费者复用与 async memberships 完全相同的 gRPC
-        // acquisition + audit 分支；桥失败显式返回，绝不降级 library。
-        match super::grpc_source::bridge_for("BoardConstituents") {
-            Ok(bridge) => {
-                let result = bridge.board_constituents(&code);
-                let audit_provider = result
-                    .as_ref()
-                    .map(|batch| batch.evidence().provider)
-                    .unwrap_or(ProviderId::Tdx);
-                return audit_gateway_result(
-                    MEMBERSHIP_CAPABILITY,
-                    audit_provider,
-                    &request_hash,
-                    result,
-                );
-            }
-            Err(error) => {
-                return audit_gateway_result(
-                    MEMBERSHIP_CAPABILITY,
-                    ProviderId::Tdx,
-                    &request_hash,
-                    Err(error),
-                );
-            }
-        }
-        // no-feature (monitor 零 magic): library transport 不存在。
-        // 无 bridge 时显式失败 (fail-closed), 绝不静默回退。
-        #[cfg(not(feature = "magic-gateway"))]
-        {
-            return Err(GatewayError::classified(
-                MEMBERSHIP_CAPABILITY,
-                Some(ProviderId::Tdx),
-                "unavailable",
-                "provider_transport",
-                true,
-                &format!("library transport disabled: DATA_GATEWAY_GRPC=1 required (code={code})"),
-            ));
-        }
-        #[cfg(feature = "magic-gateway")]
-        {
-            fetch_memberships_audited(*self, code)
-        }
+        let _instrument = build_instrument(code)?;
+        let request_hash = acquisition_request_hash(MEMBERSHIP_CAPABILITY, code);
+        let result = match super::grpc_source::bridge_for_server("BoardConstituents") {
+            Ok(Some(bridge)) => bridge.board_constituents(code),
+            Err(error) => Err(error),
+            #[cfg(feature = "magic-gateway")]
+            Ok(None) => fetch_memberships(*self, _instrument),
+            #[cfg(not(feature = "magic-gateway"))]
+            Ok(None) => Err(local_disabled(MEMBERSHIP_CAPABILITY, ProviderId::Tdx)),
+        };
+        audit_board(
+            MEMBERSHIP_CAPABILITY,
+            ProviderId::Tdx,
+            &request_hash,
+            result,
+        )
     }
 
     pub async fn day1_flows(
@@ -400,64 +292,28 @@ impl BoardDataGateway {
     ) -> Result<GatewayBatch<BoardFlowFact>, GatewayError> {
         let request_hash =
             acquisition_request_hash(FLOW_CAPABILITY, format!("{kind:?}:Day1:{limit}"));
-        // P4 M3: gRPC 桥 (DATA_GATEWAY_GRPC=1 时替换 transport; audit 留客户端)。
-        match super::grpc_source::bridge_for("BoardFlows") {
-            Ok(bridge) => {
-                let result = bridge.board_flows_async(kind, limit).await;
-                let audit_provider = result
-                    .as_ref()
-                    .map(|b| b.evidence().provider)
-                    .unwrap_or(ProviderId::Eastmoney);
-                return audit_gateway_result(
-                    FLOW_CAPABILITY,
-                    audit_provider,
-                    &request_hash,
-                    result,
-                );
-            }
-            Err(error) => {
-                return audit_gateway_result(
+        let result = match super::grpc_source::bridge_for_server("BoardFlows") {
+            Ok(Some(bridge)) => bridge.board_flows_async(kind, limit).await,
+            Err(error) => Err(error),
+            #[cfg(feature = "magic-gateway")]
+            Ok(None) => {
+                return run_local(
                     FLOW_CAPABILITY,
                     ProviderId::Eastmoney,
-                    &request_hash,
-                    Err(error),
-                );
+                    request_hash,
+                    move || build_flow_request(kind, limit).and_then(fetch_flows),
+                )
+                .await;
             }
-        }
-        // no-feature (monitor 零 magic): library transport 不存在。
-        // 无 bridge 时显式失败 (fail-closed), 绝不静默回退。
-        #[cfg(not(feature = "magic-gateway"))]
-        {
-            return Err(GatewayError::classified(
-                FLOW_CAPABILITY,
-                Some(ProviderId::Eastmoney),
-                "unavailable",
-                "provider_transport",
-                true,
-                "library transport disabled: DATA_GATEWAY_GRPC=1 required",
-            ));
-        }
-        #[cfg(feature = "magic-gateway")]
-        {
-            let worker_hash = request_hash.clone();
-            let joined = tokio::task::spawn_blocking(move || {
-                let result = build_flow_request(kind, limit).and_then(fetch_flows);
-                audit_gateway_result(FLOW_CAPABILITY, ProviderId::Eastmoney, &worker_hash, result)
-            })
-            .await;
-            match joined {
-                Ok(result) => result,
-                Err(error) => {
-                    audit_blocking_join_failure(
-                        FLOW_CAPABILITY,
-                        ProviderId::Eastmoney,
-                        request_hash,
-                        error.to_string(),
-                    )
-                    .await
-                }
-            }
-        }
+            #[cfg(not(feature = "magic-gateway"))]
+            Ok(None) => Err(local_disabled(FLOW_CAPABILITY, ProviderId::Eastmoney)),
+        };
+        audit_board(
+            FLOW_CAPABILITY,
+            ProviderId::Eastmoney,
+            &request_hash,
+            result,
+        )
     }
 
     /// Blocking entry for existing synchronous review consumers.
@@ -471,70 +327,67 @@ impl BoardDataGateway {
     ) -> Result<GatewayBatch<BoardFlowFact>, GatewayError> {
         let request_hash =
             acquisition_request_hash(FLOW_CAPABILITY, format!("{kind:?}:Day1:{limit}"));
-        // P4 M3: gRPC 桥 (同步路径, spawn_blocking 内调用 → block_on)。
-        match super::grpc_source::bridge_for("BoardFlows") {
-            Ok(bridge) => {
-                let result = bridge.board_flows(kind, limit);
-                let audit_provider = result
-                    .as_ref()
-                    .map(|b| b.evidence().provider)
-                    .unwrap_or(ProviderId::Eastmoney);
-                return audit_gateway_result(
-                    FLOW_CAPABILITY,
-                    audit_provider,
-                    &request_hash,
-                    result,
-                );
-            }
-            Err(error) => {
-                return audit_gateway_result(
-                    FLOW_CAPABILITY,
-                    ProviderId::Eastmoney,
-                    &request_hash,
-                    Err(error),
-                );
-            }
-        }
-        // no-feature (monitor 零 magic): library transport 不存在。
-        // 无 bridge 时显式失败 (fail-closed), 绝不静默回退。
-        #[cfg(not(feature = "magic-gateway"))]
-        {
-            return Err(GatewayError::classified(
-                FLOW_CAPABILITY,
-                Some(ProviderId::Eastmoney),
-                "unavailable",
-                "provider_transport",
-                true,
-                "library transport disabled: DATA_GATEWAY_GRPC=1 required",
-            ));
-        }
-        #[cfg(feature = "magic-gateway")]
-        {
-            let result = build_flow_request(kind, limit).and_then(fetch_flows);
-            audit_gateway_result(
-                FLOW_CAPABILITY,
-                ProviderId::Eastmoney,
-                &request_hash,
-                result,
-            )
-        }
+        let result = match super::grpc_source::bridge_for_server("BoardFlows") {
+            Ok(Some(bridge)) => bridge.board_flows(kind, limit),
+            Err(error) => Err(error),
+            #[cfg(feature = "magic-gateway")]
+            Ok(None) => build_flow_request(kind, limit).and_then(fetch_flows),
+            #[cfg(not(feature = "magic-gateway"))]
+            Ok(None) => Err(local_disabled(FLOW_CAPABILITY, ProviderId::Eastmoney)),
+        };
+        audit_board(
+            FLOW_CAPABILITY,
+            ProviderId::Eastmoney,
+            &request_hash,
+            result,
+        )
     }
 }
 
-#[cfg(feature = "magic-gateway")]
-fn fetch_memberships_audited(
-    gateway: BoardDataGateway,
-    code: String,
-) -> Result<GatewayBatch<BoardMembershipRecord>, GatewayError> {
-    let request_hash = acquisition_request_hash(MEMBERSHIP_CAPABILITY, &code);
-    let result =
-        build_instrument(&code).and_then(|instrument| fetch_memberships(gateway, instrument));
-    audit_gateway_result(
-        MEMBERSHIP_CAPABILITY,
-        ProviderId::Tdx,
-        &request_hash,
-        result,
+// 成功时保留批次的实际来源，失败沿用各板块能力原有的审计归属。
+fn audit_board<T>(
+    capability: &'static str,
+    provider: ProviderId,
+    request_hash: &str,
+    result: Result<GatewayBatch<T>, GatewayError>,
+) -> Result<GatewayBatch<T>, GatewayError> {
+    let provider = result
+        .as_ref()
+        .map_or(provider, |batch| batch.evidence().provider);
+    audit_gateway_result(capability, provider, request_hash, result)
+}
+
+#[cfg(not(feature = "magic-gateway"))]
+fn local_disabled(capability: &'static str, provider: ProviderId) -> GatewayError {
+    GatewayError::classified(
+        capability,
+        Some(provider),
+        "unavailable",
+        "provider_transport",
+        true,
+        "board library transport requires the magic-gateway feature",
     )
+}
+
+// 仅服务端显式选择本地模式时执行。远端请求失败不能降级到本地。
+#[cfg(feature = "magic-gateway")]
+async fn run_local<T: Send + 'static>(
+    capability: &'static str,
+    provider: ProviderId,
+    request_hash: String,
+    fetch: impl FnOnce() -> Result<GatewayBatch<T>, GatewayError> + Send + 'static,
+) -> Result<GatewayBatch<T>, GatewayError> {
+    let worker_hash = request_hash.clone();
+    match tokio::task::spawn_blocking(move || {
+        audit_gateway_result(capability, provider, &worker_hash, fetch())
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            audit_blocking_join_failure(capability, provider, request_hash, error.to_string()).await
+        }
+    }
 }
 
 #[cfg(feature = "magic-gateway")]
@@ -592,9 +445,18 @@ fn fetch_directory(
     finish_batch(records, evidence)
 }
 
-#[cfg(feature = "magic-gateway")]
 fn build_instrument(code: &str) -> Result<InstrumentId, GatewayError> {
-    a_share_instrument(code, MEMBERSHIP_CAPABILITY)
+    let capability = MEMBERSHIP_CAPABILITY;
+    #[cfg(test)]
+    let resolved = super::instrument_identity::resolve_test_equity(code, None);
+    #[cfg(not(test))]
+    let resolved = super::instrument_identity::resolve_production_equity(code, None);
+    let identity =
+        resolved.map_err(|error| GatewayError::invalid_request(capability, error.to_string()))?;
+    identity
+        .require_a_share()
+        .map_err(|error| GatewayError::invalid_request(capability, error.to_string()))?;
+    Ok(identity.instrument().clone())
 }
 
 #[cfg(feature = "magic-gateway")]
@@ -646,15 +508,12 @@ fn build_constituents_request(
     board_code: &str,
     limit: u32,
 ) -> Result<BoardConstituentRequest, GatewayError> {
-    let code = NonEmptyText::new(board_code.to_owned()).map_err(|error| {
-        GatewayError::invalid_request(MEMBERSHIP_CAPABILITY, error.to_string())
-    })?;
-    let limit = PositiveU32::new(limit).map_err(|error| {
-        GatewayError::invalid_request(MEMBERSHIP_CAPABILITY, error.to_string())
-    })?;
-    BoardConstituentRequest::new(code, limit).map_err(|error| {
-        GatewayError::invalid_request(MEMBERSHIP_CAPABILITY, error.to_string())
-    })
+    let code = NonEmptyText::new(board_code.to_owned())
+        .map_err(|error| GatewayError::invalid_request(MEMBERSHIP_CAPABILITY, error.to_string()))?;
+    let limit = PositiveU32::new(limit)
+        .map_err(|error| GatewayError::invalid_request(MEMBERSHIP_CAPABILITY, error.to_string()))?;
+    BoardConstituentRequest::new(code, limit)
+        .map_err(|error| GatewayError::invalid_request(MEMBERSHIP_CAPABILITY, error.to_string()))
 }
 
 /// 按板块查成分：与 `fetch_memberships` 同一套 evidence 校验，只是不过滤 instrument
@@ -778,6 +637,7 @@ impl BoardDataGateway {
 /// 服务器 (每台 5s 超时, 实测 9-15s) — 缓存命中后直接复用已验证端点,
 /// TdxBlockClient 惰性连接该服务器 (毫秒级)。缓存仅作端点记忆:
 /// 端点失联时 TdxBlockClient 查询失败 → fail-closed 返回 + 缓存过期后重连。
+#[cfg(feature = "magic-gateway")]
 static TDX_BOARD_SERVER_CACHE: std::sync::OnceLock<
     std::sync::Mutex<Option<(String, u16, std::time::Instant)>>,
 > = std::sync::OnceLock::new();
@@ -926,24 +786,6 @@ fn kind(category: BoardCategory) -> Result<BoardKind, GatewayError> {
             "provider returned an unknown board category",
         )),
     }
-}
-
-fn validate_code<'a>(code: &'a str, capability: &'static str) -> Result<&'a str, GatewayError> {
-    a_share_instrument(code, capability)?;
-    Ok(code)
-}
-
-fn a_share_instrument(code: &str, capability: &'static str) -> Result<InstrumentId, GatewayError> {
-    #[cfg(test)]
-    let resolved = super::instrument_identity::resolve_test_equity(code, None);
-    #[cfg(not(test))]
-    let resolved = super::instrument_identity::resolve_production_equity(code, None);
-    let identity =
-        resolved.map_err(|error| GatewayError::invalid_request(capability, error.to_string()))?;
-    identity
-        .require_a_share()
-        .map_err(|error| GatewayError::invalid_request(capability, error.to_string()))?;
-    Ok(identity.instrument().clone())
 }
 
 #[cfg(feature = "magic-gateway")]
@@ -1306,6 +1148,54 @@ mod tests {
     }
 }
 
+// library-only 是进程级单向开关。子进程隔离这项测试，避免影响客户端用例。
+#[tokio::test]
+async fn board_server_mode_never_calls_its_own_bridge() {
+    const CHILD: &str = "TEST_CODE_BOARD_SERVER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .env("GRPC_MARKET_ADDR", "http://127.0.0.1:1")
+            .env_remove("GRPC_MARKET_CLIENT_BUNDLE")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        return;
+    }
+
+    crate::database::DatabaseManager::init(None).unwrap();
+    super::grpc_source::enter_library_only_mode();
+    let gateway = BoardDataGateway::new();
+    // 零条数在 provider 请求构造处被拒绝，不会请求外部行情。
+    let directory = gateway.directory(BoardKind::Industry, 0).await.unwrap_err();
+    let flows = gateway.day1_flows(BoardKind::Concept, 0).await.unwrap_err();
+    let sync_flows = gateway
+        .day1_flows_blocking(BoardKind::Concept, 0)
+        .unwrap_err();
+    for error in [directory, flows, sync_flows] {
+        #[cfg(feature = "magic-gateway")]
+        assert_eq!(error.reason_code(), "invalid_request");
+        #[cfg(not(feature = "magic-gateway"))]
+        assert_eq!(error.reason_code(), "provider_transport");
+    }
+    #[cfg(not(feature = "magic-gateway"))]
+    for error in [
+        gateway.memberships("TEST_CODE_600519").await.unwrap_err(),
+        gateway
+            .memberships_blocking("TEST_CODE_600519")
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.capability(), MEMBERSHIP_CAPABILITY);
+        assert_eq!(error.reason_code(), "provider_transport");
+    }
+}
+
 #[cfg(all(test, not(feature = "magic-gateway")))]
 mod no_magic_bridge_tests {
     use super::BoardDataGateway;
@@ -1346,7 +1236,8 @@ pub(crate) struct MembershipRequest {
 
 impl MembershipRequest {
     pub(crate) fn try_new(code: &str) -> Result<Self, GatewayError> {
-        let code = validate_code(code, MEMBERSHIP_CAPABILITY)?.to_owned();
+        build_instrument(code)?;
+        let code = code.to_owned();
         let request_hash = acquisition_request_hash(MEMBERSHIP_CAPABILITY, &code);
         Ok(Self { code, request_hash })
     }

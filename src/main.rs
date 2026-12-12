@@ -12,15 +12,13 @@
 //! - [`app::modes`]：三种运行模式（单次 / 大盘复盘 / 龙虎榜选股）
 //! - [`app::schedule`]：定时任务调度
 
-mod app;
-mod cli;
-
 use anyhow::Result;
 use chrono::Local;
 use clap::Parser;
 use env_logger::Env;
 use log::{error, info};
 use std::io::Write;
+use stock_analysis::{app, cli};
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<()> {

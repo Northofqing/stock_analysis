@@ -332,64 +332,6 @@ impl NotificationService {
                 lines.push(String::new());
             }
 
-            // // ========== 均线与价格位置 ==========
-            // let has_ma_data = result.current_price.is_some() && result.ma5.is_some();
-            // if has_ma_data {
-            //     lines.push("#### 📈 均线与价格位置".to_string());
-            //     lines.push(String::new());
-            //     lines.push("| 项目 | 价格 | 说明 |".to_string());
-            //     lines.push("|------|------|------|".to_string());
-
-            //     if let Some(price) = result.current_price {
-            //         lines.push(format!("| 当前价 | {:.2} | - |", price));
-            //     }
-            //     if let Some(ma5) = result.ma5 {
-            //         let bias_str = result.bias_ma5
-            //             .map(|b| {
-            //                 let warn = if b.abs() > 5.0 { " ⚠️偏离过大" } else { "" };
-            //                 format!("乖离率: {:.2}%{}", b, warn)
-            //             })
-            //             .unwrap_or_default();
-            //         lines.push(format!("| MA5 | {:.2} | {} |", ma5, bias_str));
-            //     }
-            //     if let Some(ma10) = result.ma10 {
-            //         lines.push(format!("| MA10 | {:.2} | - |", ma10));
-            //     }
-            //     if let Some(ma20) = result.ma20 {
-            //         lines.push(format!("| MA20 | {:.2} | - |", ma20));
-            //     }
-            //     if let Some(ma60) = result.ma60 {
-            //         lines.push(format!("| MA60 | {:.2} | 中期趋势 |", ma60));
-            //     }
-
-            //     if let Some(ref alignment) = result.ma_alignment {
-            //         lines.push(format!("| 排列状态 | {} | - |", alignment));
-            //     }
-
-            //     lines.push(String::new());
-            // }
-
-            // // ========== 52周/季度价格区间 ==========
-            // let has_range = result.high_52w.is_some() || result.high_quarter.is_some();
-            // if has_range {
-            //     lines.push("#### 📏 价格区间".to_string());
-            //     lines.push(String::new());
-            //     lines.push("| 区间 | 最高 | 最低 | 当前位置 |".to_string());
-            //     lines.push("|------|------|------|---------|".to_string());
-
-            //     if let (Some(h), Some(l), Some(p)) = (result.high_52w, result.low_52w, result.pos_52w) {
-            //         let pos_desc = if p > 80.0 { "接近高点 ⚠️" }
-            //             else if p < 20.0 { "接近低点 ✅" }
-            //             else { "" };
-            //         lines.push(format!("| 52周 | {:.2} | {:.2} | {:.1}% {} |", h, l, p, pos_desc));
-            //     }
-            //     if let (Some(h), Some(l), Some(p)) = (result.high_quarter, result.low_quarter, result.pos_quarter) {
-            //         lines.push(format!("| 近一季 | {:.2} | {:.2} | {:.1}% |", h, l, p));
-            //     }
-
-            //     lines.push(String::new());
-            // }
-
             // ========== 量能与近期走势 ==========
             let has_momentum = result.volume_ratio_5d.is_some() || result.chg_5d.is_some();
             if has_momentum {
