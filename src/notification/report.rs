@@ -4,6 +4,16 @@ use chrono::Local;
 
 use super::service::{AnalysisResult, NotificationService};
 
+fn average_score(results: &[AnalysisResult]) -> Option<f64> {
+    (!results.is_empty()).then(|| {
+        results
+            .iter()
+            .map(|r| f64::from(r.ranking_score))
+            .sum::<f64>()
+            / results.len() as f64
+    })
+}
+
 impl NotificationService {
     /// 生成 Markdown 格式的日报
     ///
@@ -13,8 +23,9 @@ impl NotificationService {
         results: &[AnalysisResult],
         regime_section: Option<&str>,
     ) -> String {
-        let report_date = Local::now().format("%Y-%m-%d").to_string();
-        let now = Local::now().format("%H:%M:%S").to_string();
+        let generated = Local::now();
+        let report_date = generated.format("%Y-%m-%d");
+        let now = generated.format("%H:%M:%S");
 
         let mut lines = vec![
             format!("# 📅 {} A股自选股智能分析报告", report_date),
@@ -38,7 +49,7 @@ impl NotificationService {
         }
 
         // 按评分排序
-        let mut sorted_results = results.to_vec();
+        let mut sorted_results: Vec<_> = results.iter().collect();
         sorted_results.sort_by_key(|item| std::cmp::Reverse(item.ranking_score));
 
         // 统计信息
@@ -64,8 +75,7 @@ impl NotificationService {
             .iter()
             .filter(|r| matches!(r.operation_advice.as_str(), "持有" | "观望"))
             .count();
-        let avg_score: f64 =
-            results.iter().map(|r| r.ranking_score as f64).sum::<f64>() / results.len() as f64;
+        let avg_score = average_score(results);
 
         lines.extend(vec![
             "## 📊 操作建议汇总".to_string(),
@@ -75,13 +85,19 @@ impl NotificationService {
             format!("| 🟢 建议买入/加仓 | **{}** 只 |", buy_count),
             format!("| 🟡 建议持有/观望 | **{}** 只 |", hold_count),
             format!("| 🔴 建议减仓/卖出 | **{}** 只 |", sell_count),
-            format!("| 📈 平均看多评分 | **{:.1}** 分 |", avg_score),
+            avg_score.map_or_else(
+                || "| 📈 平均看多评分 | 暂无数据 |".to_owned(),
+                |score| format!("| 📈 平均看多评分 | **{score:.1}** 分 |"),
+            ),
             String::new(),
         ]);
 
         // 当日涨停股票汇总
-        let limit_up_results: Vec<&AnalysisResult> =
-            sorted_results.iter().filter(|r| r.is_limit_up).collect();
+        let limit_up_results: Vec<&AnalysisResult> = sorted_results
+            .iter()
+            .copied()
+            .filter(|r| r.is_limit_up)
+            .collect();
         if !limit_up_results.is_empty() {
             lines.extend(vec![
                 "---".to_string(),
@@ -108,6 +124,7 @@ impl NotificationService {
         // 反向择时信号汇总（sentiment_score<40 + 技术面企稳，历史 T5 胜率 55.62%）
         let contrarian_results: Vec<&AnalysisResult> = sorted_results
             .iter()
+            .copied()
             .filter(|r| r.contrarian_signal)
             .collect();
         if !contrarian_results.is_empty() {
@@ -134,6 +151,7 @@ impl NotificationService {
         // 趋势成长强势票（用于优先关注类似生益科技这类“业绩+趋势+资金”共振标的）
         let mut trend_growth_focus: Vec<&AnalysisResult> = sorted_results
             .iter()
+            .copied()
             .filter(|r| is_trend_growth_focus(r))
             .collect();
         trend_growth_focus.sort_by(|a, b| {
@@ -187,6 +205,7 @@ impl NotificationService {
         // 模拟持仓汇总
         let position_results: Vec<&AnalysisResult> = sorted_results
             .iter()
+            .copied()
             .filter(|r| r.position_return.is_some())
             .collect();
         if !position_results.is_empty() {
@@ -242,7 +261,7 @@ impl NotificationService {
         ]);
 
         // 逐个股票的详细分析
-        for result in &sorted_results {
+        for result in sorted_results {
             let emoji = result.get_emoji();
             let limit_up_tag = if result.is_limit_up {
                 " 🔥涨停"
@@ -671,7 +690,7 @@ impl NotificationService {
     pub fn generate_wechat_summary(&self, results: &[AnalysisResult]) -> String {
         let report_date = Local::now().format("%Y-%m-%d").to_string();
 
-        let mut sorted_results = results.to_vec();
+        let mut sorted_results: Vec<_> = results.iter().collect();
         sorted_results.sort_by_key(|item| std::cmp::Reverse(item.ranking_score));
 
         let buy_count = results
@@ -686,24 +705,23 @@ impl NotificationService {
             .iter()
             .filter(|r| matches!(r.operation_advice.as_str(), "持有" | "观望"))
             .count();
-        let avg_score: f64 =
-            results.iter().map(|r| r.ranking_score as f64).sum::<f64>() / results.len() as f64;
+        let avg_score = average_score(results);
 
         let mut lines = vec![
             format!("## 📅 {} A股分析报告", report_date),
             String::new(),
             format!(
-                "> 共 **{}** 只 | 🟢买入:{} 🟡持有:{} 🔴卖出:{} | 均分:{:.0}",
+                "> 共 **{}** 只 | 🟢买入:{} 🟡持有:{} 🔴卖出:{} | 均分:{}",
                 results.len(),
                 buy_count,
                 hold_count,
                 sell_count,
-                avg_score
+                avg_score.map_or_else(|| "暂无数据".to_owned(), |score| format!("{score:.0}"))
             ),
             String::new(),
         ];
 
-        for result in &sorted_results {
+        for result in sorted_results {
             let emoji = result.get_emoji();
             lines.push(format!("### {} {}({})", emoji, result.name, result.code));
             lines.push(format!(
@@ -944,6 +962,19 @@ mod tests {
             growth_sustainability: 88,
         });
         result
+    }
+
+    #[test]
+    fn no_observations_is_distinct_from_a_zero_score() {
+        let service = NotificationService::new(NotificationConfig::default());
+        for report in [
+            service.generate_daily_report(&[], None),
+            service.generate_wechat_summary(&[]),
+        ] {
+            assert!(report.contains("暂无数据"));
+            assert!(!report.contains("NaN"));
+        }
+        assert_eq!(average_score(&[result("TEST_CODE", "观望", 0)]), Some(0.0));
     }
 
     #[test]

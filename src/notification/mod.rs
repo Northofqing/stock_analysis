@@ -14,11 +14,12 @@
 //! - `service` — `NotificationService` 主入口 + 统一 send + save_report_to_file
 //! - `report`  — 日报 Markdown 生成
 //! - `wechat`  — 企业微信 Webhook
-//! - `feishu`  — 飞书 Webhook + Markdown→HTML
+//! - `feishu`  — 飞书 Webhook
 //! - `email`   — SMTP 邮件（含嵌入图片）
 
 pub mod config;
 pub mod email;
+mod email_html;
 pub mod feishu;
 pub mod feishu_cli;
 mod http_body_observation;

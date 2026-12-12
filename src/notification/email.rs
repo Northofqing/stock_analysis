@@ -10,6 +10,7 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message, SmtpTransport, Transport};
 use log::{info, warn};
 
+use super::email_html::markdown_to_html;
 use super::service::NotificationService;
 
 /// 将本次邮件正文（Markdown + HTML）落盘到 `reports/email_archive/`。
@@ -31,24 +32,22 @@ fn archive_email(subject: &str, markdown: &str, html: &str, image_path: Option<&
     let html_path = dir.join(format!("email_{}.html", stamp));
 
     let mut header_lines = vec![
-        format!("<!-- subject: {} -->", subject),
+        format!("<!-- subject: {} -->", html_escape(subject)),
         format!(
             "<!-- sent_at: {} -->",
             Local::now().format("%Y-%m-%d %H:%M:%S")
         ),
     ];
     if let Some(p) = image_path {
-        header_lines.push(format!("<!-- image: {} -->", p.display()));
+        header_lines.push(format!(
+            "<!-- image: {} -->",
+            html_escape(&p.to_string_lossy())
+        ));
     }
     let header_block = header_lines.join("\n");
 
     let md_body = format!("{}\n\n{}", header_block, markdown);
-    let html_body = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title></head><body>\n{}\n{}\n</body></html>",
-        html_escape(subject),
-        header_block,
-        html,
-    );
+    let html_body = format!("{header_block}\n{html}");
 
     if fs::write(&md_path, md_body).is_err() {
         warn!("邮件原文（md）写入失败");
@@ -111,7 +110,7 @@ impl NotificationService {
             ""
         };
         let subject = format!("A股分析日报{suffix} - {}", Local::now().format("%Y-%m-%d"));
-        let html = self.markdown_to_html(content);
+        let html = markdown_to_html(content, &subject);
         archive_email(&subject, content, &html, image_path);
         let email = build_email(sender, primary, cc_list, &subject, content, html, image)?;
 
