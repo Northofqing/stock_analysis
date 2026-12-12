@@ -47,8 +47,8 @@ python3 -m unittest scripts.tests.test_agent_docs scripts.tests.test_verify_scop
 
 另有不在 `.md` 口径里的注入层：`.trellis/` 42 KB（hook 注入 + 按需 `get_context.py`）、
 `.superpowers/` 172 份 md（13 MB，工具工作区，未动）、`.planning/` 已归档到
-`docs/_archive/planning-2026-10/`（2,276 份文件 86 MB；`.planning/` 只留 `.active_plan` 与它指向的
-一个目录，92 KB）、`.cursor/skills` 9 个 trellis 技能（380 KB，48 份 md）、`.claude/skills` 43 个符号链接。
+`docs/_archive/planning-2026-10/`（2,276 份文件 86 MB；其中 111 份原本 tracked，3.9 MB，删除已提交；
+`.planning/` 只留 `.active_plan` 与它指向的一个目录，92 KB）、`.cursor/skills` 9 个 trellis 技能（380 KB，48 份 md）、`.claude/skills` 43 个符号链接。
 
 关键单件：
 
@@ -264,8 +264,9 @@ rubric 分辨不出差异。时长上 A 均值 536s、B 均值 683s（A 快 2.5 
   `AGENTS §` 引用 0。第一次用正则批改把缩进吃掉了，已全量回滚再改用显式映射；`rustfmt --check`
   31 个文件无解析错误。
 - `.planning/` 已按"留最近 30 天 + 活跃 spec"归档：2,276 份移到 `docs/_archive/planning-2026-10/`
-  （86 MB，未删），`.planning/` 只留 `.active_plan` 及其指向目录（92 KB）。`.superpowers/`（13 MB）
-  是工具工作区，未动。
+  （86 MB，未删），`.planning/` 只留 `.active_plan` 及其指向目录（92 KB）。其中 111 份原本 tracked
+  （3.9 MB），删除已提交（`d98ba7f11`）；恢复用 `git checkout d98ba7f11~1 -- .planning`。
+  `.superpowers/`（13 MB）是工具工作区，未动。
 - **BR-094 已修**：删掉 `src/agent/loop_runner.rs`、`src/agent/validation.rs` 两条失效路径，保留
   六个 tools 路径；`check_business_rules.sh` 通过（247 rules / 179 warnings）。文本里"ReAct 失败/
   validator"两句仍描述已删除的代码；若该规则不再由代码强制，下一步应整行标 `spec-only`。
