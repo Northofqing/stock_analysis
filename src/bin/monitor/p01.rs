@@ -657,8 +657,12 @@ pub fn bind_p01_sources(
             limit_pool_batch_id: Some(completed.projection.limit_pool_batch_id.clone()),
             recommend_price: pool.map(|entry| entry.price.get()),
             streak: pool.and_then(|entry| entry.streak).map(|value| value.get()),
-            sealed_amount: pool.and_then(|entry| entry.sealed_amount).map(|value| value.get()),
-            turnover: pool.and_then(|entry| entry.turnover).map(|value| value.get()),
+            sealed_amount: pool
+                .and_then(|entry| entry.sealed_amount)
+                .map(|value| value.get()),
+            turnover: pool
+                .and_then(|entry| entry.turnover)
+                .map(|value| value.get()),
             break_count: pool.and_then(|entry| entry.break_count),
             plan_low: None,
             plan_high: None,
@@ -1641,9 +1645,7 @@ fn enrich_p01_plans(input: &mut P01InputBinding) {
         // limit_up_pool_daily.streak（那只是上游累计板数的转存，且按代码回退会拿旧值）。
         // 日线缺失/读取失败置 None，渲染省略「连板」而非显示错误值。
         head.streak = match stock_analysis::monitor::buy_zone::limit_up_streak_before(
-            &mut conn,
-            &head.code,
-            &as_of,
+            &mut conn, &head.code, &as_of,
         ) {
             // 0 表示有日线但当前没有连板；P01 省略「连板」字段，避免所有票都显示
             // 「连板 0」的噪声。
@@ -1655,9 +1657,7 @@ fn enrich_p01_plans(input: &mut P01InputBinding) {
             }
         };
         head.tech_note = stock_analysis::monitor::ticket_card::daily_description_before(
-            &mut conn,
-            &head.code,
-            &before,
+            &mut conn, &head.code, &before,
         )
         .ok()
         .flatten();
@@ -1774,7 +1774,12 @@ fn record_p01_tickets(
         Ok(positions) => (
             positions
                 .into_iter()
-                .map(|position| (position.code.clone(), (position.shares, position.cost_price)))
+                .map(|position| {
+                    (
+                        position.code.clone(),
+                        (position.shares, position.cost_price),
+                    )
+                })
                 .collect::<std::collections::HashMap<_, _>>(),
             None,
         ),
@@ -1815,18 +1820,10 @@ fn record_p01_tickets(
                 // 同一公告同一天幂等，失败不阻断开票。
                 if let Some(filing) = filings.get(&head.code) {
                     for item in &filing.items {
-                        let summary = format!(
-                            "公告：{}｜{}｜{}",
-                            item.title,
-                            item.published_at,
-                            item.url
-                        );
+                        let summary =
+                            format!("公告：{}｜{}｜{}", item.title, item.published_at, item.url);
                         match stock_analysis::database::ticket_lifecycle::event_exists_same_day(
-                            &mut conn,
-                            ticket_id,
-                            "filing",
-                            &event_at,
-                            &summary,
+                            &mut conn, ticket_id, "filing", &event_at, &summary,
                         ) {
                             Ok(true) => continue,
                             Ok(false) => {}
@@ -1895,19 +1892,15 @@ fn record_p01_tickets(
                 };
                 let fundamentals =
                     stock_analysis::monitor::ticket_evidence_bundle::load_fundamentals_cache(
-                        &head.code,
-                        &open_date,
+                        &head.code, &open_date,
                     );
-                let filing = filings
-                    .get(&head.code)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        stock_analysis::monitor::ticket_evidence_bundle::Filings {
-                            status: "not_fetched".to_owned(),
-                            items: Vec::new(),
-                            reason: Some("p01_sync_path".to_owned()),
-                        }
-                    });
+                let filing = filings.get(&head.code).cloned().unwrap_or_else(|| {
+                    stock_analysis::monitor::ticket_evidence_bundle::Filings {
+                        status: "not_fetched".to_owned(),
+                        items: Vec::new(),
+                        reason: Some("p01_sync_path".to_owned()),
+                    }
+                });
                 missing.extend([
                     "auction_price".to_owned(),
                     "raw_auction_depth".to_owned(),
@@ -1923,9 +1916,8 @@ fn record_p01_tickets(
                     missing.push("limit_pool_batch_id".to_owned());
                 }
                 let bundle = stock_analysis::monitor::ticket_evidence_bundle::EvidenceBundle {
-                    schema_version:
-                        stock_analysis::monitor::ticket_evidence_bundle::SCHEMA_VERSION
-                            .to_owned(),
+                    schema_version: stock_analysis::monitor::ticket_evidence_bundle::SCHEMA_VERSION
+                        .to_owned(),
                     business_date: open_date.clone(),
                     code: head.code.clone(),
                     name: head.name.clone(),
@@ -1978,14 +1970,12 @@ fn record_p01_tickets(
                     holding: None,
                     missing,
                 };
-                if let Err(error) =
-                    stock_analysis::monitor::ticket_evidence_bundle::write_bundle(
-                        std::path::Path::new("."),
-                        &mut conn,
-                        &bundle,
-                        1,
-                    )
-                {
+                if let Err(error) = stock_analysis::monitor::ticket_evidence_bundle::write_bundle(
+                    std::path::Path::new("."),
+                    &mut conn,
+                    &bundle,
+                    1,
+                ) {
                     log::warn!("[P-01][evidence] {} 写证据包失败: {error}", head.code);
                 }
             }
@@ -2275,6 +2265,7 @@ mod tests {
             seal_state: None,
             reseal_count: None,
             reason: None,
+            #[cfg(not(feature = "magic-gateway"))]
             is_st: None,
             evidence: record_evidence,
         };

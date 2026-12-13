@@ -4,6 +4,16 @@ use chrono::Local;
 
 use super::service::{AnalysisResult, NotificationService};
 
+fn average_score(results: &[AnalysisResult]) -> Option<f64> {
+    (!results.is_empty()).then(|| {
+        results
+            .iter()
+            .map(|r| f64::from(r.ranking_score))
+            .sum::<f64>()
+            / results.len() as f64
+    })
+}
+
 impl NotificationService {
     /// 生成 Markdown 格式的日报
     ///
@@ -13,8 +23,9 @@ impl NotificationService {
         results: &[AnalysisResult],
         regime_section: Option<&str>,
     ) -> String {
-        let report_date = Local::now().format("%Y-%m-%d").to_string();
-        let now = Local::now().format("%H:%M:%S").to_string();
+        let generated = Local::now();
+        let report_date = generated.format("%Y-%m-%d");
+        let now = generated.format("%H:%M:%S");
 
         let mut lines = vec![
             format!("# 📅 {} A股自选股智能分析报告", report_date),
@@ -38,7 +49,7 @@ impl NotificationService {
         }
 
         // 按评分排序
-        let mut sorted_results = results.to_vec();
+        let mut sorted_results: Vec<_> = results.iter().collect();
         sorted_results.sort_by_key(|item| std::cmp::Reverse(item.ranking_score));
 
         // 统计信息
@@ -64,8 +75,7 @@ impl NotificationService {
             .iter()
             .filter(|r| matches!(r.operation_advice.as_str(), "持有" | "观望"))
             .count();
-        let avg_score: f64 =
-            results.iter().map(|r| r.ranking_score as f64).sum::<f64>() / results.len() as f64;
+        let avg_score = average_score(results);
 
         lines.extend(vec![
             "## 📊 操作建议汇总".to_string(),
@@ -75,13 +85,19 @@ impl NotificationService {
             format!("| 🟢 建议买入/加仓 | **{}** 只 |", buy_count),
             format!("| 🟡 建议持有/观望 | **{}** 只 |", hold_count),
             format!("| 🔴 建议减仓/卖出 | **{}** 只 |", sell_count),
-            format!("| 📈 平均看多评分 | **{:.1}** 分 |", avg_score),
+            avg_score.map_or_else(
+                || "| 📈 平均看多评分 | 暂无数据 |".to_owned(),
+                |score| format!("| 📈 平均看多评分 | **{score:.1}** 分 |"),
+            ),
             String::new(),
         ]);
 
         // 当日涨停股票汇总
-        let limit_up_results: Vec<&AnalysisResult> =
-            sorted_results.iter().filter(|r| r.is_limit_up).collect();
+        let limit_up_results: Vec<&AnalysisResult> = sorted_results
+            .iter()
+            .copied()
+            .filter(|r| r.is_limit_up)
+            .collect();
         if !limit_up_results.is_empty() {
             lines.extend(vec![
                 "---".to_string(),
@@ -108,6 +124,7 @@ impl NotificationService {
         // 反向择时信号汇总（sentiment_score<40 + 技术面企稳，历史 T5 胜率 55.62%）
         let contrarian_results: Vec<&AnalysisResult> = sorted_results
             .iter()
+            .copied()
             .filter(|r| r.contrarian_signal)
             .collect();
         if !contrarian_results.is_empty() {
@@ -134,6 +151,7 @@ impl NotificationService {
         // 趋势成长强势票（用于优先关注类似生益科技这类“业绩+趋势+资金”共振标的）
         let mut trend_growth_focus: Vec<&AnalysisResult> = sorted_results
             .iter()
+            .copied()
             .filter(|r| is_trend_growth_focus(r))
             .collect();
         trend_growth_focus.sort_by(|a, b| {
@@ -187,6 +205,7 @@ impl NotificationService {
         // 模拟持仓汇总
         let position_results: Vec<&AnalysisResult> = sorted_results
             .iter()
+            .copied()
             .filter(|r| r.position_return.is_some())
             .collect();
         if !position_results.is_empty() {
@@ -242,7 +261,7 @@ impl NotificationService {
         ]);
 
         // 逐个股票的详细分析
-        for result in &sorted_results {
+        for result in sorted_results {
             let emoji = result.get_emoji();
             let limit_up_tag = if result.is_limit_up {
                 " 🔥涨停"
@@ -331,64 +350,6 @@ impl NotificationService {
                 lines.push(format!("**💡 操作理由**：{}", buy_reason));
                 lines.push(String::new());
             }
-
-            // // ========== 均线与价格位置 ==========
-            // let has_ma_data = result.current_price.is_some() && result.ma5.is_some();
-            // if has_ma_data {
-            //     lines.push("#### 📈 均线与价格位置".to_string());
-            //     lines.push(String::new());
-            //     lines.push("| 项目 | 价格 | 说明 |".to_string());
-            //     lines.push("|------|------|------|".to_string());
-
-            //     if let Some(price) = result.current_price {
-            //         lines.push(format!("| 当前价 | {:.2} | - |", price));
-            //     }
-            //     if let Some(ma5) = result.ma5 {
-            //         let bias_str = result.bias_ma5
-            //             .map(|b| {
-            //                 let warn = if b.abs() > 5.0 { " ⚠️偏离过大" } else { "" };
-            //                 format!("乖离率: {:.2}%{}", b, warn)
-            //             })
-            //             .unwrap_or_default();
-            //         lines.push(format!("| MA5 | {:.2} | {} |", ma5, bias_str));
-            //     }
-            //     if let Some(ma10) = result.ma10 {
-            //         lines.push(format!("| MA10 | {:.2} | - |", ma10));
-            //     }
-            //     if let Some(ma20) = result.ma20 {
-            //         lines.push(format!("| MA20 | {:.2} | - |", ma20));
-            //     }
-            //     if let Some(ma60) = result.ma60 {
-            //         lines.push(format!("| MA60 | {:.2} | 中期趋势 |", ma60));
-            //     }
-
-            //     if let Some(ref alignment) = result.ma_alignment {
-            //         lines.push(format!("| 排列状态 | {} | - |", alignment));
-            //     }
-
-            //     lines.push(String::new());
-            // }
-
-            // // ========== 52周/季度价格区间 ==========
-            // let has_range = result.high_52w.is_some() || result.high_quarter.is_some();
-            // if has_range {
-            //     lines.push("#### 📏 价格区间".to_string());
-            //     lines.push(String::new());
-            //     lines.push("| 区间 | 最高 | 最低 | 当前位置 |".to_string());
-            //     lines.push("|------|------|------|---------|".to_string());
-
-            //     if let (Some(h), Some(l), Some(p)) = (result.high_52w, result.low_52w, result.pos_52w) {
-            //         let pos_desc = if p > 80.0 { "接近高点 ⚠️" }
-            //             else if p < 20.0 { "接近低点 ✅" }
-            //             else { "" };
-            //         lines.push(format!("| 52周 | {:.2} | {:.2} | {:.1}% {} |", h, l, p, pos_desc));
-            //     }
-            //     if let (Some(h), Some(l), Some(p)) = (result.high_quarter, result.low_quarter, result.pos_quarter) {
-            //         lines.push(format!("| 近一季 | {:.2} | {:.2} | {:.1}% |", h, l, p));
-            //     }
-
-            //     lines.push(String::new());
-            // }
 
             // ========== 量能与近期走势 ==========
             let has_momentum = result.volume_ratio_5d.is_some() || result.chg_5d.is_some();
@@ -729,7 +690,7 @@ impl NotificationService {
     pub fn generate_wechat_summary(&self, results: &[AnalysisResult]) -> String {
         let report_date = Local::now().format("%Y-%m-%d").to_string();
 
-        let mut sorted_results = results.to_vec();
+        let mut sorted_results: Vec<_> = results.iter().collect();
         sorted_results.sort_by_key(|item| std::cmp::Reverse(item.ranking_score));
 
         let buy_count = results
@@ -744,24 +705,23 @@ impl NotificationService {
             .iter()
             .filter(|r| matches!(r.operation_advice.as_str(), "持有" | "观望"))
             .count();
-        let avg_score: f64 =
-            results.iter().map(|r| r.ranking_score as f64).sum::<f64>() / results.len() as f64;
+        let avg_score = average_score(results);
 
         let mut lines = vec![
             format!("## 📅 {} A股分析报告", report_date),
             String::new(),
             format!(
-                "> 共 **{}** 只 | 🟢买入:{} 🟡持有:{} 🔴卖出:{} | 均分:{:.0}",
+                "> 共 **{}** 只 | 🟢买入:{} 🟡持有:{} 🔴卖出:{} | 均分:{}",
                 results.len(),
                 buy_count,
                 hold_count,
                 sell_count,
-                avg_score
+                avg_score.map_or_else(|| "暂无数据".to_owned(), |score| format!("{score:.0}"))
             ),
             String::new(),
         ];
 
-        for result in &sorted_results {
+        for result in sorted_results {
             let emoji = result.get_emoji();
             lines.push(format!("### {} {}({})", emoji, result.name, result.code));
             lines.push(format!(
@@ -819,22 +779,18 @@ impl NotificationService {
                 lines.push(format!("💰 {}", val_parts.join(" | ")));
             }
 
-            if let Some(reason) = &result.buy_reason {
-                let truncated = if reason.len() > 80 {
-                    format!("{}...", &reason[..77])
-                } else {
-                    reason.clone()
-                };
-                lines.push(format!("💡 {}", truncated));
-            }
-
-            if let Some(risk) = &result.risk_warning {
-                let truncated = if risk.len() > 50 {
-                    format!("{}...", &risk[..47])
-                } else {
-                    risk.clone()
-                };
-                lines.push(format!("⚠️ {}", truncated));
+            for (prefix, value, limit) in [
+                ("💡", result.buy_reason.as_deref(), 80),
+                ("⚠️", result.risk_warning.as_deref(), 50),
+            ] {
+                if let Some(value) = value {
+                    if value.len() > limit {
+                        let end = value.floor_char_boundary(limit - 3);
+                        lines.push(format!("{prefix} {}...", &value[..end]));
+                    } else {
+                        lines.push(format!("{prefix} {value}"));
+                    }
+                }
             }
 
             lines.push(String::new());
@@ -1005,6 +961,19 @@ mod tests {
     }
 
     #[test]
+    fn no_observations_is_distinct_from_a_zero_score() {
+        let service = NotificationService::new(NotificationConfig::default());
+        for report in [
+            service.generate_daily_report(&[], None),
+            service.generate_wechat_summary(&[]),
+        ] {
+            assert!(report.contains("暂无数据"));
+            assert!(!report.contains("NaN"));
+        }
+        assert_eq!(average_score(&[result("TEST_CODE", "观望", 0)]), Some(0.0));
+    }
+
+    #[test]
     fn rich_daily_report_executes_registered_sections_and_stable_sorting() {
         let service = NotificationService::new(NotificationConfig::default());
         let mut buy = result("TEST_CODE_BUY", "建议买入", 90);
@@ -1054,6 +1023,17 @@ mod tests {
             assert!(report.contains(expected), "missing {expected}");
         }
         assert!(report.find("TEST_CODE_BUY").unwrap() < report.find("TEST_CODE_HOLD").unwrap());
+    }
+
+    #[test]
+    fn wechat_summary_respects_utf8_at_both_byte_limits() {
+        let service = NotificationService::new(NotificationConfig::default());
+        let mut item = result("TEST_CODE_UTF8", "观望", 50);
+        item.buy_reason = Some("中".repeat(30));
+        item.risk_warning = Some("📊".repeat(14));
+        let report = service.generate_wechat_summary(&[item]);
+        assert!(report.contains(&format!("💡 {}...", "中".repeat(25))));
+        assert!(report.contains(&format!("⚠️ {}...", "📊".repeat(11))));
     }
 
     #[test]

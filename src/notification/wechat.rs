@@ -73,6 +73,7 @@ impl NotificationService {
             .context("企业微信 Webhook 未配置")?;
 
         let max_bytes = self.config.wechat_max_bytes;
+        anyhow::ensure!(max_bytes > 0, "企业微信正文预算必须大于 0 字节");
         let content_bytes = content.len();
 
         if content_bytes > max_bytes {
@@ -145,23 +146,15 @@ impl NotificationService {
         max_bytes: usize,
         mut observation: Option<&mut WechatHttpBodyObservation>,
     ) -> Result<bool> {
-        let chunks = self.chunk_by_sections(content, max_bytes);
+        let chunks = self.plan_wechat_messages(content, max_bytes)?;
         let total_chunks = chunks.len();
         let mut success_count = 0;
 
         info!("企业微信分批发送：共 {} 批", total_chunks);
 
         for (i, chunk) in chunks.iter().enumerate() {
-            let page_marker = if total_chunks > 1 {
-                format!("\n\n📄 *({}/{})*", i + 1, total_chunks)
-            } else {
-                String::new()
-            };
-
-            let chunk_with_marker = format!("{}{}", chunk, page_marker);
-
             if self
-                .send_wechat_message(url, &chunk_with_marker, observation.as_deref_mut())
+                .send_wechat_message(url, chunk, observation.as_deref_mut())
                 .await?
             {
                 success_count += 1;
@@ -178,81 +171,74 @@ impl NotificationService {
         Ok(success_count == total_chunks)
     }
 
-    /// 按段落智能分割内容
-    pub(super) fn chunk_by_sections(&self, content: &str, max_bytes: usize) -> Vec<String> {
-        let sections: Vec<&str> = if content.contains("\n---\n") {
-            content.split("\n---\n").collect()
-        } else if content.contains("\n### ") {
-            let parts: Vec<&str> = content.split("\n### ").collect();
-            let mut result = vec![parts[0]];
-            let formatted_parts: Vec<String> =
-                parts[1..].iter().map(|p| format!("### {}", p)).collect();
-            result.extend(formatted_parts.iter().map(|s| s.as_str()));
-            return self.chunk_sections(&result, max_bytes);
-        } else {
-            vec![content]
-        };
-
-        self.chunk_sections(&sections, max_bytes)
+    fn plan_wechat_messages(&self, content: &str, max_bytes: usize) -> Result<Vec<String>> {
+        let sections = self.chunk_by_sections(content, max_bytes)?;
+        anyhow::ensure!(!sections.is_empty(), "企业微信正文缺少可发送段落");
+        if sections.len() == 1 {
+            return Ok(sections);
+        }
+        super::paginated_messages(&sections, max_bytes, "企业微信", |page, total| {
+            format!("\n\n📄 *({page}/{total})*")
+        })
     }
 
-    pub(super) fn chunk_sections(&self, sections: &[&str], max_bytes: usize) -> Vec<String> {
+    fn chunk_by_sections(&self, content: &str, max_bytes: usize) -> Result<Vec<String>> {
+        if content.contains("\n---\n") {
+            return self.chunk_sections(content.split("\n---\n"), "\n---\n", max_bytes);
+        }
+        // 保留标题和原有换行，避免将标题重新拼接成分隔线。
+        let mut start = 0;
+        let sections = content
+            .match_indices("\n### ")
+            .map(|(pos, _)| pos + 1)
+            .chain(std::iter::once(content.len()))
+            .map(|end| {
+                let section = &content[start..end];
+                start = end;
+                section
+            });
+        self.chunk_sections(sections, "", max_bytes)
+    }
+
+    fn chunk_sections<'a>(
+        &self,
+        sections: impl IntoIterator<Item = &'a str>,
+        joiner: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<String>> {
+        const NOTICE: &str = "\n\n...(本段内容过长已截断)";
         let mut chunks = Vec::new();
-        let mut current_chunk = Vec::new();
-        let mut current_bytes = 0;
-
+        let mut current = String::new();
         for section in sections {
-            let section_bytes = section.len();
-
-            if section_bytes > max_bytes {
-                if !current_chunk.is_empty() {
-                    chunks.push(current_chunk.join("\n---\n"));
-                    current_chunk.clear();
-                    current_bytes = 0;
-                }
-
-                let truncated = self.truncate_to_bytes(section, max_bytes - 200);
-                chunks.push(format!("{}\n\n...(本段内容过长已截断)", truncated));
+            if section.is_empty() {
                 continue;
             }
-
-            if current_bytes + section_bytes > max_bytes {
-                if !current_chunk.is_empty() {
-                    chunks.push(current_chunk.join("\n---\n"));
-                }
-                current_chunk = vec![section.to_string()];
-                current_bytes = section_bytes;
-            } else {
-                current_chunk.push(section.to_string());
-                current_bytes += section_bytes;
+            if !current.is_empty() && current.len() + joiner.len() + section.len() > max_bytes {
+                chunks.push(std::mem::take(&mut current));
             }
+            if section.len() > max_bytes {
+                let prefix =
+                    self.truncate_to_bytes(section, max_bytes.saturating_sub(NOTICE.len()));
+                anyhow::ensure!(
+                    !prefix.is_empty(),
+                    "企业微信正文预算不足以容纳字符和截断提示"
+                );
+                chunks.push(format!("{prefix}{NOTICE}"));
+                continue;
+            }
+            if !current.is_empty() {
+                current.push_str(joiner);
+            }
+            current.push_str(section);
         }
-
-        if !current_chunk.is_empty() {
-            chunks.push(current_chunk.join("\n---\n"));
+        if !current.is_empty() {
+            chunks.push(current);
         }
-
-        chunks
+        Ok(chunks)
     }
 
-    pub(super) fn truncate_to_bytes(&self, text: &str, max_bytes: usize) -> String {
-        if text.len() <= max_bytes {
-            return text.to_string();
-        }
-
-        let mut result = String::new();
-        let mut current_bytes = 0;
-
-        for c in text.chars() {
-            let char_bytes = c.len_utf8();
-            if current_bytes + char_bytes > max_bytes {
-                break;
-            }
-            result.push(c);
-            current_bytes += char_bytes;
-        }
-
-        result
+    fn truncate_to_bytes<'a>(&self, text: &'a str, max_bytes: usize) -> &'a str {
+        &text[..text.floor_char_boundary(max_bytes)]
     }
 }
 
@@ -267,22 +253,49 @@ mod tests {
         assert_eq!(service.truncate_to_bytes("测试abc", 6), "测试");
         assert_eq!(service.truncate_to_bytes("short", 10), "short");
 
-        let chunks = service.chunk_by_sections("第一段\n---\n第二段\n---\n第三段", 15);
+        let chunks = service
+            .chunk_by_sections("第一段\n---\n第二段\n---\n第三段", 15)
+            .unwrap();
         assert_eq!(chunks.len(), 3);
         assert!(chunks.iter().all(|chunk| !chunk.is_empty()));
 
-        let heading_chunks = service.chunk_by_sections(
-            "前言\n### TEST_CODE 一\n内容一\n### TEST_CODE 二\n内容二",
-            40,
-        );
+        let heading_chunks = service
+            .chunk_by_sections(
+                "前言\n### TEST_CODE 一\n内容一\n### TEST_CODE 二\n内容二",
+                40,
+            )
+            .unwrap();
         assert!(heading_chunks
             .iter()
             .any(|chunk| chunk.contains("### TEST_CODE")));
 
         let long_section = "测".repeat(100);
-        let oversized = service.chunk_sections(&[long_section.as_str()], 210);
+        let oversized = service
+            .chunk_sections([long_section.as_str()], "", 210)
+            .unwrap();
         assert_eq!(oversized.len(), 1);
         assert!(oversized[0].contains("本段内容过长已截断"));
+    }
+
+    #[test]
+    fn wechat_page_budget_includes_separators_markers_and_truncation() {
+        let service = NotificationService::new(NotificationConfig::default());
+        let sections = service
+            .chunk_by_sections("123456\n---\n789012", 12)
+            .unwrap();
+        assert_eq!(sections, ["123456", "789012"]);
+        let body = vec!["测".repeat(15); 10].join("\n---\n");
+        let pages = service.plan_wechat_messages(&body, 60).unwrap();
+        assert_eq!(pages.len(), 20);
+        assert!(pages.iter().all(|p| p.len() <= 60 && p.contains("测")));
+        assert!(pages.last().unwrap().ends_with("*(20/20)*"));
+        assert_eq!(
+            pages.iter().map(|p| p.matches('测').count()).sum::<usize>(),
+            150
+        );
+        let long = service.plan_wechat_messages(&"中".repeat(30), 60).unwrap();
+        assert!(long[0].len() <= 60 && long[0].contains("已截断"));
+        assert!(service.plan_wechat_messages(&"📊".repeat(30), 8).is_err());
     }
 
     #[tokio::test]

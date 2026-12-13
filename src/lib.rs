@@ -6,7 +6,7 @@ extern crate self as stock_analysis;
 
 // 2026-08-07: app (运行模式) 与 cli (参数解析) 并入库存量 —
 // bin/monitor 时间线需要调用 modes::run_chain_analysis_mode (新闻+AI 链分析推送)。
-// CLI binary (src/main.rs) 保留本地 mod app; mod cli;, 与库路径互不冲突。
+// CLI 和 monitor 共享同一份应用逻辑与参数定义。
 pub mod analyzer;
 pub mod announcement;
 pub mod app;

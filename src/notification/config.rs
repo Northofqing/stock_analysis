@@ -43,7 +43,7 @@ impl NotificationChannel {
 }
 
 /// SMTP 服务器配置
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SmtpConfig {
     pub server: String,
     pub port: u16,
@@ -52,7 +52,7 @@ pub struct SmtpConfig {
 }
 
 /// 通知服务配置
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct NotificationConfig {
     // 企业微信
     pub wechat_webhook_url: Option<String>,
@@ -94,6 +94,26 @@ pub struct NotificationConfig {
     // 消息长度限制
     pub wechat_max_bytes: usize,
     pub feishu_max_bytes: usize,
+}
+
+// 采用白名单，避免将密码、地址或 URL 中的凭证写入调试日志。
+impl std::fmt::Debug for SmtpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpConfig")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for NotificationConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotificationConfig")
+            .field("email_receiver_count", &self.email_receivers.len())
+            .field("custom_webhook_count", &self.custom_webhook_urls.len())
+            .field("wechat_max_bytes", &self.wechat_max_bytes)
+            .field("feishu_max_bytes", &self.feishu_max_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl NotificationConfig {
@@ -195,4 +215,22 @@ impl NotificationConfig {
 
         errors
     }
+}
+
+#[test]
+fn debug_output_does_not_disclose_notification_secrets() {
+    let config = NotificationConfig {
+        email_receivers: vec!["TEST_SECRET@example.invalid".into()],
+        email_password: Some("TEST_SECRET".into()),
+        feishu_webhook_url: Some("https://example.invalid/TEST_SECRET".into()),
+        custom_webhook_bearer_token: Some("TEST_SECRET".into()),
+        ..Default::default()
+    };
+    let smtp = SmtpConfig {
+        server: "example.invalid".into(),
+        port: 465,
+        username: "TEST_SECRET".into(),
+        password: "TEST_SECRET".into(),
+    };
+    assert!(!format!("{config:#?} {smtp:?}").contains("TEST_SECRET"));
 }

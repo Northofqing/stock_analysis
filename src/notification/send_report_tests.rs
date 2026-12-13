@@ -518,6 +518,38 @@ async fn webhook_disconnects_retain_built_entities_without_response_targets() {
 }
 
 #[tokio::test]
+async fn wechat_budgets_include_page_markers_before_any_request() {
+    let fixture = spawn_webhook_fixture(vec![
+        ScriptedResponse::Http(r#"{"errcode":0}"#),
+        ScriptedResponse::Http(r#"{"errcode":0}"#),
+        ScriptedResponse::Http(r#"{"errcode":0}"#),
+    ]);
+    let service = test_service(
+        NotificationConfig {
+            wechat_webhook_url: Some(fixture.url()),
+            wechat_max_bytes: 60,
+            ..NotificationConfig::default()
+        },
+        vec![NotificationChannel::Wechat],
+    );
+    let first = "测".repeat(16);
+    let second = "末".repeat(10);
+    let content = format!("{first}\n---\n{second}");
+    assert!(service.send_to_wechat(&content).await.unwrap());
+    let mut joined = String::new();
+    for (i, request) in fixture.finish().iter().enumerate() {
+        let body: serde_json::Value = serde_json::from_slice(received_http_body(request)).unwrap();
+        let text = body["markdown"]["content"].as_str().unwrap();
+        assert!(text.len() <= 60);
+        joined.push_str(
+            text.strip_suffix(&format!("\n\n📄 *({}/3)*", i + 1))
+                .unwrap(),
+        );
+    }
+    assert_eq!(joined, format!("{first}{second}"));
+}
+
+#[tokio::test]
 async fn wechat_partial_chunks_remain_one_unknown_target_for_false_and_error() {
     let content = format!("TEST_CODE {}\n---\n{}", "A".repeat(120), "B".repeat(120));
 

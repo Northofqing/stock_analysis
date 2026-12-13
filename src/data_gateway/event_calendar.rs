@@ -1,8 +1,8 @@
 //! BR-161 evidence-preserving R-08 event-calendar acquisition.
 
+use super::review::{acquisition_request_hash, audit_routed_gateway_result};
 #[cfg(feature = "magic-gateway")]
-use super::review::audit_blocking_join_failure;
-use super::review::{acquisition_request_hash, audit_gateway_result};
+use super::review::{audit_blocking_join_failure, audit_gateway_result};
 #[cfg(feature = "magic-gateway")]
 use super::BatchEvidence;
 use super::GatewayBatch;
@@ -54,28 +54,16 @@ impl EventCalendarGateway {
         limit: u32,
     ) -> Result<GatewayBatch<EventAnnouncement>, GatewayError> {
         let request_hash = acquisition_request_hash(CAPABILITY, format!("{trading_date}:{limit}"));
-        // P4 M3 钩子: DATA_GATEWAY_GRPC=1 → gRPC 通道 (fail-closed, audit 对等)。
-        match super::grpc_source::bridge_for_server("Announcements") {
+        match super::grpc_source::bridge_for_server("MarketAnnouncements") {
             Ok(Some(bridge)) => {
-                let result = bridge.announcements_async().await;
-                let audit_provider = result
-                    .as_ref()
-                    .map(|b| b.evidence().provider)
-                    .unwrap_or(ProviderId::Cninfo);
-                return audit_gateway_result(CAPABILITY, audit_provider, &request_hash, result);
+                let result = bridge.market_announcements_async(trading_date, limit).await;
+                return audit_routed_gateway_result(CAPABILITY, &request_hash, result);
             }
             Ok(None) => {}
             Err(error) => {
-                return audit_gateway_result(
-                    CAPABILITY,
-                    ProviderId::Cninfo,
-                    &request_hash,
-                    Err(error),
-                );
+                return audit_routed_gateway_result(CAPABILITY, &request_hash, Err(error));
             }
         }
-        // no-feature (monitor 零 magic): library transport 不存在。
-        // 无 bridge 时显式失败 (fail-closed), 绝不静默回退。
         #[cfg(not(feature = "magic-gateway"))]
         {
             return Err(GatewayError::classified(
@@ -138,16 +126,11 @@ impl EventCalendarGateway {
             .unwrap_or("");
         let request_hash =
             acquisition_request_hash(CAPABILITY, format!("{code}:{start}:{end}:{limit}"));
-        match super::grpc_source::bridge_for_server("Announcements") {
+        let result = match super::grpc_source::bridge_for_server("Announcements") {
             Ok(Some(bridge)) => {
-                let result = bridge
+                bridge
                     .announcements_for_instrument_async(instrument, start, end, limit)
-                    .await;
-                let audit_provider = result
-                    .as_ref()
-                    .map(|b| b.evidence().provider)
-                    .unwrap_or(ProviderId::Cninfo);
-                audit_gateway_result(CAPABILITY, audit_provider, &request_hash, result)
+                    .await
             }
             Ok(None) => Err(GatewayError::classified(
                 CAPABILITY,
@@ -157,13 +140,9 @@ impl EventCalendarGateway {
                 true,
                 "按票公告需要 ExternalV1 client bundle",
             )),
-            Err(error) => audit_gateway_result(
-                CAPABILITY,
-                ProviderId::Cninfo,
-                &request_hash,
-                Err(error),
-            ),
-        }
+            Err(error) => Err(error),
+        };
+        audit_routed_gateway_result(CAPABILITY, &request_hash, result)
     }
 }
 

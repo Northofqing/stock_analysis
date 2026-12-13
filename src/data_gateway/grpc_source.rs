@@ -1240,6 +1240,7 @@ pub fn is_known_global_news_recovery_reason(value: &str) -> bool {
 /// 一一对应)。变更时必须同步 — hooked_ops_match_bridge_for_call_sites 单测
 /// 直接扫 src/data_gateway 源码断言集合相等, 防 rot (Spec Evidence Rule)。
 pub const HOOKED_OPS: &[&str] = &[
+    "Announcements",
     "BlockTrades",
     "BoardConstituents",
     "BoardDirectory",
@@ -3739,10 +3740,7 @@ impl GrpcSource {
     ///
     /// 与 `trading_facts_authority`（Authority 语义）**不是一回事**；返回的是
     /// 对端观察值，调用方必须走 `provider_observed_trading_facts::parse_fact`。
-    pub fn qualified_trading_facts(
-        &self,
-        params: Value,
-    ) -> Result<QueryResult, GatewayError> {
+    pub fn qualified_trading_facts(&self, params: Value) -> Result<QueryResult, GatewayError> {
         block_on_with_timeout(
             self.qualified_trading_facts_async(params),
             GRPC_BRIDGE_SYNC_TIMEOUT,
@@ -4483,9 +4481,7 @@ impl GrpcSource {
             {
                 Ok(q) => return convert::board_constituents(&q),
                 Err(local_error) => {
-                    log::warn!(
-                        "本地桥 BK 成分失败 {board_code}: {local_error}，回退 ExternalV1"
-                    );
+                    log::warn!("本地桥 BK 成分失败 {board_code}: {local_error}，回退 ExternalV1");
                     let q = self
                         .query_external_op(
                             Operation::BoardConstituents,
@@ -5307,9 +5303,8 @@ mod tests {
         let fixture = ExternalQueryWireFixture::bind_generated_routes()
             .await
             .unwrap();
-        let mut source = GrpcSource::from_external_macro_bundle_for_test(
-            fixture.bundle_path().to_path_buf(),
-        );
+        let mut source =
+            GrpcSource::from_external_macro_bundle_for_test(fixture.bundle_path().to_path_buf());
         source.external_verify_ttl = std::time::Duration::from_secs(30);
         let method = known_external_method(ExternalOperation::GlobalNews);
         fixture.release_capabilities();
@@ -6552,7 +6547,9 @@ mod tests {
 
     #[test]
     fn external_quote_book_records_are_normalized_to_local_canonical_array() {
-        use crate::grpc_client::envelope::{AcquisitionProvenance, CanonicalRecord, QueryAdmission};
+        use crate::grpc_client::envelope::{
+            AcquisitionProvenance, CanonicalRecord, QueryAdmission,
+        };
 
         let raw_record = |schema: &str, data: serde_json::Value| CanonicalRecord {
             schema: schema.to_owned(),
@@ -7637,6 +7634,17 @@ mod tests {
         )))]);
         let error = block_on(bridge.market_announcements_async(date, 300)).unwrap_err();
         assert_eq!(error.reason_code(), "invalid_evidence");
+        // 通过公开入口再验证一遍，避免误接不校验市场来源的按票公告接口。
+        crate::database::DatabaseManager::init(None).unwrap();
+        set_test_query_responses(vec![Ok(response(AcquisitionProvenance::LocalWireSource(
+            "TEST_CODE_wrong_source".to_string(),
+        )))]);
+        let error = block_on(
+            crate::data_gateway::EventCalendarGateway::new().market_announcements(date, 300),
+        )
+        .unwrap_err();
+        assert_eq!(error.reason_code(), "invalid_evidence");
+        assert_eq!(error.capability(), "MarketAnnouncements");
     }
 
     #[test]
@@ -7836,18 +7844,12 @@ mod tests {
 
     #[test]
     fn hooked_ops_match_bridge_for_call_sites() {
-        // Spec Evidence Rule: banner 的 HOOKED_OPS 必须与真实钩子一致, 防 rot。
-        // 扫 src/data_gateway/ 下除 grpc_source.rs 外各文件的 bridge_for 调用
-        // (grpc_source.rs 自身的 bridge_for 是单测不是钩子), 去重后集合断言相等。
+        // 同时核对普通客户端和支持服务端本地取数的入口。
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/data_gateway");
         // These operations are owned by this module rather than a sibling
         // gateway file: ChainBatch has a typed helper below, while
         // StrongStockReasons is a declared remote-only contract view.
-        let mut found: Vec<String> = vec![
-            "ChainBatch".to_owned(),
-            "StrongStockReasons".to_owned(),
-            "T0Evidence".to_owned(),
-        ];
+        let mut found: Vec<String> = vec!["ChainBatch".to_owned(), "StrongStockReasons".to_owned()];
         let mut entries: Vec<_> = std::fs::read_dir(&dir)
             .expect("src/data_gateway 可读")
             .filter_map(|e| e.ok())
@@ -7862,12 +7864,13 @@ mod tests {
                 continue; // 定义模块: 钩子调用在其他网关文件
             }
             let text = std::fs::read_to_string(&path).expect("读网关源文件");
-            for (idx, _) in text.match_indices("bridge_for(\"") {
-                let rest = &text[idx + "bridge_for(\"".len()..];
-                let end = rest
-                    .find('"')
-                    .unwrap_or_else(|| panic!("bridge_for 名称未闭合: {path:?}"));
-                found.push(rest[..end].to_string());
+            for prefix in ["bridge_for(\"", "bridge_for_server(\""] {
+                for rest in text.split(prefix).skip(1) {
+                    let (op, _) = rest
+                        .split_once('"')
+                        .unwrap_or_else(|| panic!("网关操作名称未闭合: {path:?}"));
+                    found.push(op.to_owned());
+                }
             }
         }
         // 一个 op 可有多个钩子调用点 (day1_flows/day5_flows 等) → 去重。

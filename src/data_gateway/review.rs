@@ -3051,6 +3051,7 @@ mod tests {
             reseal_count: None,
             reason: (provider == ProviderId::Tonghuashun)
                 .then(|| NonEmptyText::new("TEST_CODE reason").unwrap()),
+            #[cfg(not(feature = "magic-gateway"))]
             is_st: None,
             evidence: SourceEvidence::new(
                 provider,

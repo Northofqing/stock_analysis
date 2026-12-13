@@ -268,34 +268,35 @@ impl StockTrendAnalyzer {
         kline_data: &[crate::data_provider::KlineData],
         code: &str,
     ) -> TrendAnalysisResult {
-        // 转换为StockData
-        // 注意：K线数据从 API 返回时是降序（最新在前），但 trend_analyzer 需要升序（最旧在前）
-        // 使用 rev() 迭代器直接生成升序数据，避免先 collect 再 reverse
-        let stock_data: Vec<StockData> = kline_data
-            .iter()
-            .rev()
-            .map(|k| StockData {
-                date: k.date.format("%Y-%m-%d").to_string(),
-                open: k.open,
-                high: k.high,
-                low: k.low,
-                close: k.close,
-                volume: k.volume,
-                ma5: None,
-                ma10: None,
-                ma20: None,
-                ma60: None,
-            })
-            .collect();
-
-        self.analyze(&stock_data, code)
+        // 行情接口最新在前，指标按时间升序计算。
+        self.analyze_bars(
+            kline_data
+                .iter()
+                .rev()
+                .map(|k| (k.high, k.low, k.close, k.volume)),
+            code,
+        )
     }
 
-    /// 分析股票趋势
+    /// 分析时间升序的股票数据。
     pub fn analyze(&self, data: &[StockData], code: &str) -> TrendAnalysisResult {
+        self.analyze_bars(
+            data.iter().map(|k| (k.high, k.low, k.close, k.volume)),
+            code,
+        )
+    }
+
+    fn analyze_bars(
+        &self,
+        bars: impl ExactSizeIterator<Item = (f64, f64, f64, f64)>,
+        code: &str,
+    ) -> TrendAnalysisResult {
+        use crate::strategy::rsi::common::compute_sma_vec;
+
+        let n = bars.len();
         let mut result = TrendAnalysisResult::new(code.to_string());
 
-        if data.is_empty() || data.len() < 20 {
+        if n < 20 {
             warn!("{} 数据不足，无法进行趋势分析", code);
             result
                 .risk_factors
@@ -303,104 +304,55 @@ impl StockTrendAnalyzer {
             return result;
         }
 
-        // 计算均线
-        let data_with_ma = self.calculate_mas(data);
-
-        // 获取最新数据
-        let latest = &data_with_ma[data_with_ma.len() - 1];
-        result.current_price = latest.close;
-        result.ma5 = latest.ma5.unwrap_or(0.0);
-        result.ma10 = latest.ma10.unwrap_or(0.0);
-        result.ma20 = latest.ma20.unwrap_or(0.0);
-        result.ma60 = latest.ma60.unwrap_or(0.0);
-
-        // 1. 趋势判断
-        self.analyze_trend(&data_with_ma, &mut result);
-
-        // 2. 乖离率计算
-        self.calculate_bias(&mut result);
-
-        // 3. 量能分析
-        self.analyze_volume(&data_with_ma, &mut result);
-
-        // 4. 支撑压力分析
-        self.analyze_support_resistance(&data_with_ma, &mut result);
-
-        // 5. MACD / SKDJ / RSI 技术指标分析
-        // review #14: 原 fold(vec![], vec![], vec![]) 起 cap=0, 每次 push 都 realloc.
-        // 改单 for 循环 + Vec::with_capacity(n) — 0 realloc.
-        let n = data_with_ma.len();
         let mut highs = Vec::with_capacity(n);
         let mut lows = Vec::with_capacity(n);
         let mut closes = Vec::with_capacity(n);
-        for d in &data_with_ma {
-            highs.push(d.high);
-            lows.push(d.low);
-            closes.push(d.close);
+        let mut volumes = [0.0; 6];
+        for (i, (high, low, close, volume)) in bars.enumerate() {
+            highs.push(high);
+            lows.push(low);
+            closes.push(close);
+            if i >= n - 6 {
+                volumes[i - (n - 6)] = volume;
+            }
         }
+
+        // 沿用滑窗的加减顺序，避免浮点舍入改变信号边界。
+        let ma5 = compute_sma_vec(&closes, 5);
+        let ma20 = compute_sma_vec(&closes, 20);
+        result.current_price = closes[n - 1];
+        result.ma5 = ma5[n - 1].unwrap();
+        result.ma10 = compute_sma_vec(&closes, 10)[n - 1].unwrap();
+        result.ma20 = ma20[n - 1].unwrap();
+        result.ma60 = compute_sma_vec(&closes, 60)[n - 1].unwrap_or(result.ma20);
+
+        self.analyze_trend(ma5[n - 5].zip(ma20[n - 5]), &mut result);
+        self.calculate_bias(&mut result);
+        self.analyze_volume(&volumes, closes[n - 2], &mut result);
+        self.analyze_support_resistance(&highs[n - 20..], &mut result);
         result.indicator_analysis = Some(indicators::analyze_indicators(&highs, &lows, &closes));
 
-        // 6. 生成买入信号
         self.generate_signal(&mut result);
 
         result
     }
 
-    /// 计算均线（增量滑动窗口 O(n)，复用 compute_sma_vec）
-    fn calculate_mas(&self, data: &[StockData]) -> Vec<StockData> {
-        use crate::strategy::rsi::common::compute_sma_vec;
-
-        let closes: Vec<f64> = data.iter().map(|d| d.close).collect();
-        let ma5 = compute_sma_vec(&closes, 5);
-        let ma10 = compute_sma_vec(&closes, 10);
-        let ma20 = compute_sma_vec(&closes, 20);
-        let ma60 = compute_sma_vec(&closes, 60);
-
-        data.iter()
-            .enumerate()
-            .map(|(i, item)| {
-                let mut new_item = item.clone();
-                new_item.ma5 = ma5[i];
-                new_item.ma10 = ma10[i];
-                // MA60 数据不足时使用 MA20 替代
-                new_item.ma20 = ma20[i];
-                new_item.ma60 = ma60[i].or(ma20[i]);
-                new_item
-            })
-            .collect()
-    }
-
-    /// 分析趋势状态
-    fn analyze_trend(&self, data: &[StockData], result: &mut TrendAnalysisResult) {
+    fn analyze_trend(&self, previous: Option<(f64, f64)>, result: &mut TrendAnalysisResult) {
+        let spread = |higher: f64, lower: f64| {
+            if lower > 0.0 {
+                (higher - lower) / lower * 100.0
+            } else {
+                0.0
+            }
+        };
         let ma5 = result.ma5;
         let ma10 = result.ma10;
         let ma20 = result.ma20;
 
         if ma5 > ma10 && ma10 > ma20 {
             // 多头排列 - 检查间距是否在扩大（强势）
-            let prev_idx = if data.len() >= 5 {
-                data.len() - 5
-            } else {
-                data.len() - 1
-            };
-            let prev = &data[prev_idx];
-
-            let prev_spread = if let (Some(prev_ma5), Some(prev_ma20)) = (prev.ma5, prev.ma20) {
-                if prev_ma20 > 0.0 {
-                    (prev_ma5 - prev_ma20) / prev_ma20 * 100.0
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-
-            let curr_spread = if ma20 > 0.0 {
-                (ma5 - ma20) / ma20 * 100.0
-            } else {
-                0.0
-            };
-
+            let prev_spread = previous.map_or(0.0, |(fast, slow)| spread(fast, slow));
+            let curr_spread = spread(ma5, ma20);
             if curr_spread > prev_spread && curr_spread > 5.0 {
                 result.trend_status = TrendStatus::StrongBull;
                 result.ma_alignment = "强势多头排列，均线发散上行".to_string();
@@ -415,29 +367,8 @@ impl StockTrendAnalyzer {
             result.ma_alignment = "弱势多头，MA5>MA10 但 MA10≤MA20".to_string();
             result.trend_strength = 55.0;
         } else if ma5 < ma10 && ma10 < ma20 {
-            let prev_idx = if data.len() >= 5 {
-                data.len() - 5
-            } else {
-                data.len() - 1
-            };
-            let prev = &data[prev_idx];
-
-            let prev_spread = if let (Some(prev_ma5), Some(prev_ma20)) = (prev.ma5, prev.ma20) {
-                if prev_ma5 > 0.0 {
-                    (prev_ma20 - prev_ma5) / prev_ma5 * 100.0
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-
-            let curr_spread = if ma5 > 0.0 {
-                (ma20 - ma5) / ma5 * 100.0
-            } else {
-                0.0
-            };
-
+            let prev_spread = previous.map_or(0.0, |(fast, slow)| spread(slow, fast));
+            let curr_spread = spread(ma20, ma5);
             if curr_spread > prev_spread && curr_spread > 5.0 {
                 result.trend_status = TrendStatus::StrongBear;
                 result.ma_alignment = "强势空头排列，均线发散下行".to_string();
@@ -474,27 +405,17 @@ impl StockTrendAnalyzer {
     }
 
     /// 分析量能
-    fn analyze_volume(&self, data: &[StockData], result: &mut TrendAnalysisResult) {
-        if data.len() < 5 {
-            return;
-        }
-
-        let latest = &data[data.len() - 1];
-
-        // 计算5日均量
-        let vol_5d_avg: f64 = data[data.len() - 6..data.len() - 1]
-            .iter()
-            .map(|d| d.volume)
-            .sum::<f64>()
-            / 5.0;
-
+    fn analyze_volume(
+        &self,
+        volumes: &[f64; 6],
+        prev_close: f64,
+        result: &mut TrendAnalysisResult,
+    ) {
+        let vol_5d_avg = volumes[..5].iter().sum::<f64>() / 5.0;
         if vol_5d_avg > 0.0 {
-            result.volume_ratio_5d = latest.volume / vol_5d_avg;
+            result.volume_ratio_5d = volumes[5] / vol_5d_avg;
         }
-
-        // 判断价格变化
-        let prev_close = data[data.len() - 2].close;
-        let price_change = (latest.close - prev_close) / prev_close * 100.0;
+        let price_change = (result.current_price - prev_close) / prev_close * 100.0;
 
         // 量能状态判断
         if result.volume_ratio_5d >= self.volume_heavy_ratio {
@@ -520,7 +441,7 @@ impl StockTrendAnalyzer {
     }
 
     /// 分析支撑压力位
-    fn analyze_support_resistance(&self, data: &[StockData], result: &mut TrendAnalysisResult) {
+    fn analyze_support_resistance(&self, highs: &[f64], result: &mut TrendAnalysisResult) {
         let price = result.current_price;
 
         // 检查是否在 MA5 附近获得支撑
@@ -549,14 +470,9 @@ impl StockTrendAnalyzer {
         }
 
         // 近期高点作为压力
-        if data.len() >= 20 {
-            let recent_high = data[data.len() - 20..]
-                .iter()
-                .map(|d| d.high)
-                .fold(f64::NEG_INFINITY, f64::max);
-            if recent_high > price {
-                result.resistance_levels.push(recent_high);
-            }
+        let recent_high = highs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if recent_high > price {
+            result.resistance_levels.push(recent_high);
         }
     }
 
@@ -857,6 +773,23 @@ mod tests {
     }
 
     #[test]
+    fn moving_average_boundaries_use_history_and_the_previous_five_volumes() {
+        let analyzer = StockTrendAnalyzer::new();
+        let data: Vec<_> = (1..=61).map(|day| stock(day as f64, day as f64)).collect();
+        let short = analyzer.analyze(&data[..19], "TEST_CODE");
+        assert!(short.indicator_analysis.is_none());
+        assert_eq!(short.risk_factors, ["数据不足，无法完成分析"]);
+        for n in [20, 23, 24, 59, 60, 61] {
+            let r = analyzer.analyze(&data[..n], "TEST_CODE");
+            let last = n as f64;
+            assert_eq!(r.current_price, last);
+            assert_eq!((r.ma5, r.ma10, r.ma20), (last - 2., last - 4.5, last - 9.5));
+            assert_eq!(r.ma60, if n < 60 { r.ma20 } else { last - 29.5 });
+            assert_eq!(r.volume_ratio_5d, last / (last - 3.));
+        }
+    }
+
+    #[test]
     fn test_bull_trend() {
         let mut data = create_test_data(60);
 
@@ -932,9 +865,7 @@ mod tests {
         assert_eq!(signal_labels.len(), 6);
 
         let analyzer = StockTrendAnalyzer::new();
-        let mut history = vec![stock(10.0, 100.0); 5];
-        history[0].ma5 = Some(10.0);
-        history[0].ma20 = Some(10.0);
+        let previous = Some((10.0, 10.0));
         for (ma5, ma10, ma20, expected) in [
             (13.0, 11.0, 10.0, TrendStatus::StrongBull),
             (10.3, 10.2, 10.1, TrendStatus::Bull),
@@ -950,7 +881,7 @@ mod tests {
                 ma20,
                 ..TrendAnalysisResult::new("TEST_CODE_state".to_string())
             };
-            analyzer.analyze_trend(&history, &mut result);
+            analyzer.analyze_trend(previous, &mut result);
             assert_eq!(result.trend_status, expected);
         }
     }
@@ -965,10 +896,11 @@ mod tests {
             (9.0, 50.0, VolumeStatus::ShrinkVolumeDown),
             (11.0, 100.0, VolumeStatus::Normal),
         ] {
-            let mut history = vec![stock(10.0, 100.0); 6];
-            history[5] = stock(latest_close, latest_volume);
+            let mut volumes = [100.0; 6];
+            volumes[5] = latest_volume;
             let mut result = TrendAnalysisResult::new("TEST_CODE_volume".to_string());
-            analyzer.analyze_volume(&history, &mut result);
+            result.current_price = latest_close;
+            analyzer.analyze_volume(&volumes, 10.0, &mut result);
             assert_eq!(result.volume_status, expected);
         }
 
