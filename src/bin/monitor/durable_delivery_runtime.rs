@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use stock_analysis::durable_delivery::{
     AuthoritativeDeliveryRequest, AuthoritativeSink, AuthoritativeSinkPort,
     AuthoritativeSinkResult, CoordinatorConfig, DecisionState, DeliveryEnvelope, DeliverySubKind,
-    DurableDeliveryCoordinator, ImmutableAppendPort, P01OriginProducer,
+    DurableDeliveryCoordinator, ImmutableAppendPort, ManualDisposition, ManualResolutionCommand,
+    P01OriginProducer,
     PushKind as DurablePushKind, ReviewTerminalReplayCompletionState, ReviewTerminalReplayInput,
     ScheduleHydration, ScheduleHydrationState, TaskBinding,
 };
@@ -1258,6 +1259,45 @@ pub async fn ensure_startup_reconciled() -> Result<StartupReconcileEvidence, Str
             .await
             .map_err(|error| format!("BR-192 startup reconciliation join failed: {error}"))??;
     state.producer_ready.store(true, Ordering::Release);
+
+    // 2026-12-13: a `Uncertain` cooldown head denies every new decision for its
+    // kind/scope until a human runs `resolve_uncertain`. One unresolved Feishu
+    // result on 2026-11-26 froze `IntradayMarket`/`GLOBAL` for 11 trading days
+    // with zero deliveries and no alert. Resolve aged uncertain reviews here so
+    // a single unconfirmed message can never silently kill a whole push line.
+    //
+    // Only the production namespace does this: unit tests share one immutable
+    // audit directory, and an extra blocking task would only add scheduling noise
+    // to already order-sensitive fixtures.
+    if matches!(state.namespace, RuntimeNamespace::Production) {
+        let uncertain_state = Arc::clone(&state);
+        match tokio::task::spawn_blocking(move || {
+            startup_uncertain_report(uncertain_state.as_ref())
+        })
+        .await
+        .map_err(|error| format!("BR-192 startup uncertain report join failed: {error}"))?
+        {
+            Ok(report) => {
+                if report.resolved > 0 || report.resolve_failed > 0 {
+                    log::warn!(
+                        "[DurableDelivery][BR-192] aged uncertain auto-resolution resolved={} failed={} threshold_hours={}",
+                        report.resolved,
+                        report.resolve_failed,
+                        AUTO_RESOLVE_UNCERTAIN_AFTER_HOURS
+                    );
+                }
+                if !report.blocked_heads.is_empty() {
+                    log::error!(
+                        "[DurableDelivery][BR-192] cooldown heads still blocking admission after startup: {:?}",
+                        report.blocked_heads
+                    );
+                }
+            }
+            Err(error) => {
+                log::warn!("[DurableDelivery][BR-192] startup uncertain report skipped: {error}");
+            }
+        }
+    }
     Ok(evidence)
 }
 
@@ -2331,6 +2371,115 @@ fn validate_test_code(test_code: &str) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// A `Uncertain` cooldown head denies every new decision for its kind/scope
+/// (prepare admits only `Accepted` / `Released`), and the only release path is a
+/// human `resolve_uncertain`. `Uncertain` means "this one card's result is
+/// unknown", not "this push line is dead forever", so an aged uncertain review is
+/// resolved here as `Rejected`: the old card is superseded and the head is
+/// released. Rejected never resends, so the worst case is dropping one long-stale
+/// card instead of losing every future card of that kind.
+///
+/// 2026-11-26: one `feishu_message_result_unconfirmed` froze
+/// `IntradayMarket`/`GLOBAL` until 2026-12-13 — 11 trading days, zero deliveries,
+/// no alert beyond an unreadable decision_identity list.
+const AUTO_RESOLVE_UNCERTAIN_AFTER_HOURS: i64 = 24;
+
+struct StartupUncertainReport {
+    resolved: usize,
+    resolve_failed: usize,
+    blocked_heads: Vec<String>,
+}
+
+/// Resolve aged uncertain reviews and report cooldown heads that still deny
+/// admission. Never fails startup: a stuck push line must not also stop the
+/// process from running everything else.
+fn startup_uncertain_report(state: &RuntimeState) -> Result<StartupUncertainReport, String> {
+    if !matches!(state.namespace, RuntimeNamespace::Production) {
+        return Ok(StartupUncertainReport {
+            resolved: 0,
+            resolve_failed: 0,
+            blocked_heads: Vec::new(),
+        });
+    }
+    let ledger = std::path::PathBuf::from("data/durable_delivery.sqlite3");
+    let now = Utc::now();
+    let cutoff = (now - chrono::Duration::hours(AUTO_RESOLVE_UNCERTAIN_AFTER_HOURS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    let connection =
+        rusqlite::Connection::open_with_flags(&ledger, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("open {} read-only failed: {error}", ledger.display()))?;
+
+    let aged: Vec<(String, String, String)> = {
+        let mut statement = connection
+            .prepare(
+                "SELECT decision_identity, push_kind, scope_key
+                 FROM delivery_decisions
+                 WHERE state='UncertainManualReview' AND updated_at <= ?1
+                 ORDER BY business_date, push_kind, scope_key",
+            )
+            .map_err(|error| format!("prepare aged uncertain query failed: {error}"))?;
+        let rows = statement
+            .query_map([&cutoff], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|error| format!("query aged uncertain failed: {error}"))?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|error| format!("read aged uncertain row failed: {error}"))?
+    };
+
+    let blocked_heads: Vec<String> = {
+        let mut statement = connection
+            .prepare(
+                "SELECT push_kind, scope_key FROM cooldown_heads
+                 WHERE state='Uncertain' ORDER BY push_kind, scope_key",
+            )
+            .map_err(|error| format!("prepare blocked cooldown query failed: {error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(format!(
+                    "{}/{}",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?
+                ))
+            })
+            .map_err(|error| format!("query blocked cooldown failed: {error}"))?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|error| format!("read blocked cooldown row failed: {error}"))?
+    };
+    drop(connection);
+
+    let mut resolved = 0usize;
+    let mut resolve_failed = 0usize;
+    for (decision_identity, push_kind, scope_key) in &aged {
+        let command = ManualResolutionCommand {
+            decision_identity: decision_identity.clone(),
+            disposition: ManualDisposition::Rejected,
+            operator_identity: "monitor-startup-aged-uncertain".to_owned(),
+            reason: "aged uncertain delivery superseded; release cooldown head for fresh admission"
+                .to_owned(),
+            external_evidence: b"aged-uncertain-auto-resolution-v1".to_vec(),
+            resolved_at: now,
+        };
+        match state.coordinator.resolve_uncertain(&command, state.append.as_ref()) {
+            Ok(_) => resolved += 1,
+            Err(error) => {
+                resolve_failed += 1;
+                let short = decision_identity.get(..16).unwrap_or(decision_identity);
+                log::warn!(
+                    "[DurableDelivery][BR-192] aged uncertain {push_kind}/{scope_key} {short} not resolved: {error}"
+                );
+            }
+        }
+    }
+
+    Ok(StartupUncertainReport {
+        resolved,
+        resolve_failed,
+        blocked_heads,
+    })
 }
 
 fn reconcile_startup_blocking(state: &RuntimeState) -> Result<StartupReconcileEvidence, String> {
