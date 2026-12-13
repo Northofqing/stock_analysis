@@ -1,6 +1,6 @@
 //! 决策结果表（Phase 1/2，2026-12-05 起）。
 //!
-//! 买入腿先落一行；卖出腿按 lot/exit_leg=2 单独落行。这里不是研究评估表，
+//! 买入腿先落一行；卖出腿按 lot/exit_leg>=2 单独落行。这里不是研究评估表，
 //! 研究口径仍在 research 库的 ticket_outcome_eval。
 
 use diesel::connection::SimpleConnection;
@@ -116,12 +116,16 @@ pub fn record_paper_entry_with_costs(
     validate_optional_finite("modeled_slippage", costs.modeled_slippage)?;
 
     let outcome_id = format!("{decision_id}:paper:{}:1", outcome_lot_key(lot_ref));
-    diesel::sql_query(
-        "INSERT OR IGNORE INTO decision_outcome \
+    let changed = diesel::sql_query(
+        "INSERT INTO decision_outcome \
          (outcome_id, decision_id, source, lot_ref, exit_leg, filled_qty, avg_entry, \
           no_fill_reason, evaluated_at, fees, observed_fill_price, modeled_slippage, \
           cost_model_version) \
-         VALUES (?1, ?2, 'paper', ?3, 1, ?4, ?5, ?6, CURRENT_TIMESTAMP, ?7, ?8, ?9, ?10)",
+         VALUES (?1, ?2, 'paper', ?3, 1, ?4, ?5, ?6, CURRENT_TIMESTAMP, ?7, ?8, ?9, ?10)
+         ON CONFLICT(outcome_id) DO UPDATE SET outcome_id=excluded.outcome_id
+         WHERE decision_id=excluded.decision_id AND source='paper' AND lot_ref=excluded.lot_ref
+           AND exit_leg=1 AND filled_qty=excluded.filled_qty AND avg_entry IS excluded.avg_entry
+           AND no_fill_reason IS excluded.no_fill_reason",
     )
     .bind::<Text, _>(outcome_id)
     .bind::<Text, _>(decision_id)
@@ -135,6 +139,9 @@ pub fn record_paper_entry_with_costs(
     .bind::<Nullable<Text>, _>(costs.cost_model_version)
     .execute(conn)
     .map_err(|error| format!("decision_outcome 写入失败: {error}"))?;
+    if changed != 1 {
+        return Err(format!("conflicting entry {decision_id} {lot_ref}"));
+    }
     Ok(())
 }
 
@@ -164,6 +171,15 @@ pub struct PaperExit<'a> {
 
 /// 写 paper 卖出腿（exit_leg=2）。与买入腿分开，幂等键为 decision+lot+leg。
 pub fn record_paper_exit(conn: &mut SqliteConnection, exit: &PaperExit<'_>) -> Result<(), String> {
+    record_paper_exit_for_sale(conn, exit, None)
+}
+
+/// 以真实卖出成交 ID 去重。每个买入 lot 的首次退出为 2，部分卖出按顺序追加。
+pub(crate) fn record_paper_exit_for_sale(
+    conn: &mut SqliteConnection,
+    exit: &PaperExit<'_>,
+    sale_id: Option<i64>,
+) -> Result<(), String> {
     if exit.decision_id.trim().is_empty() || exit.lot_ref.trim().is_empty() {
         return Err("decision_outcome: decision_id/lot_ref 不能为空".to_owned());
     }
@@ -197,20 +213,30 @@ pub fn record_paper_exit(conn: &mut SqliteConnection, exit: &PaperExit<'_>) -> R
         return Err("decision_outcome: holding_days 不能为负".to_owned());
     }
 
+    let suffix = sale_id
+        .map(|id| format!("sale-{id}"))
+        .unwrap_or_else(|| "2".into());
     let outcome_id = format!(
-        "{}:paper:{}:2",
+        "{}:paper:{}:{suffix}",
         exit.decision_id,
         outcome_lot_key(exit.lot_ref)
     );
     let observed_fill_price = exit.observed_fill_price.or(exit.exit_price);
-    diesel::sql_query(
-        "INSERT OR IGNORE INTO decision_outcome \
+    let changed = diesel::sql_query(
+        "INSERT INTO decision_outcome \
          (outcome_id, decision_id, source, lot_ref, exit_leg, filled_qty, avg_entry, \
           exit_kind, exit_price, exit_at, gross_pct, net_pct, fees, mfe_pct, mae_pct, \
           holding_days, opportunity_cost_pct, observed_fill_price, modeled_slippage, \
           cost_model_version, no_fill_reason, evaluated_at, data_version) \
-         VALUES (?1, ?2, 'paper', ?3, 2, ?4, ?5, ?6, ?7, COALESCE(?8, CURRENT_TIMESTAMP), \
-                 ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, CURRENT_TIMESTAMP, ?20)",
+         VALUES (?1, ?2, 'paper', ?3,
+           COALESCE((SELECT MAX(exit_leg)+1 FROM decision_outcome
+             WHERE decision_id=?2 AND source='paper' AND lot_ref=?3),2),
+           ?4, ?5, ?6, ?7, COALESCE(?8, CURRENT_TIMESTAMP), \
+                 ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, CURRENT_TIMESTAMP, ?20)
+         ON CONFLICT(outcome_id) DO UPDATE SET outcome_id=excluded.outcome_id
+         WHERE decision_id=excluded.decision_id AND source='paper' AND lot_ref=excluded.lot_ref
+           AND filled_qty=excluded.filled_qty AND avg_entry IS excluded.avg_entry
+           AND exit_price IS excluded.exit_price AND fees IS excluded.fees",
     )
     .bind::<Text, _>(outcome_id)
     .bind::<Text, _>(exit.decision_id)
@@ -234,6 +260,12 @@ pub fn record_paper_exit(conn: &mut SqliteConnection, exit: &PaperExit<'_>) -> R
     .bind::<Nullable<Text>, _>(exit.data_version)
     .execute(conn)
     .map_err(|error| format!("decision_outcome 卖出腿写入失败: {error}"))?;
+    if changed != 1 {
+        return Err(format!(
+            "conflicting exit {} {}",
+            exit.decision_id, exit.lot_ref
+        ));
+    }
     Ok(())
 }
 
@@ -249,8 +281,7 @@ mod tests {
         create_schema(&mut conn).expect("schema");
 
         record_paper_entry(&mut conn, "td-1", "plan-1", 100, Some(10.5), None).expect("fill");
-        record_paper_entry(&mut conn, "td-1", "plan-1", 100, Some(10.5), None)
-            .expect("idempotent");
+        record_paper_entry(&mut conn, "td-1", "plan-1", 100, Some(10.5), None).expect("idempotent");
         record_paper_entry(&mut conn, "td-2", "plan-2", 0, None, Some("not_touched"))
             .expect("no fill");
 
@@ -351,6 +382,11 @@ mod tests {
             data_version: Some("test-v1"),
         };
         record_paper_exit(&mut conn, &exit).expect("exit");
+        record_paper_exit_for_sale(&mut conn, &exit, Some(123)).unwrap();
+        record_paper_exit_for_sale(&mut conn, &exit, Some(123)).unwrap();
+        let mut conflict = exit.clone();
+        conflict.filled_qty = 200;
+        assert!(record_paper_exit_for_sale(&mut conn, &conflict, Some(123)).is_err());
         record_paper_exit(&mut conn, &exit).expect("idempotent");
 
         #[derive(QueryableByName)]
@@ -369,6 +405,8 @@ mod tests {
         .get_result(&mut conn)
         .expect("exit row");
         assert_eq!(row.n, 1);
+        let legs: Row=diesel::sql_query("SELECT COUNT(*) AS n, MAX(exit_leg) AS exit_leg, MAX(observed_fill_price) AS observed_fill_price FROM decision_outcome WHERE decision_id='td-exit'").get_result(&mut conn).unwrap();
+        assert_eq!((legs.n, legs.exit_leg), (2, 3));
         assert_eq!(row.exit_leg, 2);
         assert_eq!(row.observed_fill_price, Some(11.2));
 

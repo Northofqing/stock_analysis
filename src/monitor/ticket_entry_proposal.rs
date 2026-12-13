@@ -440,7 +440,7 @@ pub fn propose_for_observing(db: &DatabaseManager, as_of: &str) -> Result<Propos
                     report
                         .errors
                         .push(format!("{code} 旧提案查询失败: {error}"));
-                    None
+                    continue;
                 }
             }
         } else {
@@ -542,57 +542,38 @@ pub fn propose_for_observing(db: &DatabaseManager, as_of: &str) -> Result<Propos
             context.extension.reasons.join(",")
         );
 
-        if shadow {
-            match ticket_decision::persist_proposal(&db, &context) {
-                Ok(()) => {
-                    log::info!(
-                        "[入场参考][shadow] code={} decision_id={} mode={} low={low:.2} high={high:.2} qty={:?} sizing={:?} valid_until={:?}",
-                        code,
-                        context.decision_id,
-                        context.entry_mode.as_str(),
-                        context.qty,
-                        context.sizing_model_version,
-                        context.valid_until
-                    );
-                    if let Some(previous) = previous_context {
-                        if let Err(error) = supersede_previous(
-                            &mut conn,
-                            ticket.id,
-                            as_of,
-                            &previous,
-                            &context.decision_id,
-                        ) {
-                            report
-                                .errors
-                                .push(format!("{code} 旧提案收口失败: {error}"));
-                        } else {
-                            report.superseded += 1;
-                        }
-                    }
-                }
-                Err(error) => report
-                    .errors
-                    .push(format!("{code} shadow context 写入失败: {error}")),
-            }
-        }
-
         let summary = proposal_summary(low, high, &zone.trigger, zone.abandon, prev_high);
-
-        if let Err(error) = ticket_lifecycle::append_event(
-            &mut conn,
-            ticket.id,
-            as_of,
-            "entry_proposed",
-            None,
-            None,
-            Some(&summary),
-        ) {
-            report.errors.push(format!("{code} 记事件失败: {error}"));
-            continue;
-        }
-
-        match ticket_lifecycle::set_stage(&mut conn, ticket.id, "entry_proposed") {
-            Ok(changed) if changed > 0 => {
+        let result = conn.immediate_transaction::<_, Box<dyn std::error::Error>, _>(|conn| {
+            let active = ticket_lifecycle::find_active_ticket(conn, &code)?
+                .filter(|row| row.id == ticket.id && row.stage == "observing");
+            if active.is_none() || already_proposed_today(conn, ticket.id, as_of)? {
+                return Ok(false);
+            }
+            if shadow {
+                ticket_decision::persist_proposal_on(conn, &context)?;
+                if let Some(previous) = &previous_context {
+                    supersede_previous(conn, ticket.id, as_of, previous, &context.decision_id)?;
+                }
+            }
+            ticket_lifecycle::append_event(
+                conn,
+                ticket.id,
+                as_of,
+                "entry_proposed",
+                None,
+                shadow.then_some(context.decision_id.as_str()),
+                Some(&summary),
+            )?;
+            if ticket_lifecycle::set_stage(conn, ticket.id, "entry_proposed")? != 1 {
+                return Err("提案 stage 更新失败".into());
+            }
+            Ok(true)
+        });
+        match result {
+            Ok(true) => {
+                if previous_context.is_some() {
+                    report.superseded += 1;
+                }
                 report.proposed.push(code.clone());
                 // 2026-10-24：归因扩到入场提案（原表只接 T0Advice）。
                 // best-effort：失败只记 error，不影响提案本身。
@@ -608,13 +589,7 @@ pub fn propose_for_observing(db: &DatabaseManager, as_of: &str) -> Result<Propos
                     report.errors.push(format!("{code} 归因落库失败: {error}"));
                 }
             }
-            Ok(_) => {
-                // 事件写了但 stage 没动：票可能刚被别处推进/关闭。不算失败，
-                // 但要能看到，否则会以为推成功了。
-                report
-                    .errors
-                    .push(format!("{code} 事件已记但 stage 未变更"));
-            }
+            Ok(false) => report.skipped_duplicate += 1,
             Err(error) => report.errors.push(format!("{code} 推进失败: {error}")),
         }
     }

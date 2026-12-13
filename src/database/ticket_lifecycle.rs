@@ -199,6 +199,9 @@ pub fn create_schema(conn: &mut SqliteConnection) -> Result<(), diesel::result::
             diesel::sql_query(ddl).execute(conn)?;
         }
     }
+    diesel::sql_query("CREATE TRIGGER IF NOT EXISTS decision_context_immutable
+        BEFORE UPDATE OF context_json ON ticket_decision WHEN OLD.context_json IS NOT NEW.context_json
+        BEGIN SELECT RAISE(ABORT,'context_json immutable'); END").execute(conn)?;
     diesel::sql_query(
         "CREATE INDEX IF NOT EXISTS idx_ticket_decision_ticket \
          ON ticket_decision(ticket_id, as_of)",
@@ -295,76 +298,81 @@ pub fn open_ticket(
     source: &str,
     note: Option<&str>,
 ) -> Result<i64, String> {
-    // 2026-10-22: 同 code 活跃票防护。
-    //
-    // 同一只票已有活跃 ticket（observing / entry_proposed / holding）时不再新开：
-    // 跨日重复入选（如 P01 连推两日）会造出孤儿票——find_active_ticket 只取最新
-    // 一张，淘汰扫描按 code 走也永远命中新票，旧的 entry_proposed 票逃逸 10 天 /
-    // 15% 两条规则永远关不掉，明日计划还会同票列两行。
-    if let Some(existing) = find_active_ticket(conn, code)? {
-        // 记录一次「重复入选」事件，让选股信号在票的历史里可见（同日幂等）。
-        let summary = format!("重复入选（已有 ticket#{}）", existing.id);
-        let already = event_exists_same_day(conn, existing.id, "catalyst", open_date, &summary)
-            .unwrap_or(false);
-        if !already {
-            let _ = append_event(
-                conn,
-                existing.id,
-                open_date,
-                "catalyst",
-                None,
-                None,
-                Some(&summary),
-            );
-        }
-        return Ok(existing.id);
+    if !STAGES.contains(&stage) || stage == "exited" {
+        return Err(format!("invalid active ticket stage: {stage}"));
     }
+    conn.transaction::<_, Box<dyn std::error::Error>, _>(|conn| {
+        // 2026-10-22: 同 code 活跃票防护。
+        //
+        // 同一只票已有活跃 ticket（observing / entry_proposed / holding）时不再新开：
+        // 跨日重复入选（如 P01 连推两日）会造出孤儿票——find_active_ticket 只取最新
+        // 一张，淘汰扫描按 code 走也永远命中新票，旧的 entry_proposed 票逃逸 10 天 /
+        // 15% 两条规则永远关不掉，明日计划还会同票列两行。
+        if let Some(existing) = find_active_ticket(conn, code)? {
+            // 记录一次「重复入选」事件，让选股信号在票的历史里可见（同日幂等）。
+            let summary = format!("重复入选（已有 ticket#{}）", existing.id);
+            let already =
+                event_exists_same_day(conn, existing.id, "catalyst", open_date, &summary)?;
+            if !already {
+                append_event(
+                    conn,
+                    existing.id,
+                    open_date,
+                    "catalyst",
+                    None,
+                    None,
+                    Some(&summary),
+                )?;
+            }
+            return Ok(existing.id);
+        }
 
-    diesel::sql_query(
-        "INSERT OR IGNORE INTO ticket_lifecycle (code, open_date, stage, source, note) \
+        diesel::sql_query(
+            "INSERT OR IGNORE INTO ticket_lifecycle (code, open_date, stage, source, note) \
          VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind::<Text, _>(code)
-    .bind::<Text, _>(open_date)
-    .bind::<Text, _>(stage)
-    .bind::<Text, _>(source)
-    .bind::<Nullable<Text>, _>(note)
-    .execute(conn)
-    .map_err(|e| format!("ticket open failed ({code} {open_date}): {e}"))?;
+        )
+        .bind::<Text, _>(code)
+        .bind::<Text, _>(open_date)
+        .bind::<Text, _>(stage)
+        .bind::<Text, _>(source)
+        .bind::<Nullable<Text>, _>(note)
+        .execute(conn)
+        .map_err(|e| format!("ticket open failed ({code} {open_date}): {e}"))?;
 
-    #[derive(QueryableByName)]
-    struct Id {
-        #[diesel(sql_type = BigInt)]
-        id: i64,
-    }
-    let ticket_id = diesel::sql_query(
-        "SELECT id FROM ticket_lifecycle WHERE code = ? AND open_date = ? LIMIT 1",
-    )
-    .bind::<Text, _>(code)
-    .bind::<Text, _>(open_date)
-    .get_result::<Id>(conn)
-    .map(|row| row.id)
-    .map_err(|e| format!("ticket id lookup failed ({code} {open_date}): {e}"))?;
-
-    // 2.2（2026-10-24）：开票即把「为什么开这张票」写进事件流（kind='thesis'）。
-    // note 里已经是板块/催化/来源的可读摘要；截断到 160 字符避免把整段 note 复制一遍。
-    if let Some(text) = note.map(str::trim).filter(|text| !text.is_empty()) {
-        let summary: String = text.chars().take(160).collect();
-        let already =
-            event_exists_same_day(conn, ticket_id, "thesis", open_date, &summary).unwrap_or(false);
-        if !already {
-            let _ = append_event(
-                conn,
-                ticket_id,
-                open_date,
-                "thesis",
-                None,
-                None,
-                Some(&summary),
-            );
+        #[derive(QueryableByName)]
+        struct Id {
+            #[diesel(sql_type = BigInt)]
+            id: i64,
         }
-    }
-    Ok(ticket_id)
+        let ticket_id = diesel::sql_query(
+            "SELECT id FROM ticket_lifecycle WHERE code = ? AND open_date = ? LIMIT 1",
+        )
+        .bind::<Text, _>(code)
+        .bind::<Text, _>(open_date)
+        .get_result::<Id>(conn)
+        .map(|row| row.id)
+        .map_err(|e| format!("ticket id lookup failed ({code} {open_date}): {e}"))?;
+
+        // 2.2（2026-10-24）：开票即把「为什么开这张票」写进事件流（kind='thesis'）。
+        // note 里已经是板块/催化/来源的可读摘要；截断到 160 字符避免把整段 note 复制一遍。
+        if let Some(text) = note.map(str::trim).filter(|text| !text.is_empty()) {
+            let summary: String = text.chars().take(160).collect();
+            let already = event_exists_same_day(conn, ticket_id, "thesis", open_date, &summary)?;
+            if !already {
+                append_event(
+                    conn,
+                    ticket_id,
+                    open_date,
+                    "thesis",
+                    None,
+                    None,
+                    Some(&summary),
+                )?;
+            }
+        }
+        Ok(ticket_id)
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// 0.17（2026-10-24）：逻辑档案最小版。
@@ -437,9 +445,17 @@ pub fn set_stage(
     ticket_id: i64,
     stage: &str,
 ) -> Result<usize, String> {
+    if !STAGES.contains(&stage) || stage == "exited" {
+        return Err(format!("invalid active ticket stage: {stage}"));
+    }
+    // 比较与更新放在同一条 SQL，避免延迟的提案回收覆盖持仓同步。
     diesel::sql_query(
-        "UPDATE ticket_lifecycle SET stage = ?, updated_at = CURRENT_TIMESTAMP \
-         WHERE id = ? AND close_date IS NULL",
+        "UPDATE ticket_lifecycle SET stage = ?1, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?2 AND close_date IS NULL AND (
+           stage = ?1 OR ?1 IN ('holding','unknown') OR
+           (stage IN ('observing','entry_proposed') AND ?1 IN ('observing','entry_proposed')) OR
+           (stage IN ('holding','adding','reducing') AND ?1 IN ('adding','reducing'))
+         )",
     )
     .bind::<Text, _>(stage)
     .bind::<BigInt, _>(ticket_id)
@@ -454,6 +470,9 @@ pub fn close_ticket(
     close_date: &str,
     stage: &str,
 ) -> Result<usize, String> {
+    if stage != "exited" {
+        return Err(format!("invalid closed ticket stage: {stage}"));
+    }
     diesel::sql_query(
         "UPDATE ticket_lifecycle SET stage = ?, close_date = ?, updated_at = CURRENT_TIMESTAMP \
          WHERE id = ? AND close_date IS NULL",
@@ -463,6 +482,34 @@ pub fn close_ticket(
     .bind::<BigInt, _>(ticket_id)
     .execute(conn)
     .map_err(|e| format!("ticket close failed (id={ticket_id}): {e}"))
+}
+
+/// 只处理读取时的那张活跃票。并发推进后丢弃过期结果，事件失败则回滚状态。
+pub(crate) fn transition_with_event(
+    conn: &mut SqliteConnection,
+    ticket: &Ticket,
+    as_of: &str,
+    next: &str,
+    kind: &str,
+    summary: &str,
+) -> Result<bool, String> {
+    conn.transaction::<_, Box<dyn std::error::Error>, _>(|conn| {
+        let active = find_active_ticket(conn, &ticket.code)?;
+        if !active.is_some_and(|t| t.id == ticket.id && t.stage == ticket.stage) {
+            return Ok(false);
+        }
+        let changed = if next == "exited" {
+            close_ticket(conn, ticket.id, as_of, next)?
+        } else {
+            set_stage(conn, ticket.id, next)?
+        };
+        if changed != 1 {
+            return Ok(false);
+        }
+        append_event(conn, ticket.id, as_of, kind, None, None, Some(summary))?;
+        Ok(true)
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// 追一条事件。`summary` 是一句话摘要，**不要存推送全文**。
@@ -1005,7 +1052,10 @@ mod tests {
         assert_eq!(state.proposal_status.as_deref(), Some("invalidated"));
         assert_eq!(state.decision_status.as_deref(), Some("open"));
         assert!(state.status_conflict, "事件与 decision 状态应暴露冲突");
-        assert_eq!(state.latest_event_kind.as_deref(), Some("entry_invalidated"));
+        assert_eq!(
+            state.latest_event_kind.as_deref(),
+            Some("entry_invalidated")
+        );
         assert_eq!(active_ticket_states(&mut conn).expect("active").len(), 1);
     }
 
@@ -1150,41 +1200,87 @@ mod tests {
     }
 
     #[test]
+    fn stale_eviction_and_failed_events_cannot_close_holdings() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        create_schema(&mut conn).unwrap();
+        let id = open_ticket(&mut conn, "A", "2026-12-10", "observing", "test", None).unwrap();
+        let old = find_active_ticket(&mut conn, "A").unwrap().unwrap();
+        set_stage(&mut conn, id, "holding").unwrap();
+        assert!(!transition_with_event(
+            &mut conn,
+            &old,
+            "2026-12-11",
+            "exited",
+            "evicted",
+            "stale"
+        )
+        .unwrap());
+        let current = find_active_ticket(&mut conn, "A").unwrap().unwrap();
+        diesel::sql_query("CREATE TRIGGER fail_event BEFORE INSERT ON ticket_event BEGIN SELECT RAISE(ABORT,'fail'); END").execute(&mut conn).unwrap();
+        assert!(transition_with_event(
+            &mut conn,
+            &current,
+            "2026-12-11",
+            "exited",
+            "exited",
+            "test"
+        )
+        .is_err());
+        assert_eq!(
+            find_active_ticket(&mut conn, "A").unwrap().unwrap().stage,
+            "holding"
+        );
+    }
+
+    #[test]
+    fn stale_proposal_cannot_reopen_a_holding_or_closed_ticket() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        create_schema(&mut conn).unwrap();
+        let id = open_ticket(&mut conn, "000005", "2026-11-13", "observing", "test", None).unwrap();
+        assert_eq!(set_stage(&mut conn, id, "holding").unwrap(), 1);
+        assert_eq!(set_stage(&mut conn, id, "observing").unwrap(), 0);
+        assert_eq!(set_stage(&mut conn, id, "entry_proposed").unwrap(), 0);
+        assert!(set_stage(&mut conn, id, "exited").is_err());
+        assert!(close_ticket(&mut conn, id, "2026-11-14", "holding").is_err());
+        assert_eq!(
+            close_ticket(&mut conn, id, "2026-11-14", "exited").unwrap(),
+            1
+        );
+        assert_eq!(set_stage(&mut conn, id, "holding").unwrap(), 0);
+        assert!(open_ticket(&mut conn, "000005", "2026-11-15", "bogus", "test", None).is_err());
+    }
+
+    #[test]
     fn consumer_state_dual_read_counts_proposal_states() {
         let mut conn = SqliteConnection::establish(":memory:").expect("in-memory sqlite");
         create_schema(&mut conn).expect("schema");
-        let open = open_ticket(
-            &mut conn,
-            "000001",
-            "2026-11-13",
-            "entry_proposed",
-            "test",
-            None,
-        )
-        .expect("open ticket");
+        #[derive(QueryableByName)]
+        struct Today {
+            #[diesel(sql_type=Text)]
+            day: String,
+        }
+        let day = diesel::sql_query("SELECT date('now') AS day")
+            .get_result::<Today>(&mut conn)
+            .unwrap()
+            .day;
+        let open = open_ticket(&mut conn, "000001", &day, "entry_proposed", "test", None)
+            .expect("open ticket");
         append_event(
             &mut conn,
             open,
-            "2026-11-13T09:25:00+08:00",
+            &format!("{day}T09:25:00+08:00"),
             "entry_proposed",
             None,
             None,
             None,
         )
         .expect("proposal event");
-        let triggered = open_ticket(
-            &mut conn,
-            "000002",
-            "2026-11-13",
-            "entry_proposed",
-            "test",
-            None,
-        )
-        .expect("triggered ticket");
+        let triggered = open_ticket(&mut conn, "000002", &day, "entry_proposed", "test", None)
+            .expect("triggered ticket");
         append_event(
             &mut conn,
             triggered,
-            "2026-11-13T10:00:00+08:00",
+            &format!("{day}T10:00:00+08:00"),
             "entry_triggered",
             None,
             None,
@@ -1192,19 +1288,12 @@ mod tests {
         )
         .expect("trigger event");
         // observing 且没有提案事件：计入 none，样本不混进 open。
-        open_ticket(&mut conn, "000003", "2026-11-13", "observing", "test", None)
+        open_ticket(&mut conn, "000003", &day, "observing", "test", None)
             .expect("observing ticket");
         // 已关闭的票不是活跃票，任何分母都不应包含它。
-        let closed = open_ticket(
-            &mut conn,
-            "000004",
-            "2026-11-13",
-            "entry_proposed",
-            "test",
-            None,
-        )
-        .expect("closed ticket");
-        close_ticket(&mut conn, closed, "2026-11-13", "exited").expect("close ticket");
+        let closed = open_ticket(&mut conn, "000004", &day, "entry_proposed", "test", None)
+            .expect("closed ticket");
+        close_ticket(&mut conn, closed, &day, "exited").expect("close ticket");
 
         let summary = consumer_state_dual_read(&mut conn, &["entry_proposed", "observing"])
             .expect("dual read");
@@ -1214,5 +1303,16 @@ mod tests {
         assert_eq!(summary.none, 1);
         assert_eq!(summary.open_codes, vec!["000001".to_string()]);
         assert_eq!(summary.stale5, 0);
+        diesel::sql_query(
+            "UPDATE ticket_lifecycle SET open_date=date('now','-6 days') WHERE code='000003'",
+        )
+        .execute(&mut conn)
+        .unwrap();
+        assert_eq!(
+            consumer_state_dual_read(&mut conn, &["observing"])
+                .unwrap()
+                .stale5,
+            1
+        );
     }
 }

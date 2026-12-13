@@ -105,19 +105,16 @@ pub fn sync_stages_from_positions(
         match ticket_lifecycle::find_active_ticket(&mut conn, code) {
             Ok(Some(ticket)) => {
                 if ticket.stage == "observing" || ticket.stage == "entry_proposed" {
-                    match ticket_lifecycle::set_stage(&mut conn, ticket.id, "holding") {
-                        Ok(_) => {
-                            let _ = ticket_lifecycle::append_event(
-                                &mut conn,
-                                ticket.id,
-                                as_of,
-                                "promoted_to_holding",
-                                None,
-                                None,
-                                Some("持仓快照出现该票"),
-                            );
-                            report.promoted.push(code.clone());
-                        }
+                    match ticket_lifecycle::transition_with_event(
+                        &mut conn,
+                        &ticket,
+                        as_of,
+                        "holding",
+                        "promoted_to_holding",
+                        "持仓快照出现该票",
+                    ) {
+                        Ok(true) => report.promoted.push(code.clone()),
+                        Ok(false) => continue,
                         Err(error) => report.errors.push(format!("{code} 推进失败: {error}")),
                     }
                 }
@@ -156,19 +153,16 @@ pub fn sync_stages_from_positions(
         if ticket.stage != "holding" {
             continue;
         }
-        match ticket_lifecycle::close_ticket(&mut conn, ticket.id, as_of, "exited") {
-            Ok(_) => {
-                let _ = ticket_lifecycle::append_event(
-                    &mut conn,
-                    ticket.id,
-                    as_of,
-                    "exited",
-                    None,
-                    None,
-                    Some("持仓快照已无该票"),
-                );
-                report.exited.push(code.clone());
-            }
+        match ticket_lifecycle::transition_with_event(
+            &mut conn,
+            &ticket,
+            as_of,
+            "exited",
+            "exited",
+            "持仓快照已无该票",
+        ) {
+            Ok(true) => report.exited.push(code.clone()),
+            Ok(false) => continue,
             Err(error) => report.errors.push(format!("{code} 退出失败: {error}")),
         }
     }

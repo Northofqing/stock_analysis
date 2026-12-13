@@ -4313,7 +4313,6 @@ CREATE INDEX IF NOT EXISTS idx_news_items_published ON news_items(published_at);
         // 导致盘中跟踪/次日决策/盈亏复盘都无法回答"这只票的完整历史".
         // 纯新增: 不改任何现有推送链路, 现有表一律不动.
         ticket_lifecycle::create_schema(&mut *conn)?;
-        decision_outcome::create_schema(&mut *conn)?;
 
         // position_adjustments (PR3-3.3)
         diesel::sql_query(
@@ -4872,11 +4871,21 @@ CREATE INDEX IF NOT EXISTS idx_news_items_published ON news_items(published_at);
         name: &str,
         basis: &str,
     ) -> Result<(), String> {
+        let mut conn = self.get_conn().map_err(|e| e.to_string())?;
+        Self::record_candidate_trigger_on(&mut conn, trigger_date, code, name, basis)
+    }
+
+    pub(crate) fn record_candidate_trigger_on(
+        conn: &mut diesel::SqliteConnection,
+        trigger_date: &str,
+        code: &str,
+        name: &str,
+        basis: &str,
+    ) -> Result<(), String> {
         validate_date_text("trigger_date", trigger_date)?;
         if code.trim().is_empty() || name.trim().is_empty() || basis.trim().is_empty() {
             return Err("candidate_trigger 行非法: code/name/basis 均不可空".to_string());
         }
-        let mut conn = self.get_conn().map_err(|e| e.to_string())?;
         diesel::sql_query(
             "INSERT OR REPLACE INTO candidate_trigger_selection \
              (trigger_date, code, name, basis, selected_at) \
@@ -4886,7 +4895,7 @@ CREATE INDEX IF NOT EXISTS idx_news_items_published ON news_items(published_at);
         .bind::<diesel::sql_types::Text, _>(code)
         .bind::<diesel::sql_types::Text, _>(name)
         .bind::<diesel::sql_types::Text, _>(basis)
-        .execute(&mut *conn)
+        .execute(conn)
         .map_err(|e| format!("候选触发选中落库失败: {e}"))?;
         Ok(())
     }

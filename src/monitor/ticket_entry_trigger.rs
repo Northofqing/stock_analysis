@@ -791,34 +791,7 @@ pub enum RecordOutcome {
     Duplicate,
 }
 
-#[derive(Debug)]
-enum RecordTxError {
-    Db(diesel::result::Error),
-    Message(String),
-}
-
-impl From<diesel::result::Error> for RecordTxError {
-    fn from(error: diesel::result::Error) -> Self {
-        Self::Db(error)
-    }
-}
-
-impl From<String> for RecordTxError {
-    fn from(error: String) -> Self {
-        Self::Message(error)
-    }
-}
-
-impl std::fmt::Display for RecordTxError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Db(error) => write!(formatter, "{error}"),
-            Self::Message(message) => formatter.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for RecordTxError {}
+type RecordTxError = Box<dyn std::error::Error>;
 
 /// 某票当日是否已经记录过入场触发。事件是唯一事实，不能拿候选表的
 /// 精确 basis 做幂等键 —— 现价每轮变化会让同一票重复追加事件。
@@ -1012,80 +985,70 @@ fn write_trigger_evidence(
     }
 }
 
-/// 生产者直连：triggered decision -> pending paper intent。
-///
-/// 只接受 `executable + qty>0 + 未过期`；`reference`/`no_price` 不生成 paper
-/// 订单。写入失败只告警，不回滚已提交的 trigger 事件（事件已落库，重试可由
-/// trigger 去重保护；缺 intent 必须显式可见）。
-fn enqueue_ticket_paper_intent(
-    conn: &mut crate::database::DbConnection,
+/// 同一写事务内确认活跃提案并写入触发、候选和可执行意图。
+fn record_trigger_on(
+    conn: &mut SqliteConnection,
     hit: &TriggerHit,
     as_of: &str,
-) -> Result<bool, String> {
-    let Some(decision_id) = hit.decision_id.as_deref() else {
-        log::info!(
-            "[ticket-paper] code={} 无 decision_id，跳过 intent",
-            hit.code
-        );
-        return Ok(false);
-    };
-    let Some(context) = ticket_decision::load_context_by_id(conn, decision_id)? else {
-        log::warn!(
-            "[ticket-paper] decision={} code={} context 不存在，跳过 intent",
-            decision_id,
-            hit.code
-        );
-        return Ok(false);
-    };
-    if context.output_kind.as_str() != "executable" {
-        log::info!(
-            "[ticket-paper] decision={} code={} output_kind={}，不生成 paper intent",
-            decision_id,
-            hit.code,
-            context.output_kind.as_str()
-        );
-        return Ok(false);
-    }
-    let Some(qty) = context.qty.filter(|qty| *qty > 0 && *qty % 100 == 0) else {
-        log::warn!(
-            "[ticket-paper] decision={} code={} qty 缺失/非法，不生成 paper intent",
-            decision_id,
-            hit.code
-        );
-        return Ok(false);
-    };
-    if let Some(valid_until) = context.valid_until.as_deref() {
-        if valid_until.get(0..10).unwrap_or(valid_until) < as_of.get(0..10).unwrap_or(as_of) {
-            log::warn!(
-                "[ticket-paper] decision={} code={} 已过期 valid_until={} as_of={}",
-                decision_id,
-                hit.code,
-                valid_until,
-                as_of
-            );
-            return Ok(false);
+) -> Result<RecordOutcome, String> {
+    conn.immediate_transaction::<_, RecordTxError, _>(|conn| {
+        if entry_triggered_exists(conn, hit.ticket_id, as_of)? {
+            return Ok(RecordOutcome::Duplicate);
         }
-    }
-    let intent = ticket_paper_intent::TicketPaperIntent {
-        decision_id: decision_id.to_owned(),
-        ticket_id: hit.ticket_id,
-        code: hit.code.clone(),
-        name: hit.name.clone(),
-        qty,
-        limit_price: hit.price,
-        valid_until: context.valid_until.clone(),
-    };
-    let inserted = ticket_paper_intent::insert_pending(conn, &intent)?;
-    if inserted {
-        log::info!(
-            "[ticket-paper] decision={} code={} qty={} limit={:.2} intent=pending",
-            decision_id,
-            hit.code,
-            qty,
-            hit.price
-        );
-    }
-    Ok(inserted)
+        let active = ticket_lifecycle::find_active_ticket(conn, &hit.code)?;
+        if !active.is_some_and(|row| row.id == hit.ticket_id && row.stage == "entry_proposed") {
+            return Err(format!("inactive ticket {}", hit.ticket_id).into());
+        }
+        let basis = hit.basis();
+        ticket_lifecycle::append_event(
+            conn,
+            hit.ticket_id,
+            as_of,
+            "entry_triggered",
+            None,
+            hit.decision_id.as_deref(),
+            Some(&basis),
+        )?;
+        DatabaseManager::record_candidate_trigger_on(conn, as_of, &hit.code, &hit.name, &basis)?;
+        if let Some(id) = hit.decision_id.as_deref() {
+            let context = ticket_decision::load_context_by_id(conn, id)?
+                .ok_or_else(|| format!("missing decision {id}"))?;
+            if context.ticket_id != hit.ticket_id
+                || context.code != hit.code
+                || context.as_of.as_str() > as_of
+                || context
+                    .valid_from
+                    .as_deref()
+                    .is_some_and(|start| start > as_of)
+                || context
+                    .valid_until
+                    .as_deref()
+                    .is_some_and(|end| end < as_of)
+                || !ticket_decision::update_proposal_status(conn, id, ProposalStatus::Triggered)?
+            {
+                return Err(format!("stale or mismatched decision {id}").into());
+            }
+            if context.output_kind == ticket_decision::OutputKind::ExecutablePrice {
+                if !ticket_decision::executable_output_allowed(&context) {
+                    return Err(format!("invalid executable decision {id}").into());
+                }
+                let intent = ticket_paper_intent::TicketPaperIntent {
+                    decision_id: id.to_owned(),
+                    ticket_id: hit.ticket_id,
+                    code: hit.code.clone(),
+                    name: hit.name.clone(),
+                    qty: context.qty.ok_or("missing qty")?,
+                    limit_price: hit.price,
+                    valid_until: context.valid_until,
+                };
+                if !ticket_paper_intent::insert_pending(conn, &intent)? {
+                    return Err(format!("intent exists before trigger {id}").into());
+                }
+            }
+        }
+        Ok(RecordOutcome::Recorded)
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// 把一次命中写进库。同日同票同动作只记一次。
@@ -1098,48 +1061,11 @@ pub fn record(
     let mut conn = db.get_conn().map_err(|error| error.to_string())?;
     match hit.action {
         HitAction::Triggered => {
-            let basis = hit.basis();
-            if entry_triggered_exists(&mut conn, hit.ticket_id, as_of)? {
-                return Ok(RecordOutcome::Duplicate);
+            let result = record_trigger_on(&mut conn, hit, as_of)?;
+            if result == RecordOutcome::Recorded {
+                write_trigger_evidence(&mut conn, as_of, hit, filings);
             }
-            conn.transaction::<(), RecordTxError, _>(|conn| {
-                ticket_lifecycle::append_event(
-                    conn,
-                    hit.ticket_id,
-                    as_of,
-                    "entry_triggered",
-                    None,
-                    hit.decision_id.as_deref(),
-                    Some(&basis),
-                )?;
-                if let Some(decision_id) = hit.decision_id.as_deref() {
-                    let changed = ticket_decision::update_proposal_status(
-                        conn,
-                        decision_id,
-                        ProposalStatus::Triggered,
-                    )?;
-                    if !changed {
-                        return Err(format!(
-                            "entry_triggered 已记账但 ticket_decision 不存在: {decision_id}"
-                        )
-                        .into());
-                    }
-                }
-                Ok(())
-            })
-            .map_err(|error| error.to_string())?;
-            // 事件提交成功后再写候选行；这样失败的事务不会留下孤儿候选。
-            db.record_candidate_trigger(as_of, &hit.code, &hit.name, &basis)?;
-            // 6.3：触发决策也留证据包（best-effort，不影响记账）。
-            write_trigger_evidence(&mut conn, as_of, hit, filings);
-            if let Err(error) = enqueue_ticket_paper_intent(&mut conn, hit, as_of) {
-                log::warn!(
-                    "[ticket-paper] code={} decision={:?} 写入 intent 失败: {error}",
-                    hit.code,
-                    hit.decision_id
-                );
-            }
-            Ok(RecordOutcome::Recorded)
+            Ok(result)
         }
         HitAction::Invalidated => {
             // 摘要不带现价：现价每轮变，带进去等于永远判不出重复。
@@ -1171,7 +1097,7 @@ pub fn record(
                     )?;
                     if !changed {
                         return Err(format!(
-                            "entry_invalidated 已记账但 ticket_decision 不存在: {decision_id}"
+                            "entry_invalidated 回滚，决策缺失或已结束: {decision_id}"
                         )
                         .into());
                     }
@@ -1388,10 +1314,9 @@ pub fn invalidate_expired(db: &DatabaseManager, as_of: &str) -> Result<ExpiryRep
                     ProposalStatus::Expired,
                 )?;
                 if !changed {
-                    return Err(format!(
-                        "entry_expired 已记账但 ticket_decision 不存在: {decision_id}"
-                    )
-                    .into());
+                    return Err(
+                        format!("entry_expired 回滚，决策缺失或已结束: {decision_id}").into(),
+                    );
                 }
             }
             if proposal_reopen_enabled() {
@@ -1721,6 +1646,105 @@ mod tests {
         .execute(&mut conn)
         .expect("supersede closes window");
         assert!(invalidated_after_latest_proposal(&mut conn, 1).unwrap());
+    }
+
+    #[test]
+    fn ticket_trigger_rolls_back_candidate_event_and_decision_when_enqueue_fails() {
+        use diesel::connection::SimpleConnection;
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        ticket_lifecycle::create_schema(&mut conn).unwrap();
+        ticket_paper_intent::create_schema(&mut conn).unwrap();
+        conn.batch_execute("CREATE TABLE candidate_trigger_selection(trigger_date TEXT,code TEXT,name TEXT,basis TEXT,selected_at TEXT,PRIMARY KEY(trigger_date,code));
+            CREATE TRIGGER fail_queue BEFORE INSERT ON ticket_paper_intent BEGIN SELECT RAISE(ABORT,'queue fault'); END;").unwrap();
+        let date = "2026-12-10";
+        let id = ticket_lifecycle::open_ticket(
+            &mut conn,
+            "002696",
+            date,
+            "entry_proposed",
+            "test",
+            None,
+        )
+        .unwrap();
+        let mut ctx =
+            DecisionContext::new(id, "002696", date, "test", "trend", EntryMode::Pullback);
+        ctx.price_low = Some(10.0);
+        ctx.price_high = Some(10.5);
+        ctx.valid_until = Some("2026-12-11".into());
+        ctx.config_hash = Some(ticket_decision::config_hash_for(&ctx));
+        ctx.qty = Some(100);
+        ctx.output_kind = ticket_decision::OutputKind::ExecutablePrice;
+        ctx.seal();
+        ticket_decision::persist_proposal_on(&mut conn, &ctx).unwrap();
+        let hit = TriggerHit {
+            ticket_id: id,
+            code: ctx.code.clone(),
+            name: "test".into(),
+            price: 10.3,
+            change_pct: 0.0,
+            prev_high: 10.2,
+            entry_low: 10.0,
+            entry_high: 10.5,
+            abandon: None,
+            regime: Regime::Trend,
+            action: HitAction::Triggered,
+            decision_id: Some(ctx.decision_id.clone()),
+            entry_mode: EntryMode::Pullback,
+            trigger_level: None,
+        };
+        assert!(record_trigger_on(&mut conn, &hit, date)
+            .unwrap_err()
+            .contains("queue fault"));
+        assert!(!entry_triggered_exists(&mut conn, id, date).unwrap());
+        assert!(ticket_decision::latest_open_proposal(&mut conn, id)
+            .unwrap()
+            .is_some());
+        #[derive(QueryableByName)]
+        struct Count {
+            #[diesel(sql_type=BigInt)]
+            n: i64,
+        }
+        assert_eq!(
+            diesel::sql_query("SELECT COUNT(*) AS n FROM candidate_trigger_selection")
+                .get_result::<Count>(&mut conn)
+                .unwrap()
+                .n,
+            0
+        );
+        conn.batch_execute("DROP TRIGGER fail_queue").unwrap();
+        assert_eq!(
+            record_trigger_on(&mut conn, &hit, date).unwrap(),
+            RecordOutcome::Recorded
+        );
+        assert_eq!(
+            record_trigger_on(&mut conn, &hit, date).unwrap(),
+            RecordOutcome::Duplicate
+        );
+        assert_eq!(
+            ticket_paper_intent::load_pending(&mut conn, date)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!ticket_decision::update_proposal_status(
+            &mut conn,
+            &ctx.decision_id,
+            ProposalStatus::Expired
+        )
+        .unwrap());
+        conn.batch_execute("CREATE TABLE paper_trades(code,direction,status,ts,plan_id);
+            INSERT INTO paper_trades VALUES ('002696','buy','Filled','2026-12-10 10:00:00','paper:epoch:pushed-stock-buy-v1:5');").unwrap();
+        let pending = ticket_paper_intent::load_pending(&mut conn, date)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(
+            !crate::decision::ticket_paper_execution::claim_for_execution(
+                &mut conn, &pending, "plan", "epoch", date
+            )
+            .unwrap()
+        );
+        assert_eq!(diesel::sql_query("SELECT COUNT(*) AS n FROM decision_outcome WHERE no_fill_reason='legacy candidate already filled'").get_result::<Count>(&mut conn).unwrap().n,1);
     }
 
     #[test]

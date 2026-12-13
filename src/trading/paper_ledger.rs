@@ -44,6 +44,7 @@ mod snapshot;
 pub use snapshot::SnapshotRevision;
 #[path = "paper_opening_inventory.rs"]
 mod opening_inventory;
+pub(crate) use opening_inventory::SaleAllocation;
 pub use opening_inventory::{
     EffectiveExitPnl, EffectiveSellablePosition, OpeningInventoryExit, OpeningInventorySample,
 };
@@ -568,6 +569,33 @@ impl<'a> PaperLedger<'a> {
             .get_conn()
             .map_err(|error| LedgerError::Database(error.to_string()))?;
         conn.transaction(|conn| require_v1_owner_on(conn, binding))
+    }
+    /// 仅供已领取的 Ticket 买单对账。包括明确的拒单，不授权发出新命令。
+    pub(crate) fn ticket_orders(
+        &self,
+        binding: &AccountBinding,
+        plans: &std::collections::HashSet<&str>,
+    ) -> Result<BTreeMap<String, OrderFact>, LedgerError> {
+        let mut conn = self
+            .db
+            .get_conn()
+            .map_err(|e| LedgerError::Database(e.to_string()))?;
+        conn.transaction(|conn| {
+            require_v1_owner_on(conn, binding)?;
+            verify_v4_read_catalog_on(conn)?;
+            load(conn, binding)?.require_available()?;
+            let mut matches = BTreeMap::new();
+            for row in events(conn, &binding.account_id)? {
+                if let Fact::Order(order) = decode(&row.payload)? {
+                    if plans.contains(order.plan_id.as_str())
+                        && matches.insert(order.plan_id.clone(), order).is_some()
+                    {
+                        return Err(LedgerError::IdentityConflict);
+                    }
+                }
+            }
+            Ok(matches)
+        })
     }
     /// Recover a committed business terminal without obtaining new market
     /// evidence. This is read-only, validates the same chain and intent as

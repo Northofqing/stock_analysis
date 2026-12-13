@@ -36,45 +36,46 @@ CREATE TABLE IF NOT EXISTS ticket_paper_intent (
 );
 CREATE INDEX IF NOT EXISTS idx_ticket_paper_intent_pending
   ON ticket_paper_intent(status, created_at);
+-- 未产生交易的拒单/过期没有 lot。与状态变更同一语句提交，批量过期也不漏记。
+CREATE TRIGGER IF NOT EXISTS ticket_paper_no_order_outcome
+AFTER UPDATE OF status ON ticket_paper_intent
+WHEN NEW.status IN ('rejected','expired') AND OLD.status != NEW.status
+BEGIN
+  INSERT INTO decision_outcome
+    (outcome_id, decision_id, source, exit_leg, filled_qty, no_fill_reason, evaluated_at, data_version)
+  VALUES (NEW.decision_id || ':paper:no_order:1', NEW.decision_id, 'paper', 1, 0,
+          NEW.reject_reason, CURRENT_TIMESTAMP, 'ticket_intent_v1');
+END;
 "#;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, QueryableByName)]
 pub struct TicketPaperIntent {
+    #[diesel(sql_type = Text)]
     pub decision_id: String,
+    #[diesel(sql_type = BigInt)]
     pub ticket_id: i64,
+    #[diesel(sql_type = Text)]
     pub code: String,
+    #[diesel(sql_type = Text)]
     pub name: String,
+    #[diesel(sql_type = BigInt)]
     pub qty: i64,
+    #[diesel(sql_type = Double)]
     pub limit_price: f64,
+    #[diesel(sql_type = Nullable<Text>)]
     pub valid_until: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct PendingTicketPaperIntent {
-    pub decision_id: String,
-    pub ticket_id: i64,
-    pub code: String,
-    pub name: String,
-    pub qty: i64,
-    pub limit_price: f64,
-    pub valid_until: Option<String>,
-}
+pub type PendingTicketPaperIntent = TicketPaperIntent;
 
-impl PendingTicketPaperIntent {
-    pub fn into_intent(self) -> TicketPaperIntent {
-        TicketPaperIntent {
-            decision_id: self.decision_id,
-            ticket_id: self.ticket_id,
-            code: self.code,
-            name: self.name,
-            qty: self.qty,
-            limit_price: self.limit_price,
-            valid_until: self.valid_until,
-        }
+impl TicketPaperIntent {
+    pub fn into_intent(self) -> Self {
+        self
     }
 }
 
 pub fn create_schema(conn: &mut SqliteConnection) -> Result<(), String> {
+    super::decision_outcome::create_schema(conn).map_err(|e| e.to_string())?;
     conn.batch_execute(DDL)
         .map_err(|error| format!("ticket_paper_intent schema: {error}"))
 }
@@ -87,6 +88,7 @@ pub fn insert_pending(
     if intent.decision_id.trim().is_empty()
         || intent.code.trim().is_empty()
         || intent.qty <= 0
+        || intent.qty > i64::from(u32::MAX)
         || intent.qty % 100 != 0
         || !intent.limit_price.is_finite()
         || intent.limit_price <= 0.0
@@ -94,9 +96,9 @@ pub fn insert_pending(
         return Err(format!("invalid ticket paper intent: {intent:?}"));
     }
     let rows = diesel::sql_query(
-        "INSERT OR IGNORE INTO ticket_paper_intent(
+        "INSERT INTO ticket_paper_intent(
             decision_id, ticket_id, code, name, side, qty, limit_price, valid_until, status
-         ) VALUES (?1, ?2, ?3, ?4, 'buy', ?5, ?6, ?7, 'pending')",
+         ) VALUES (?1, ?2, ?3, ?4, 'buy', ?5, ?6, ?7, 'pending') ON CONFLICT(decision_id) DO NOTHING",
     )
     .bind::<Text, _>(&intent.decision_id)
     .bind::<BigInt, _>(intent.ticket_id)
@@ -107,6 +109,13 @@ pub fn insert_pending(
     .bind::<Nullable<Text>, _>(intent.valid_until.as_deref())
     .execute(conn)
     .map_err(|error| format!("ticket_paper_intent insert: {error}"))?;
+    if rows == 0 {
+        let existing = diesel::sql_query("SELECT decision_id,ticket_id,code,name,qty,limit_price,valid_until FROM ticket_paper_intent WHERE decision_id=?1")
+            .bind::<Text,_>(&intent.decision_id).get_result::<TicketPaperIntent>(conn).map_err(|e|e.to_string())?;
+        if existing != *intent {
+            return Err(format!("conflicting intent for {}", intent.decision_id));
+        }
+    }
     Ok(rows > 0)
 }
 
@@ -114,24 +123,7 @@ pub fn load_pending(
     conn: &mut SqliteConnection,
     now: &str,
 ) -> Result<Vec<PendingTicketPaperIntent>, String> {
-    #[derive(QueryableByName)]
-    struct Row {
-        #[diesel(sql_type = Text)]
-        decision_id: String,
-        #[diesel(sql_type = BigInt)]
-        ticket_id: i64,
-        #[diesel(sql_type = Text)]
-        code: String,
-        #[diesel(sql_type = Text)]
-        name: String,
-        #[diesel(sql_type = BigInt)]
-        qty: i64,
-        #[diesel(sql_type = Double)]
-        limit_price: f64,
-        #[diesel(sql_type = Nullable<Text>)]
-        valid_until: Option<String>,
-    }
-    let rows: Vec<Row> = diesel::sql_query(
+    diesel::sql_query(
         "SELECT decision_id, ticket_id, code, name, qty, limit_price, valid_until
            FROM ticket_paper_intent
           WHERE status = 'pending'
@@ -140,19 +132,24 @@ pub fn load_pending(
     )
     .bind::<Text, _>(now)
     .load(conn)
-    .map_err(|error| format!("ticket_paper_intent pending: {error}"))?;
-    Ok(rows
-        .into_iter()
-        .map(|row| PendingTicketPaperIntent {
-            decision_id: row.decision_id,
-            ticket_id: row.ticket_id,
-            code: row.code,
-            name: row.name,
-            qty: row.qty,
-            limit_price: row.limit_price,
-            valid_until: row.valid_until,
-        })
-        .collect())
+    .map_err(|error| format!("ticket_paper_intent pending: {error}"))
+}
+
+#[derive(QueryableByName)]
+pub(crate) struct Submitted {
+    #[diesel(embed)]
+    pub intent: TicketPaperIntent,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub paper_plan_id: Option<String>,
+}
+
+pub(crate) fn load_submitted(conn: &mut SqliteConnection) -> Result<Vec<Submitted>, String> {
+    diesel::sql_query(
+        "SELECT decision_id,ticket_id,code,name,qty,limit_price,valid_until,paper_plan_id
+        FROM ticket_paper_intent WHERE status='submitted' ORDER BY created_at,decision_id",
+    )
+    .load(conn)
+    .map_err(|e| e.to_string())
 }
 
 pub fn expire_before(conn: &mut SqliteConnection, now: &str) -> Result<usize, String> {
@@ -172,16 +169,22 @@ pub fn mark_submitted(
     decision_id: &str,
     paper_plan_id: &str,
 ) -> Result<(), String> {
-    diesel::sql_query(
+    if paper_plan_id.trim().is_empty() {
+        return Err("missing paper plan id".into());
+    }
+    let changed = diesel::sql_query(
         "UPDATE ticket_paper_intent
             SET status = 'submitted', paper_plan_id = ?2,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-          WHERE decision_id = ?1 AND status IN ('pending','submitted')",
+          WHERE decision_id = ?1 AND status = 'pending'",
     )
     .bind::<Text, _>(decision_id)
     .bind::<Text, _>(paper_plan_id)
     .execute(conn)
     .map_err(|error| format!("ticket_paper_intent submitted: {error}"))?;
+    if changed != 1 {
+        return Err(format!("intent {decision_id} is not pending"));
+    }
     Ok(())
 }
 
@@ -199,13 +202,20 @@ pub fn mark_terminal(
     ) {
         return Err(format!("invalid ticket paper terminal status: {status}"));
     }
-    diesel::sql_query(
+    if status != STATUS_FILLED && reason.unwrap_or_default().trim().is_empty() {
+        return Err("missing no-fill reason".into());
+    }
+    if status == STATUS_FILLED && (paper_trade_id.is_none() || paper_plan_id.is_none()) {
+        return Err("missing fill evidence".into());
+    }
+    let changed = diesel::sql_query(
         "UPDATE ticket_paper_intent
             SET status = ?2, paper_plan_id = COALESCE(?3, paper_plan_id),
                 paper_trade_id = COALESCE(?4, paper_trade_id),
                 reject_reason = ?5,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-          WHERE decision_id = ?1",
+          WHERE decision_id = ?1 AND (status='pending' OR
+            (status='submitted' AND paper_plan_id=?3 AND ?2 <> 'expired'))",
     )
     .bind::<Text, _>(decision_id)
     .bind::<Text, _>(status)
@@ -214,6 +224,9 @@ pub fn mark_terminal(
     .bind::<Nullable<Text>, _>(reason)
     .execute(conn)
     .map_err(|error| format!("ticket_paper_intent terminal: {error}"))?;
+    if changed != 1 {
+        return Err(format!("intent {decision_id} terminal transition conflict"));
+    }
     Ok(())
 }
 
@@ -265,5 +278,126 @@ mod tests {
         )
         .is_ok());
         assert!(mark_terminal(&mut conn, "td-1", "nonsense", None, None, None).is_err());
+    }
+
+    #[test]
+    fn intent_has_one_payload_one_claim_and_one_terminal_state() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        create_schema(&mut conn).unwrap();
+        let mut item = intent("td-1");
+        insert_pending(&mut conn, &item).unwrap();
+        item.qty = 200;
+        assert!(insert_pending(&mut conn, &item).is_err());
+        mark_submitted(&mut conn, "td-1", "plan").unwrap();
+        assert!(mark_submitted(&mut conn, "td-1", "plan").is_err());
+        assert!(mark_terminal(
+            &mut conn,
+            "td-1",
+            STATUS_REJECTED,
+            None,
+            None,
+            Some("late quote")
+        )
+        .is_err());
+        assert!(mark_terminal(
+            &mut conn,
+            "td-1",
+            STATUS_FILLED,
+            Some("other"),
+            Some(7),
+            None
+        )
+        .is_err());
+        mark_terminal(
+            &mut conn,
+            "td-1",
+            STATUS_FILLED,
+            Some("plan"),
+            Some(7),
+            None,
+        )
+        .unwrap();
+        assert!(mark_terminal(
+            &mut conn,
+            "td-1",
+            STATUS_REJECTED,
+            Some("plan"),
+            None,
+            Some("late")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn competing_workers_only_one_claims_the_same_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("TEST_CODE_ticket_claim.db");
+        let path = file.to_str().unwrap();
+        let mut conn = SqliteConnection::establish(path).unwrap();
+        create_schema(&mut conn).unwrap();
+        insert_pending(&mut conn, &intent("race")).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let claim = |plan: &str| {
+            let mut worker = SqliteConnection::establish(path).unwrap();
+            worker.batch_execute("PRAGMA busy_timeout=5000").unwrap();
+            barrier.wait();
+            mark_submitted(&mut worker, "race", plan)
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| claim("plan-a"));
+            let second = scope.spawn(|| claim("plan-b"));
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let (winner, error) = match (first, second) {
+            (Ok(()), Err(e)) => ("plan-a", e),
+            (Err(e), Ok(())) => ("plan-b", e),
+            other => panic!("expected a single claim: {other:?}"),
+        };
+        assert!(error.contains("not pending"), "{error}");
+        assert_eq!(
+            load_submitted(&mut conn).unwrap()[0]
+                .paper_plan_id
+                .as_deref(),
+            Some(winner)
+        );
+    }
+
+    #[test]
+    fn no_order_outcomes_are_atomic_and_have_no_fake_lot() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        create_schema(&mut conn).unwrap();
+        super::super::decision_outcome::create_schema(&mut conn).unwrap();
+        for id in ["reject", "expire"] {
+            insert_pending(&mut conn, &intent(id)).unwrap();
+        }
+        conn.batch_execute("CREATE TRIGGER fail BEFORE INSERT ON decision_outcome BEGIN SELECT RAISE(ABORT,'fault'); END;").unwrap();
+        assert!(mark_terminal(
+            &mut conn,
+            "reject",
+            STATUS_REJECTED,
+            None,
+            None,
+            Some("stale")
+        )
+        .is_err());
+        assert!(expire_before(&mut conn, "2027-01-01").is_err());
+        assert_eq!(load_pending(&mut conn, "2026-12-01").unwrap().len(), 2);
+        conn.batch_execute("DROP TRIGGER fail").unwrap();
+        mark_terminal(
+            &mut conn,
+            "reject",
+            STATUS_REJECTED,
+            None,
+            None,
+            Some("stale"),
+        )
+        .unwrap();
+        assert_eq!(expire_before(&mut conn, "2027-01-01").unwrap(), 1);
+        #[derive(QueryableByName)]
+        struct Count {
+            #[diesel(sql_type=BigInt)]
+            n: i64,
+        }
+        assert_eq!(diesel::sql_query("SELECT COUNT(*) AS n FROM decision_outcome WHERE lot_ref IS NULL AND source='paper' AND filled_qty=0 AND no_fill_reason IN ('stale','valid_until elapsed')").get_result::<Count>(&mut conn).unwrap().n,2);
     }
 }

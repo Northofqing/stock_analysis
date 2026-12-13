@@ -3012,6 +3012,116 @@ fn paper_ledger_seed_is_once_and_ignores_later_account_snapshots() {
 }
 
 #[test]
+fn ticket_recovery_and_fifo_exits_use_verified_trade_facts() {
+    use crate::database::ticket_paper_intent as queue;
+    use crate::decision::ticket_paper_execution::{reconcile_submitted, TicketPaperReport};
+    use crate::trading::paper_sell::persist_sell_exit_outcome;
+    use std::sync::atomic::AtomicI64;
+    let dir = tempfile::tempdir().unwrap();
+    let db =
+        DatabaseManager::open_isolated_for_test(dir.path().join("TEST_CODE_ticket.db")).unwrap();
+    declare_test_catalog_v2(&db);
+    let now = AtomicI64::new(instant().timestamp());
+    let clock = || Utc.timestamp_opt(now.load(Ordering::SeqCst), 0).unwrap();
+    let ledger = PaperLedger::open(&db, &clock);
+    let seed = manifest();
+    let binding = seed.binding().unwrap();
+    ledger.apply(PaperCommand::Seed(seed)).unwrap();
+    let mut conn = db.get_conn().unwrap();
+    for (id, qty) in [("a", 200), ("b", 100), ("rejected", 2000), ("unknown", 100)] {
+        let mut cmd = order(&ledger, &binding, id, Direction::Buy, 10.0, clock());
+        cmd.signal.plan_id = format!("paper:{}:ticket-buy-v1:{id}", binding.epoch_id);
+        cmd.signal.quantity = qty;
+        cmd.signal.virtual_reason = "ticket_decision".into();
+        cmd.price_intent = PriceIntent::SignalQuoteMarketV1;
+        queue::insert_pending(
+            &mut conn,
+            &queue::TicketPaperIntent {
+                decision_id: id.into(),
+                ticket_id: 1,
+                code: cmd.signal.code.clone(),
+                name: "test".into(),
+                qty: i64::from(qty),
+                limit_price: 10.0,
+                valid_until: None,
+            },
+        )
+        .unwrap();
+        queue::mark_submitted(&mut conn, id, &cmd.signal.plan_id).unwrap();
+        if id != "unknown" {
+            let result = ledger.apply(PaperCommand::Execute(cmd)).unwrap();
+            assert_eq!(
+                result.status,
+                if id == "rejected" {
+                    LedgerStatus::Rejected
+                } else {
+                    LedgerStatus::Filled
+                }
+            );
+        }
+    }
+    let before = ledger.read(&binding).unwrap().version;
+    conn.batch_execute(
+        "CREATE TRIGGER fail_outcome BEFORE INSERT ON decision_outcome WHEN NEW.decision_id='a'
+        BEGIN SELECT RAISE(ABORT,'write fault'); END;",
+    )
+    .unwrap();
+    let mut report = TicketPaperReport::default();
+    reconcile_submitted(&db, &binding, &mut report).unwrap();
+    assert_eq!((report.filled, report.rejected, report.errors), (1, 1, 2));
+    #[derive(QueryableByName)]
+    struct Count {
+        #[diesel(sql_type=BigInt)]
+        n: i64,
+    }
+    let count = |sql: &str| {
+        diesel::sql_query(sql)
+            .get_result::<Count>(&mut db.get_conn().unwrap())
+            .unwrap()
+            .n
+    };
+    assert_eq!(
+        count("SELECT COUNT(*) AS n FROM paper_trade_decision WHERE decision_id='a'"),
+        0
+    );
+    conn.batch_execute("DROP TRIGGER fail_outcome").unwrap();
+    let mut report = TicketPaperReport::default();
+    reconcile_submitted(&db, &binding, &mut report).unwrap();
+    assert_eq!((report.filled, report.errors), (1, 1));
+    assert_eq!(
+        queue::load_submitted(&mut conn).unwrap()[0]
+            .intent
+            .decision_id,
+        "unknown"
+    );
+    assert_eq!(count("SELECT COUNT(*) AS n FROM decision_outcome WHERE filled_qty=0 AND no_fill_reason IS NOT NULL"),1);
+    assert_eq!(ledger.read(&binding).unwrap().version, before);
+
+    now.store(instant().timestamp() + 5 * 3600, Ordering::SeqCst);
+    mark_close(&ledger, &binding, "close", 10.0, clock());
+    now.store(instant().timestamp() + 86400, Ordering::SeqCst);
+    for (id, qty) in [("partial", 100), ("mixed", 200)] {
+        let mut cmd = order(&ledger, &binding, id, Direction::Sell, 11.0, clock());
+        cmd.signal.quantity = qty;
+        let plan = cmd.signal.plan_id.clone();
+        assert_eq!(
+            ledger.apply(PaperCommand::Execute(cmd)).unwrap().status,
+            LedgerStatus::Filled
+        );
+        for _ in 0..2 {
+            persist_sell_exit_outcome(&mut conn, &binding, &plan, "test", day(clock())).unwrap();
+        }
+    }
+    assert_eq!(count("SELECT COUNT(*) AS n FROM decision_outcome WHERE exit_leg>=2 AND filled_qty=100 AND exit_price=11 AND fees>0"),3);
+    assert_eq!(count("SELECT SUM(filled_qty) AS n FROM decision_outcome WHERE decision_id='a' AND exit_leg>=2"),200);
+    assert_eq!(
+        count("SELECT MAX(exit_leg) AS n FROM decision_outcome WHERE decision_id='a'"),
+        3
+    );
+    assert_eq!(count("SELECT SUM(filled_qty) AS n FROM decision_outcome WHERE decision_id='b' AND exit_leg>=2"),100);
+}
+
+#[test]
 fn paper_ledger_two_buys_partial_sell_and_next_day_mark() {
     use std::sync::atomic::{AtomicI64, Ordering};
     let dir = tempfile::tempdir().unwrap();
@@ -3724,6 +3834,13 @@ fn paper_ledger_integrity_cancel_and_lock_delay_do_not_authorize_stale_order() {
         matches!(result, Err(LedgerError::BusyRetryable)),
         "{result:?}"
     );
+    // 5 秒是告警线，超过 300 秒才拒绝。模拟锁前有效、等待 6 秒后失效的报价。
+    let mut intent = intent;
+    let observed = instant() - chrono::Duration::seconds(295);
+    intent.signal.quote_observed_at = observed;
+    for mark in &mut intent.marks {
+        mark.observed_at = observed;
+    }
     let after_wait = || instant() + chrono::Duration::seconds(6);
     assert!(matches!(
         PaperLedger::open(&db, &after_wait).apply(PaperCommand::Execute(intent)),

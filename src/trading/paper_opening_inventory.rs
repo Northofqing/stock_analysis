@@ -92,6 +92,17 @@ fn portion(amount: Money, part: u32, total: u32) -> Result<Money, LedgerError> {
             .map_err(|_| LedgerError::Overflow)?,
     ))
 }
+pub(crate) struct SaleAllocation {
+    pub buy_id: i64,
+    pub qty: u32,
+    pub basis: Money,
+    pub price: Money,
+    pub fees: Money,
+    pub acquired_on: NaiveDate,
+    pub sold_at: String,
+    pub sold_on: NaiveDate,
+}
+
 impl VerifiedEffectiveFillSet {
     pub fn opening_inventory_sample(&self) -> Result<OpeningInventorySample, LedgerError> {
         self.require_economic_price_authority()?;
@@ -102,6 +113,24 @@ impl VerifiedEffectiveFillSet {
     // this sample must not escape as qualified account or settlement amounts.
     pub(crate) fn opening_inventory_sample_for_diagnostics(
         &self,
+    ) -> Result<OpeningInventorySample, LedgerError> {
+        self.replay_inventory(None)
+    }
+
+    /// 从同一次有效成交 FIFO 回放取得指定卖单实际消耗的非期初批次。
+    pub(crate) fn sale_allocations(
+        &self,
+        sale_id: i64,
+    ) -> Result<Vec<SaleAllocation>, LedgerError> {
+        self.require_economic_price_authority()?;
+        let mut allocations = Vec::new();
+        self.replay_inventory(Some((sale_id, &mut allocations)))?;
+        Ok(allocations)
+    }
+
+    fn replay_inventory(
+        &self,
+        mut sale: Option<(i64, &mut Vec<SaleAllocation>)>,
     ) -> Result<OpeningInventorySample, LedgerError> {
         let mut lots = self
             .seed_lots
@@ -164,6 +193,32 @@ impl VerifiedEffectiveFillSet {
                             opening_basis = opening_basis.add(consumed_basis)?;
                             opening_buy_fee = opening_buy_fee.add(allocated)?;
                             seed_lot_ids.push(lot.lot_id.clone());
+                        }
+                        if let Some((_, ref mut allocations)) = sale
+                            .as_mut()
+                            .filter(|(id, _)| *id == row.id && !*is_opening)
+                        {
+                            let buy_id = lot
+                                .lot_id
+                                .strip_prefix("effective:")
+                                .and_then(|id| id.parse().ok())
+                                .ok_or_else(|| {
+                                    LedgerError::IntegrityFailure("missing buy lot identity".into())
+                                })?;
+                            // 累计比例取差，保证各腿卖出费用之和等于整单（含尾差）。
+                            let consumed = quantity - left;
+                            let sell_fee = portion(row_fee, consumed + taken, quantity)?
+                                .sub(portion(row_fee, consumed, quantity)?)?;
+                            allocations.push(SaleAllocation {
+                                buy_id,
+                                qty: taken,
+                                basis: lot.basis_price,
+                                price,
+                                fees: allocated.add(sell_fee)?,
+                                acquired_on: lot.acquired_on,
+                                sold_at: row.occurred_at.clone(),
+                                sold_on: at,
+                            });
                         }
                         lot.buy_fee_remaining = lot.buy_fee_remaining.sub(allocated)?;
                         lot.quantity -= taken;

@@ -13,9 +13,7 @@
 //! 8 Source trait 推迟到 v16.4; Commit 3 直接用 v16.2 现有函数调
 //! (按 plan review 修复: signal_sources 改 None, 4 步过滤用 v16.2 6 函数直接调)
 
-use crate::database::decision_outcome;
 use crate::database::DatabaseManager;
-use crate::monitor::ticket_decision;
 use crate::monitor::{buy_zone, position_sizing, weekly_budget};
 use crate::strategy::v16_4::{
     AuctionAnomalyStrategy, BreakoutStrategy, LLMSelectStrategy, MainNetInflowStrategy,
@@ -127,97 +125,42 @@ pub fn drain_buy_notices() -> Vec<PaperBuyNotice> {
     )
 }
 
-/// Phase 1：paper 成交后补 decision_id + decision_outcome 买入腿。
-/// 没有唯一 triggered decision 时保持 NULL，只记日志，不影响 paper 本身。
-fn persist_decision_link(
+/// 旧推送独立计算仓位。有效期内已触发的可执行决策归 Ticket，拒单后也不绕路重买。
+fn ticket_owns_buy(
     conn: &mut diesel::SqliteConnection,
-    plan_id: &str,
     code: &str,
-    quantity: u32,
-    result: &paper_trade::PaperResult,
-    business_date: &str,
-) {
-    let actual_plan_id = match ticket_decision::resolve_paper_trade_plan_id(conn, plan_id) {
-        Ok(Some(plan_id)) => plan_id,
-        Ok(None) => {
-            log::warn!(
-                "[decision_link] plan={plan_id} code={code} 找不到唯一 paper_trades.plan_id，跳过回链"
-            );
-            return;
-        }
-        Err(error) => {
-            log::warn!(
-                "[decision_link] plan={plan_id} code={code} 解析 paper_trades 失败: {error}"
-            );
-            return;
-        }
-    };
-    match ticket_decision::link_paper_trade_decision(conn, &actual_plan_id, code, business_date) {
-        Ok(Some(decision_id)) => {
-            let (filled_qty, avg_entry) = if result.status == paper_trade::PaperTradeStatus::Filled
-            {
-                (i64::from(quantity), result.fill_price)
-            } else {
-                (0, None)
-            };
-            let no_fill_reason = if filled_qty > 0 {
-                None
-            } else {
-                Some(
-                    result
-                        .not_fill_reason
-                        .clone()
-                        .unwrap_or_else(|| "not_filled".to_owned()),
-                )
-            };
-            let costs = decision_outcome::PaperCosts {
-                fees: None,
-                observed_fill_price: avg_entry,
-                modeled_slippage: None,
-                cost_model_version: avg_entry.map(|_| "paper_trade_evaluate_v1"),
-            };
-            if let Err(error) = decision_outcome::record_paper_entry_with_costs(
-                conn,
-                &decision_id,
-                &actual_plan_id,
-                filled_qty,
-                avg_entry,
-                no_fill_reason.as_deref(),
-                Some(&costs),
-            ) {
-                log::warn!(
-                    "[decision_outcome] plan={actual_plan_id} decision={decision_id} 写入失败: {error}"
-                );
-            }
-        }
-        Ok(None) => {
-            log::info!(
-                "[decision_link] plan={actual_plan_id} code={code} {business_date} 无唯一 triggered decision，decision_id 保持 NULL"
-            );
-        }
-        Err(error) => {
-            log::warn!("[decision_link] plan={actual_plan_id} code={code} 回链失败: {error}");
-        }
+    date: &str,
+) -> Result<bool, String> {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type=diesel::sql_types::BigInt)]
+        owned: i64,
     }
+    diesel::sql_query(
+        "SELECT EXISTS(
+        SELECT 1 FROM ticket_decision WHERE code=?1 AND proposal_status='triggered'
+        AND output_kind='executable' AND as_of<=?2 AND valid_until>=?2
+        UNION ALL
+        SELECT 1 FROM ticket_paper_intent WHERE code=?1 AND
+          (status='submitted' OR (status='pending' AND (valid_until IS NULL OR valid_until>=?2)))
+    ) AS owned",
+    )
+    .bind::<diesel::sql_types::Text, _>(code)
+    .bind::<diesel::sql_types::Text, _>(date)
+    .get_result::<Row>(conn)
+    .map(|r| r.owned != 0)
+    .map_err(|e| e.to_string())
 }
 
-/// Paper 买入数量：优先使用唯一 triggered decision 的 qty；没有决策时按
-/// `position_sizing::plan_shares` 同一风险预算规则现算，拿不到买点/总资产/一手
-/// 就拒绝本次买入，绝不回退固定 100 股。
 fn paper_quantity_for_decision(
     conn: &mut diesel::SqliteConnection,
     code: &str,
     business_date: &str,
     quote_price: f64,
 ) -> Result<u32, String> {
-    if let Ok(Some(decision_id)) =
-        ticket_decision::resolve_triggered_decision_id(conn, code, business_date)
-    {
-        if let Ok(Some(qty)) = ticket_decision::decision_qty(conn, &decision_id) {
-            return u32::try_from(qty).map_err(|_| format!("{code} 决策 qty 超出 u32"));
-        }
+    if ticket_owns_buy(conn, code, business_date)? {
+        return Err(format!("{code} 已由 ticket 决策接管"));
     }
-
     let zone = buy_zone::compute(conn, code, business_date)?
         .ok_or_else(|| format!("{code} 缺少日线买点，无法按风险预算计算 qty"))?;
     let advice = position_sizing::advise(code, &zone);
@@ -326,14 +269,6 @@ impl IntradayMonitor {
             return Ok(0);
         }
         let binding = paper_ledger_runtime::active_binding()?;
-        let emitted = self.tick_with_executor(risk_context, &binding, |signal, quote| {
-            paper_ledger_runtime::execute(
-                &binding,
-                signal,
-                quote,
-                &std::sync::atomic::AtomicBool::new(false),
-            )
-        })?;
         let report = crate::decision::ticket_paper_execution::execute_pending_ticket_intents(
             &binding,
             risk_context,
@@ -350,6 +285,14 @@ impl IntradayMonitor {
                 report.errors
             );
         }
+        let emitted = self.tick_with_executor(risk_context, &binding, |signal, quote| {
+            paper_ledger_runtime::execute(
+                &binding,
+                signal,
+                quote,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+        })?;
         Ok(emitted + report.filled)
     }
 
@@ -466,19 +409,6 @@ impl IntradayMonitor {
                 };
                 match execute(&paper_signal, &execution_quote) {
                     Ok(outcome) => {
-                        let decision_plan_id = outcome
-                            .terminal_receipt
-                            .as_ref()
-                            .map(|receipt| receipt.plan_id.as_str())
-                            .unwrap_or(&paper_signal.plan_id);
-                        persist_decision_link(
-                            &mut conn,
-                            decision_plan_id,
-                            &cand.code,
-                            paper_signal.quantity,
-                            &outcome.result,
-                            &now.format("%Y-%m-%d").to_string(),
-                        );
                         // 4. 标记 consumed (review fix Issue #4: 参数化绑定)
                         let strategy_outcome = signal.source;
                         diesel::sql_query(
@@ -795,19 +725,6 @@ where
         };
         match execute(&paper_signal, &execution_quote) {
             Ok(outcome) => {
-                let decision_plan_id = outcome
-                    .terminal_receipt
-                    .as_ref()
-                    .map(|receipt| receipt.plan_id.as_str())
-                    .unwrap_or(&paper_signal.plan_id);
-                persist_decision_link(
-                    &mut conn,
-                    decision_plan_id,
-                    &cand.code,
-                    paper_signal.quantity,
-                    &outcome.result,
-                    &now.format("%Y-%m-%d").to_string(),
-                );
                 // review fix Issue #4: 参数化绑定
                 diesel::sql_query(
                     "UPDATE pushed_stocks SET consumed_at = ?, consumed_by = 'evening_review', outcome = 'Momentum' \
@@ -1062,6 +979,22 @@ mod tests {
             .execute(&mut conn)
             .expect("seed sizing daily history");
         }
+    }
+
+    #[test]
+    fn ticket_lane_keeps_reference_independent_and_blocks_unresolved_orders() {
+        use diesel::connection::SimpleConnection;
+        let mut conn = diesel::SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute("CREATE TABLE ticket_decision(code,proposal_status,output_kind,as_of,valid_until);
+            INSERT INTO ticket_decision VALUES ('A','triggered','reference','2026-12-01','2026-12-11'),
+            ('B','triggered','executable','2026-12-01','2026-12-11');").unwrap();
+        crate::database::ticket_paper_intent::create_schema(&mut conn).unwrap();
+        assert!(!ticket_owns_buy(&mut conn, "A", "2026-12-11").unwrap());
+        assert!(ticket_owns_buy(&mut conn, "B", "2026-12-11").unwrap());
+        assert!(!ticket_owns_buy(&mut conn, "B", "2026-12-12").unwrap());
+        conn.batch_execute("INSERT INTO ticket_paper_intent(decision_id,ticket_id,code,name,side,qty,limit_price,status)
+            VALUES ('td-1',1,'B','test','buy',100,10,'submitted')").unwrap();
+        assert!(ticket_owns_buy(&mut conn, "B", "2026-12-12").unwrap());
     }
 
     #[test]

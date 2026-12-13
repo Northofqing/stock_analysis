@@ -1,18 +1,16 @@
 //! Ticket decision -> PaperLedger 的直连执行器（Phase 1）。
 //!
-//! 与旧的 `pushed_stocks` 路径并行：本模块只消费 `ticket_paper_intent`，
+//! 与旧推送分开：本模块只消费 `ticket_paper_intent`，
 //! 用 decision_id 派生 plan_id，成交后直接写 `paper_trade_decision` 和
 //! `decision_outcome(exit_leg=1)`，不再按 code+date 事后猜。
 
-use crate::database::{decision_outcome, ticket_paper_intent, DatabaseManager};
-use crate::trading::paper_ledger::AccountBinding;
+use crate::database::{decision_outcome, ticket_paper_intent as queue, DatabaseManager};
+use crate::trading::paper_ledger::{AccountBinding, LedgerStatus, Money, OrderFact, PaperLedger};
 use crate::trading::paper_ledger_runtime;
-use crate::trading::paper_trade::{
-    self, Direction, PaperOutcome, PaperRiskContext, PaperSignal, PaperTradeStatus,
-};
-use chrono::{DateTime, Local};
+use crate::trading::paper_trade::{Direction, PaperRiskContext, PaperSignal};
+use chrono::{DateTime, Local, Utc};
 use diesel::prelude::*;
-use diesel::sql_types::{BigInt, Nullable, Text};
+use diesel::sql_types::{BigInt, Text};
 use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -35,62 +33,72 @@ pub fn execute_pending_ticket_intents(
     let db = DatabaseManager::get();
     let mut conn = db.get_conn().map_err(|error| error.to_string())?;
     let today = now.format("%Y-%m-%d").to_string();
-    let expired = ticket_paper_intent::expire_before(&mut conn, &today)?;
-    let pending = ticket_paper_intent::load_pending(&mut conn, &today)?;
+    let expired = queue::expire_before(&mut conn, &today)?;
+    let pending = queue::load_pending(&mut conn, &today)?;
     let mut report = TicketPaperReport {
         seen: pending.len(),
         expired,
         ..Default::default()
     };
     drop(conn);
-
     for intent in pending {
-        let quote = match crate::broker::execution_quote(&intent.code) {
-            Ok(quote) => quote,
-            Err(error) => {
-                report.rejected += 1;
-                mark_rejected(&intent.decision_id, &format!("quote unavailable: {error}"));
+        let decision_id = &intent.decision_id;
+        let quote = crate::broker::execution_quote(&intent.code);
+        let quote = match quote {
+            Ok(quote) if quote.price <= intent.limit_price + f64::EPSILON => quote,
+            other => {
+                let reason = match other {
+                    Err(error) => format!("quote unavailable: {error}"),
+                    Ok(q) => format!("price {:.4} above limit {:.4}", q.price, intent.limit_price),
+                };
+                let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+                match queue::mark_terminal(
+                    &mut conn,
+                    decision_id,
+                    queue::STATUS_REJECTED,
+                    None,
+                    None,
+                    Some(&reason),
+                ) {
+                    Ok(()) => report.rejected += 1,
+                    Err(error) => {
+                        report.errors += 1;
+                        log::warn!("[ticket-paper] decision={decision_id} reject: {error}");
+                    }
+                }
                 continue;
             }
         };
-        let plan_id = format!("ticket-buy-v1:{}", intent.decision_id);
+        let plan_id = format!("ticket-buy-v1:{decision_id}");
+        let qualified = format!("paper:{}:{plan_id}", binding.epoch_id);
+        let quantity =
+            u32::try_from(intent.qty).map_err(|_| format!("invalid qty {decision_id}"))?;
         {
-            let mut conn = db.get_conn().map_err(|error| error.to_string())?;
-            if let Err(error) =
-                ticket_paper_intent::mark_submitted(&mut conn, &intent.decision_id, &plan_id)
-            {
-                report.errors += 1;
-                log::warn!(
-                    "[ticket-paper] decision={} mark submitted failed: {error}",
-                    intent.decision_id
-                );
-                continue;
+            let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+            match claim_for_execution(&mut conn, &intent, &qualified, &binding.epoch_id, &today) {
+                Ok(true) => {}
+                Ok(false) => {
+                    report.rejected += 1;
+                    continue;
+                }
+                Err(error) => {
+                    report.errors += 1;
+                    log::warn!("[ticket-paper] claim {decision_id}: {error}");
+                    continue;
+                }
             }
         }
-
-        if quote.price > intent.limit_price + f64::EPSILON {
-            report.rejected += 1;
-            mark_rejected(
-                &intent.decision_id,
-                &format!(
-                    "price {:.4} above limit {:.4}",
-                    quote.price, intent.limit_price
-                ),
-            );
-            continue;
-        }
-
         let (is_limit_up, is_limit_down) = (
             quote.price >= quote.limit_up_price,
             quote.price <= quote.limit_down_price,
         );
         let signal = PaperSignal {
-            plan_id: plan_id.clone(),
+            plan_id,
             code: intent.code.clone(),
             name: intent.name.clone(),
             direction: Direction::Buy,
             price: intent.limit_price,
-            quantity: u32::try_from(intent.qty).unwrap_or(0),
+            quantity,
             virtual_reason: "ticket_decision".to_owned(),
             is_limit_up,
             is_limit_down,
@@ -102,158 +110,175 @@ pub fn execute_pending_ticket_intents(
             risk_context,
         };
 
-        let outcome = match paper_ledger_runtime::execute(
-            binding,
-            &signal,
-            &quote,
-            &AtomicBool::new(false),
-        ) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                report.rejected += 1;
-                mark_rejected(
-                    &intent.decision_id,
-                    &format!("paper execute failed: {error}"),
-                );
-                continue;
-            }
-        };
-        let actual_plan_id = outcome
-            .terminal_receipt
-            .as_ref()
-            .map(|receipt| receipt.plan_id.clone())
-            .unwrap_or_else(|| format!("paper:{}:{plan_id}", binding.epoch_id));
-
-        if let Err(error) = persist_result(&db, &intent.decision_id, &actual_plan_id, &outcome) {
-            report.errors += 1;
-            log::warn!(
-                "[ticket-paper] decision={} plan={actual_plan_id} persist result failed: {error}",
-                intent.decision_id
-            );
-            mark_rejected(
-                &intent.decision_id,
-                &format!("persist result failed: {error}"),
-            );
-            continue;
-        }
-
-        match outcome.result.status {
-            PaperTradeStatus::Filled => report.filled += 1,
-            PaperTradeStatus::NotFilled | PaperTradeStatus::Invalidated => report.not_filled += 1,
-            PaperTradeStatus::SignalTriggered => report.errors += 1,
+        // Err 既可能是风控拒单，也可能发生在提交后。只按已验证账本事实收口。
+        if let Err(error) =
+            paper_ledger_runtime::execute(binding, &signal, &quote, &AtomicBool::new(false))
+        {
+            log::warn!("[ticket-paper] decision={decision_id} checking receipt after: {error}");
         }
     }
+    reconcile_submitted(db, binding, &mut report)?;
     Ok(report)
 }
 
-fn mark_rejected(decision_id: &str, reason: &str) {
-    if let Some(db) = DatabaseManager::try_get() {
-        if let Ok(mut conn) = db.get_conn() {
-            if let Err(error) = ticket_paper_intent::mark_terminal(
-                &mut conn,
-                decision_id,
-                ticket_paper_intent::STATUS_REJECTED,
+/// 报价期间可能已关票，或旧推送先成交。领取前用同一写事务确认归属。
+pub(crate) fn claim_for_execution(
+    conn: &mut SqliteConnection,
+    intent: &queue::TicketPaperIntent,
+    plan: &str,
+    epoch: &str,
+    today: &str,
+) -> Result<bool, String> {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type=BigInt)]
+        active: i64,
+        #[diesel(sql_type=BigInt)]
+        legacy: i64,
+    }
+    conn.immediate_transaction::<_, Box<dyn std::error::Error>, _>(|conn| {
+        let row = diesel::sql_query(
+            "SELECT EXISTS(
+                SELECT 1 FROM ticket_decision d JOIN ticket_lifecycle t ON t.id=d.ticket_id
+                JOIN ticket_event e ON e.ticket_id=t.id AND e.occurrence_identity=d.decision_id
+                WHERE d.decision_id=?1 AND d.ticket_id=?2 AND d.code=?3 AND t.code=d.code
+                  AND t.close_date IS NULL AND t.stage='entry_proposed'
+                  AND e.event_kind='entry_triggered' AND d.proposal_status='triggered'
+                  AND d.output_kind='executable' AND d.qty=?4 AND d.as_of<=?5 AND d.valid_until>=?5
+            ) AS active, EXISTS(
+                SELECT 1 FROM paper_trades WHERE code=?3 AND direction='buy' AND status='Filled'
+                AND substr(ts,1,10)=?5 AND instr(plan_id,?6)=1
+            ) AS legacy",
+        )
+        .bind::<Text, _>(&intent.decision_id)
+        .bind::<BigInt, _>(intent.ticket_id)
+        .bind::<Text, _>(&intent.code)
+        .bind::<BigInt, _>(intent.qty)
+        .bind::<Text, _>(today)
+        .bind::<Text, _>(format!("paper:{epoch}:pushed-stock-buy-v1:"))
+        .get_result::<Row>(conn)?;
+        if row.active == 0 || row.legacy != 0 {
+            let reason = if row.active == 0 {
+                "ticket no longer executable"
+            } else {
+                "legacy candidate already filled"
+            };
+            queue::mark_terminal(
+                conn,
+                &intent.decision_id,
+                queue::STATUS_REJECTED,
                 None,
                 None,
                 Some(reason),
-            ) {
-                log::warn!("[ticket-paper] decision={decision_id} mark rejected failed: {error}");
-            }
+            )?;
+            return Ok(false);
+        }
+        queue::mark_submitted(conn, &intent.decision_id, plan)?;
+        Ok(true)
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// 只查原账户 epoch 的完整 plan。无回执的 submitted 保留待核对，不重发、不伪造拒单。
+pub(crate) fn reconcile_submitted(
+    db: &DatabaseManager,
+    binding: &AccountBinding,
+    report: &mut TicketPaperReport,
+) -> Result<(), String> {
+    let submitted = {
+        let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+        queue::load_submitted(&mut conn)?
+    };
+    if submitted.is_empty() {
+        return Ok(());
+    }
+    let plans = submitted
+        .iter()
+        .filter_map(|row| row.paper_plan_id.as_deref())
+        .collect();
+    let orders = PaperLedger::open(db, &Utc::now)
+        .ticket_orders(binding, &plans)
+        .map_err(|e| e.to_string())?;
+    let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+    for row in submitted {
+        let intent = row.intent;
+        let id = &intent.decision_id;
+        let plan = format!("paper:{}:ticket-buy-v1:{id}", binding.epoch_id);
+        let Some(order) = orders
+            .get(&plan)
+            .filter(|_| row.paper_plan_id.as_deref() == Some(&plan))
+        else {
+            report.errors += 1;
+            log::warn!("[ticket-paper] decision={id} submitted 无匹配账本回执，保留待核对");
+            continue;
+        };
+        if let Err(error) = persist_result(&mut conn, &intent, order) {
+            report.errors += 1;
+            log::warn!("[ticket-paper] decision={id} 保留待对账: {error}");
+            continue;
+        }
+        match order.status {
+            LedgerStatus::Filled => report.filled += 1,
+            LedgerStatus::Rejected => report.rejected += 1,
+            _ => report.not_filled += 1,
         }
     }
+    Ok(())
 }
 
 fn persist_result(
-    db: &DatabaseManager,
-    decision_id: &str,
-    plan_id: &str,
-    outcome: &PaperOutcome,
+    conn: &mut SqliteConnection,
+    intent: &queue::TicketPaperIntent,
+    order: &OrderFact,
 ) -> Result<(), String> {
-    let mut conn = db.get_conn().map_err(|error| error.to_string())?;
-    // The side table is the only allowed decision link; paper_trades is frozen.
-    diesel::sql_query(
-        "INSERT OR IGNORE INTO paper_trade_decision(plan_id, decision_id) VALUES (?1, ?2)",
-    )
-    .bind::<Text, _>(plan_id)
-    .bind::<Text, _>(decision_id)
-    .execute(&mut conn)
-    .map_err(|error| format!("paper_trade_decision insert: {error}"))?;
-
-    let (filled_qty, avg_entry, no_fill_reason) =
-        if outcome.result.status == PaperTradeStatus::Filled {
-            (
-            i64::from(
-                diesel::sql_query(
-                    "SELECT COALESCE(quantity,0) AS quantity FROM paper_trades WHERE plan_id = ?1",
-                )
-                .bind::<Text, _>(plan_id)
-                .get_result::<QtyRow>(&mut conn)
-                .map(|row| row.quantity)
-                .unwrap_or(0),
-            ),
-            outcome.result.fill_price,
-            None,
-        )
-        } else {
-            (
-                0,
+    let id = &intent.decision_id;
+    let plan = &order.plan_id;
+    if order.code != intent.code
+        || order.direction != "buy"
+        || i64::from(order.quantity) != intent.qty
+        || Money::from_cny(intent.limit_price).map_err(|e| e.to_string())? != order.requested_price
+    {
+        return Err(format!("ledger intent mismatch {id}"));
+    }
+    let (status, trade_status) = match order.status {
+        LedgerStatus::Rejected => {
+            return queue::mark_terminal(
+                conn,
+                id,
+                queue::STATUS_REJECTED,
+                Some(plan),
                 None,
-                Some(
-                    outcome
-                        .result
-                        .not_fill_reason
-                        .clone()
-                        .unwrap_or_else(|| "not_filled".to_owned()),
-                ),
+                order.reason.as_deref(),
             )
+        }
+        LedgerStatus::Filled => (queue::STATUS_FILLED, "Filled"),
+        LedgerStatus::NotFilled => (queue::STATUS_NOT_FILLED, "NotFilled"),
+        LedgerStatus::Invalidated => (queue::STATUS_NOT_FILLED, "Invalidated"),
+        _ => return Err("unexpected ledger fact".into()),
+    };
+    let trade_id = order.paper_trade_id.ok_or("missing paper trade id")?;
+    let filled = order.status == LedgerStatus::Filled;
+    let price = filled.then(|| order.requested_price.cny());
+    conn.immediate_transaction::<_,Box<dyn std::error::Error>,_>(|conn| {
+        queue::mark_terminal(conn,id,status,Some(plan),Some(trade_id),order.reason.as_deref())?;
+        let linked=diesel::sql_query(
+            "INSERT INTO paper_trade_decision(plan_id,decision_id)
+             SELECT plan_id,?1 FROM paper_trades
+             WHERE id=?2 AND plan_id=?3 AND code=?4 AND direction='buy' AND quantity=?5 AND status=?6
+               AND fill_price IS ?7
+             ON CONFLICT(plan_id) DO UPDATE SET decision_id=excluded.decision_id
+             WHERE paper_trade_decision.decision_id=excluded.decision_id")
+            .bind::<Text,_>(id).bind::<BigInt,_>(trade_id).bind::<Text,_>(plan)
+            .bind::<Text,_>(&intent.code).bind::<BigInt,_>(intent.qty).bind::<Text,_>(trade_status)
+            .bind::<diesel::sql_types::Nullable<diesel::sql_types::Double>,_>(price)
+            .execute(conn)?;
+        if linked!=1 {return Err(format!("trade or decision conflict {plan}").into());}
+        let costs=decision_outcome::PaperCosts{
+            fees:filled.then(||order.commission.cny()+order.stamp.cny()),
+            observed_fill_price:price,modeled_slippage:None,
+            cost_model_version:filled.then_some("paper_ledger_v1"),
         };
-    #[derive(diesel::QueryableByName)]
-    struct QtyRow {
-        #[diesel(sql_type = BigInt)]
-        quantity: i64,
-    }
-    let costs = decision_outcome::PaperCosts {
-        fees: None,
-        observed_fill_price: avg_entry,
-        modeled_slippage: None,
-        cost_model_version: avg_entry.map(|_| "paper_ticket_execute_v1"),
-    };
-    decision_outcome::record_paper_entry_with_costs(
-        &mut conn,
-        decision_id,
-        plan_id,
-        filled_qty,
-        avg_entry,
-        no_fill_reason.as_deref(),
-        Some(&costs),
-    )?;
-
-    let status = if outcome.result.status == PaperTradeStatus::Filled {
-        ticket_paper_intent::STATUS_FILLED
-    } else {
-        ticket_paper_intent::STATUS_NOT_FILLED
-    };
-    let paper_trade_id = if filled_qty > 0 {
-        diesel::sql_query("SELECT id FROM paper_trades WHERE plan_id = ?1")
-            .bind::<Text, _>(plan_id)
-            .get_result::<TradeIdRow>(&mut conn)
-            .ok()
-            .map(|row| row.id)
-    } else {
-        None
-    };
-    #[derive(diesel::QueryableByName)]
-    struct TradeIdRow {
-        #[diesel(sql_type = BigInt)]
-        id: i64,
-    }
-    ticket_paper_intent::mark_terminal(
-        &mut conn,
-        decision_id,
-        status,
-        Some(plan_id),
-        paper_trade_id,
-        no_fill_reason.as_deref(),
-    )?;
-    Ok(())
+        decision_outcome::record_paper_entry_with_costs(conn,id,plan,if filled{intent.qty}else{0},price,order.reason.as_deref(),Some(&costs))?;
+        Ok(())
+    }).map_err(|e|e.to_string())
 }

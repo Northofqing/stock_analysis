@@ -149,6 +149,9 @@ pub fn evict_stale_observations(db: &DatabaseManager, as_of: &str) -> Result<Evi
             }
         };
 
+        if !matches!(ticket.stage.as_str(), "observing" | "entry_proposed") {
+            continue;
+        }
         let mut reason: Option<String> = None;
 
         // 规则 1：超期（上限按分型：情绪型 5 天 / 趋势型 10 天，批 1.6）
@@ -194,19 +197,11 @@ pub fn evict_stale_observations(db: &DatabaseManager, as_of: &str) -> Result<Evi
             continue;
         };
 
-        match ticket_lifecycle::close_ticket(&mut conn, ticket.id, as_of, "exited") {
-            Ok(_) => {
-                let _ = ticket_lifecycle::append_event(
-                    &mut conn,
-                    ticket.id,
-                    as_of,
-                    "evicted",
-                    None,
-                    None,
-                    Some(&reason),
-                );
-                report.evicted.push((code.clone(), reason));
-            }
+        match ticket_lifecycle::transition_with_event(
+            &mut conn, &ticket, as_of, "exited", "evicted", &reason,
+        ) {
+            Ok(true) => report.evicted.push((code.clone(), reason)),
+            Ok(false) => continue,
             Err(error) => report.errors.push(format!("{code} 出池失败: {error}")),
         }
     }

@@ -1,0 +1,74 @@
+"""仅在内存库检验统计口径，不作为前瞻样本。"""
+
+import hashlib
+import json
+import sqlite3
+import unittest
+
+from scripts.ticket_paper_pilot import audit
+
+
+class TicketPilot(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE ticket_event(id INTEGER PRIMARY KEY, occurrence_identity, ticket_id, event_kind, event_at);
+            CREATE TABLE ticket_decision(decision_id, ticket_id, code, qty, config_hash,
+                output_kind, proposal_status, context_json, valid_until, updated_at);
+            CREATE TABLE ticket_paper_intent(decision_id, status, code, ticket_id, qty,
+                limit_price, valid_until, paper_plan_id, paper_trade_id, reject_reason, created_at);
+            CREATE TABLE paper_trades(plan_id, id, status, quantity, fill_price, code, direction);
+            CREATE TABLE paper_trade_decision(plan_id, decision_id);
+            CREATE TABLE decision_outcome(decision_id, outcome_id, filled_qty, lot_ref,
+                avg_entry, no_fill_reason, source, exit_leg);
+        """)
+
+    def reject(self, ticket):
+        ctx = dict(decision_id="", ticket_id=ticket, code="TEST", qty=100,
+                   config_hash="test", output_kind="executable_price", valid_until="2026-12-11")
+        key = "td-" + hashlib.sha256(json.dumps(ctx).encode()).hexdigest()
+        ctx["decision_id"] = key
+        self.db.execute("INSERT INTO ticket_event VALUES(NULL,?,?,'entry_triggered','2026-12-11')", (key, ticket))
+        self.db.execute("""INSERT INTO ticket_decision VALUES(?,?,'TEST',100,'test',
+            'executable','triggered',?,'2026-12-11','2026-12-11')""", (key, ticket, json.dumps(ctx)))
+        self.db.execute("""INSERT INTO ticket_paper_intent VALUES(?,'rejected','TEST',?,100,
+            10,'2026-12-11',NULL,NULL,'above limit','2026-12-11')""", (key, ticket))
+        self.db.execute("""INSERT INTO decision_outcome VALUES(?,?,0,NULL,NULL,'above limit',
+            'paper',1)""", (key, key))
+        return key
+
+    def test_only_distinct_complete_paper_decisions_count(self):
+        for ticket in range(19):
+            self.reject(ticket)
+        self.assertFalse(audit(self.db, "2026-12-11")["passed"])
+        key = self.reject(19)
+        self.db.execute("PRAGMA query_only=ON")
+        self.assertTrue(audit(self.db, "2026-12-11")["passed"])
+        self.db.execute("PRAGMA query_only=OFF")
+        self.db.execute("INSERT INTO decision_outcome SELECT * FROM decision_outcome WHERE decision_id=?", (key,))
+        report = audit(self.db, "2026-12-11")
+        self.assertEqual((report["complete"], report["gaps"]), (19, 1))
+        self.assertEqual(report["states"]["duplicate_outcome"], 1)
+
+    def test_missing_trigger_and_tampered_context_are_gaps(self):
+        self.reject(1)
+        self.reject(2)
+        self.db.execute("DELETE FROM ticket_event WHERE ticket_id=1")
+        self.db.execute("UPDATE ticket_decision SET context_json='{}' WHERE ticket_id=2")
+        self.assertEqual(audit(self.db, "2026-12-11")["states"],
+                         {"missing_trigger": 1, "context_hash_mismatch": 1})
+
+    def test_fill_requires_matching_lot_trade_and_decision(self):
+        key = self.reject(1)
+        plan = "paper:epoch:ticket-buy-v1:" + key
+        self.db.execute("""UPDATE ticket_paper_intent SET status='filled',paper_plan_id=?,
+            paper_trade_id=7,reject_reason=NULL""", (plan,))
+        self.db.execute("""UPDATE decision_outcome SET lot_ref=?,filled_qty=100,
+            avg_entry=10,no_fill_reason=NULL""", (plan,))
+        self.db.execute("INSERT INTO paper_trades VALUES(?,7,'Filled',100,10,'TEST','buy')", (plan,))
+        self.assertEqual(audit(self.db, "2026-12-11")["states"], {"trade_link_conflict": 1})
+        self.db.execute("INSERT INTO paper_trade_decision VALUES(?,?)", (plan, key))
+        self.assertEqual(audit(self.db, "2026-12-11")["states"], {"filled": 1})
+        self.db.execute("UPDATE decision_outcome SET source='calibration'")
+        self.assertEqual(audit(self.db, "2026-12-11")["states"], {"missing_outcome": 1})

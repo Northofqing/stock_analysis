@@ -12,7 +12,7 @@
 //! 卖出判定统一走 `pipeline::position_tracker::evaluate_sell_rules`（BR-134
 //! 抽离的纯函数），与旧模拟仓 track_position 共用，避免规则漂移。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -171,20 +171,24 @@ fn fetch_indicators(code: &str, io: &impl PaperSellReadIo) -> Result<Indicators,
 /// Legacy diagnostic reader only. Production scan inventory comes exclusively
 /// from the explicitly active PaperLedger epoch, including seed sellability.
 pub fn aggregate_open_positions() -> Result<Vec<PaperPosition>, String> {
-    aggregate_open_positions_at(chrono::Local::now().date_naive())
+    let db = DatabaseManager::try_get().ok_or("DB 未初始化，无法取得模拟持仓")?;
+    aggregate_open_positions_at(db, chrono::Local::now().date_naive())
 }
 
 fn aggregate_open_positions_at(
+    db: &DatabaseManager,
     as_of_date: chrono::NaiveDate,
 ) -> Result<Vec<PaperPosition>, String> {
-    match crate::performance::economic_position::query_effective_fills_through(as_of_date)
-        .and_then(|set| positions_from_effective(&set))
+    match crate::performance::economic_position::query_effective_fills_through_from_database(
+        db, as_of_date,
+    )
+    .and_then(|set| positions_from_effective(&set))
     {
         Ok(positions) => Ok(positions),
         Err(error) => {
             // Raw rows are used ONLY to persist failure evidence. They cannot
             // recover/authorize an unavailable effective inventory.
-            match audit_raw_inventory_failure(as_of_date, &error) {
+            match audit_raw_inventory_failure(db, as_of_date, &error) {
                 Ok(diagnostic) => Err(diagnostic),
                 Err(audit_error) => Err(format!("{error}; {audit_error}")),
             }
@@ -220,11 +224,10 @@ pub fn positions_from_effective(
 }
 
 fn audit_raw_inventory_failure(
+    db: &DatabaseManager,
     as_of_date: chrono::NaiveDate,
     effective_error: &str,
 ) -> Result<String, String> {
-    let db = DatabaseManager::try_get()
-        .ok_or_else(|| "DB 未初始化；BR-249 来源不可用，失败审计未形成".to_string())?;
     let mut conn = db
         .get_conn()
         .map_err(|error| format!("DB 连接失败: {error}；BR-249 来源不可用，失败审计未形成"))?;
@@ -308,8 +311,8 @@ struct FilledTradeRow {
 }
 
 /// 当日是否已对该 code 卖出（当日一票一卖幂等）。
-fn already_sold_today(code: &str, today: &str) -> Result<bool, String> {
-    let db = DatabaseManager::try_get().ok_or_else(|| "DB 未初始化".to_string())?;
+#[cfg(test)]
+fn already_sold_today(db: &DatabaseManager, code: &str, today: &str) -> Result<bool, String> {
     let mut conn = db
         .get_conn()
         .map_err(|error| format!("DB 连接失败: {error}"))?;
@@ -413,12 +416,8 @@ impl PaperScanSession {
             })?;
             return self.scan_with_io(risk_context, today, Arc::new(io)).await;
         }
-        self.scan_with_io(
-            risk_context,
-            today,
-            Arc::new(ProductionPaperSellReadIo),
-        )
-        .await
+        self.scan_with_io(risk_context, today, Arc::new(ProductionPaperSellReadIo))
+            .await
     }
 
     async fn scan_with_io(
@@ -530,6 +529,9 @@ fn scan_and_sell_inner(risk_context: PaperRiskContext) -> Result<Vec<PaperSellRe
 
 /// External reads used by the real scan; rule evaluation stays below this seam.
 trait PaperSellReadIo {
+    fn ledger_db(&self) -> Result<&DatabaseManager, String> {
+        DatabaseManager::try_get().ok_or_else(|| "DB not initialized".into())
+    }
     fn positions(&self, today: chrono::NaiveDate) -> Result<Vec<PaperPosition>, String>;
     fn execution_quote(&self, code: &str) -> Result<crate::broker::ExecutionQuote, String>;
     fn daily_bars(&self, code: &str) -> Result<Vec<KlineData>, String> {
@@ -668,102 +670,106 @@ fn scan_and_sell_inner_with_io(
     Ok(sold)
 }
 
-/// 卖出成交后，按实际剩余 lot 写 `decision_outcome` 的 exit_leg=2。
-///
-/// 只接受全部 lot 都是 `effective:<paper_trade_id>`、且这些买入 plan 唯一映射到
-/// 同一条 triggered decision 的情况。多 plan、seed lot、缺映射都跳过并告警，
-/// 不按 code+日期猜。
-fn persist_sell_exit_outcome(
+/// 同一已验证的成交视图内按 FIFO 批次归因。跳过期初和无决策买单，不猜测其归属。
+pub(crate) fn persist_sell_exit_outcome(
     conn: &mut diesel::SqliteConnection,
-    pos: &PaperPosition,
-    result: &PaperSellResult,
-    gross_pct: f64,
-    net_pct: f64,
+    binding: &super::paper_ledger::AccountBinding,
+    sale_plan: &str,
+    reason: &str,
     today: chrono::NaiveDate,
 ) -> Result<(), String> {
-    if pos.lot_ids.is_empty() {
-        return Err("position has no effective lot ids".to_owned());
-    }
-    let mut lot_ids = Vec::with_capacity(pos.lot_ids.len());
-    for lot in &pos.lot_ids {
-        let raw = lot
-            .strip_prefix("effective:")
-            .ok_or_else(|| format!("non-effective lot id: {lot}"))?;
-        let id = raw
-            .parse::<i64>()
-            .map_err(|_| format!("invalid effective lot id: {lot}"))?;
-        lot_ids.push(id);
-    }
-    let placeholders = lot_ids
-        .iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-
-    #[derive(QueryableByName)]
-    struct LinkRow {
-        #[diesel(sql_type = Text)]
-        plan_id: String,
-        #[diesel(sql_type = Text)]
-        decision_id: String,
-    }
-
-    let rows: Vec<LinkRow> = diesel::sql_query(format!(
-        "SELECT p.plan_id, l.decision_id \
-         FROM paper_trades p \
-         JOIN paper_trade_decision l ON l.plan_id = p.plan_id \
-         WHERE p.id IN ({placeholders})"
-    ))
-    .load(&mut *conn)
-    .map_err(|error| format!("exit decision link query failed: {error}"))?;
-    if rows.len() != lot_ids.len() {
-        return Err(format!(
-            "not every lot has a paper_trade_decision link: lots={} links={}",
-            lot_ids.len(),
-            rows.len()
-        ));
-    }
-    let decisions = rows
-        .iter()
-        .map(|row| row.decision_id.as_str())
-        .collect::<HashSet<_>>();
-    let plans = rows
-        .iter()
-        .map(|row| row.plan_id.as_str())
-        .collect::<HashSet<_>>();
-    if decisions.len() != 1 || plans.len() != 1 {
-        return Err(format!(
-            "ambiguous exit decision link: decisions={decisions:?} plans={plans:?}"
-        ));
-    }
-    let decision_id = decisions.into_iter().next().expect("one decision");
-    let lot_ref = plans.into_iter().next().expect("one plan");
-    let holding_days = (today - pos.first_buy_date).num_days().max(0);
-    let exit = decision_outcome::PaperExit {
-        decision_id,
-        lot_ref,
-        filled_qty: result.quantity,
-        avg_entry: Some(pos.avg_buy_price),
-        exit_kind: result.reason.as_str(),
-        exit_price: Some(result.price),
-        exit_at: None,
-        gross_pct: Some(gross_pct),
-        net_pct: Some(net_pct),
-        fees: None,
-        mfe_pct: None,
-        mae_pct: None,
-        holding_days: Some(holding_days),
-        opportunity_cost_pct: None,
-        observed_fill_price: Some(result.price),
-        modeled_slippage: None,
-        cost_model_version: Some("paper_sell_evaluate_v1"),
-        no_fill_reason: None,
-        data_version: None,
+    use super::paper_ledger::{
+        verified_effective_fills_on, EffectiveFillRequest, EffectiveFillScope, EffectiveHistory,
     };
-    decision_outcome::record_paper_exit(&mut *conn, &exit)
+    use diesel::sql_types::BigInt;
+    #[derive(QueryableByName)]
+    struct Sale {
+        #[diesel(sql_type=BigInt)]
+        id: i64,
+    }
+    conn.transaction::<_, Box<dyn std::error::Error>, _>(|conn| {
+        let sale = diesel::sql_query(
+            "SELECT id FROM paper_trades WHERE plan_id=?1 AND direction='sell' AND status='Filled'",
+        )
+        .bind::<Text, _>(sale_plan)
+        .get_result::<Sale>(conn)?;
+        let set = verified_effective_fills_on(
+            conn,
+            &EffectiveFillRequest {
+                scope: EffectiveFillScope::Epoch(binding.clone()),
+                history: EffectiveHistory::RestatedLatest,
+                as_of: today,
+            },
+        )?;
+        persist_sale_allocations(
+            conn,
+            sale.id,
+            reason,
+            &set.receipt().projection_hash,
+            &set.sale_allocations(sale.id)?,
+        )
+    })
+    .map_err(|e| e.to_string())
 }
 
-/// 对单只聚合持仓评估四大铁律并（触发时）虚拟卖出。
+fn persist_sale_allocations(
+    conn: &mut diesel::SqliteConnection,
+    sale_id: i64,
+    reason: &str,
+    projection: &str,
+    allocations: &[super::paper_ledger::SaleAllocation],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use diesel::sql_types::BigInt;
+    #[derive(QueryableByName)]
+    struct Link {
+        #[diesel(sql_type=Text)]
+        plan_id: String,
+        #[diesel(sql_type=Text)]
+        decision_id: String,
+    }
+    for lot in allocations {
+        let link = diesel::sql_query(
+            "SELECT b.plan_id,l.decision_id FROM paper_trades b
+                JOIN paper_trade_decision l ON l.plan_id=b.plan_id
+                WHERE b.id=?1 AND b.direction='buy' AND b.status='Filled'",
+        )
+        .bind::<BigInt, _>(lot.buy_id)
+        .get_result::<Link>(conn)
+        .optional()?;
+        let Some(link) = link else {
+            warn!("[paper_sell] sale={} unlinked buy={}", sale_id, lot.buy_id);
+            continue;
+        };
+        let entry = lot.basis.cny();
+        let price = lot.price.cny();
+        let gross = (price / entry - 1.0) * 100.0;
+        let fees = lot.fees.cny();
+        let exit = decision_outcome::PaperExit {
+            decision_id: &link.decision_id,
+            lot_ref: &link.plan_id,
+            filled_qty: i64::from(lot.qty),
+            avg_entry: Some(entry),
+            exit_kind: reason,
+            exit_price: Some(price),
+            exit_at: Some(&lot.sold_at),
+            gross_pct: Some(gross),
+            net_pct: Some(gross - fees / (entry * f64::from(lot.qty)) * 100.0),
+            fees: Some(fees),
+            mfe_pct: None,
+            mae_pct: None,
+            holding_days: Some((lot.sold_on - lot.acquired_on).num_days()),
+            opportunity_cost_pct: None,
+            observed_fill_price: Some(price),
+            modeled_slippage: None,
+            cost_model_version: Some("paper_effective_fifo_v1"),
+            no_fill_reason: None,
+            data_version: Some(projection),
+        };
+        decision_outcome::record_paper_exit_for_sale(conn, &exit, Some(sale_id))?;
+    }
+    Ok(())
+}
+
 fn evaluate_and_sell(
     pos: &PaperPosition,
     risk_context: PaperRiskContext,
@@ -888,25 +894,25 @@ fn evaluate_and_sell(
         return_rate_pct: net_pct,
         reason,
     };
-    let exit_result = match DatabaseManager::try_get() {
-        Some(db) => match db.get_conn() {
-            Ok(mut conn) => persist_sell_exit_outcome(
-                &mut conn,
-                pos,
-                &result,
-                gross_pct,
-                net_pct,
-                today,
-            ),
-            Err(error) => Err(error.to_string()),
-        },
-        None => Err("DB not initialized".to_owned()),
-    };
-    if let Err(error) = exit_result {
-        warn!(
-            "[paper_sell][decision_outcome] {} 卖出腿未写: {error}",
-            pos.code
-        );
+    if let (Some(checkpoint), Some(receipt)) = (&pos.checkpoint, &outcome.terminal_receipt) {
+        let saved = io
+            .ledger_db()
+            .and_then(|db| db.get_conn().map_err(|e| e.to_string()))
+            .and_then(|mut conn| {
+                persist_sell_exit_outcome(
+                    &mut conn,
+                    &checkpoint.binding,
+                    &receipt.plan_id,
+                    &result.reason,
+                    today,
+                )
+            });
+        if let Err(error) = saved {
+            warn!(
+                "[paper_sell][decision_outcome] {} 卖出腿未写 plan={}: {error}",
+                pos.code, receipt.plan_id
+            );
+        }
     }
     Ok(Some(result))
 }
@@ -932,38 +938,20 @@ mod tests {
         )
     }
 
-    struct PaperSellGuard {
-        codes: Vec<String>,
-    }
-
-    impl PaperSellGuard {
-        fn new(codes: Vec<String>) -> Self {
-            init_test_db();
-            Self { codes }
-        }
-    }
-
-    impl Drop for PaperSellGuard {
-        fn drop(&mut self) {
-            if let Ok(mut conn) = DatabaseManager::get().get_conn() {
-                for code in &self.codes {
-                    let _ = diesel::sql_query("DELETE FROM paper_trades WHERE code = ?")
-                        .bind::<diesel::sql_types::Text, _>(code)
-                        .execute(&mut conn);
-                }
-            }
-        }
-    }
-
-    fn init_test_db() {
-        let _ = DatabaseManager::init(None);
-        let mut conn = DatabaseManager::get().get_conn().unwrap();
+    // 原始成交样本必须在未注资的独立库中重建，不能与其他测试的已绑定账户共享。
+    fn test_store() -> (DatabaseManager, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            DatabaseManager::open_isolated_for_test(dir.path().join("TEST_CODE_legacy_sell.db"))
+                .unwrap();
+        let mut conn = db.get_conn().unwrap();
         diesel::sql_query("PRAGMA application_id=1398035265")
             .execute(&mut conn)
             .unwrap();
         diesel::sql_query("PRAGMA user_version=2")
             .execute(&mut conn)
             .unwrap();
+        (db, dir)
     }
 
     fn date(year: i32, month: u32, day: u32) -> chrono::NaiveDate {
@@ -971,8 +959,7 @@ mod tests {
     }
 
     /// 写入一笔 Filled buy（TEST_CODE_ 前缀保证测试隔离）。
-    fn insert_buy(code: &str, name: &str, price: f64, qty: i64, ts: &str) {
-        let db = DatabaseManager::get();
+    fn insert_buy(db: &DatabaseManager, code: &str, name: &str, price: f64, qty: i64, ts: &str) {
         let mut conn = db.get_conn().unwrap();
         diesel::sql_query(
             "INSERT OR IGNORE INTO paper_trades \
@@ -992,8 +979,7 @@ mod tests {
         .unwrap();
     }
 
-    fn insert_sell(code: &str, price: f64, qty: i64, ts: &str) {
-        let db = DatabaseManager::get();
+    fn insert_sell(db: &DatabaseManager, code: &str, price: f64, qty: i64, ts: &str) {
         let mut conn = db.get_conn().unwrap();
         diesel::sql_query(
             "INSERT OR IGNORE INTO paper_trades \
@@ -1013,6 +999,7 @@ mod tests {
     }
 
     fn insert_fill(
+        db: &DatabaseManager,
         code: &str,
         name: &str,
         direction: &str,
@@ -1021,7 +1008,6 @@ mod tests {
         quantity: i64,
         occurred_at: &str,
     ) {
-        let db = DatabaseManager::get();
         let mut conn = db.get_conn().unwrap();
         diesel::sql_query(
             "INSERT INTO paper_trades
@@ -1047,8 +1033,8 @@ mod tests {
         .unwrap();
     }
 
-    fn inventory_failure_audit_count(code: &str) -> i64 {
-        let mut conn = DatabaseManager::get().get_conn().unwrap();
+    fn inventory_failure_audit_count(db: &DatabaseManager, code: &str) -> i64 {
+        let mut conn = db.get_conn().unwrap();
         diesel::sql_query(
             "SELECT COUNT(*) AS n FROM paper_inventory_failure_audit
              WHERE instr(source_facts_json, ?) > 0",
@@ -1059,8 +1045,8 @@ mod tests {
         .n
     }
 
-    fn order_audit_count(code: &str) -> i64 {
-        let mut conn = DatabaseManager::get().get_conn().unwrap();
+    fn order_audit_count(db: &DatabaseManager, code: &str) -> i64 {
+        let mut conn = db.get_conn().unwrap();
         diesel::sql_query("SELECT COUNT(*) AS n FROM order_audit WHERE code = ?")
             .bind::<diesel::sql_types::Text, _>(code)
             .get_result::<CountRow>(&mut conn)
@@ -1072,8 +1058,9 @@ mod tests {
     #[serial_test::serial]
     fn aggregate_uses_fill_price_instead_of_signal_price() {
         let code = unique_code("FILL_PRICE");
-        let _guard = PaperSellGuard::new(vec![code.clone()]);
+        let (db, _dir) = test_store();
         insert_fill(
+            &db,
             &code,
             "测试成交价",
             "buy",
@@ -1083,7 +1070,8 @@ mod tests {
             "2026-08-03 10:00:00",
         );
 
-        let positions = aggregate_open_positions().unwrap();
+        let positions =
+            aggregate_open_positions_at(&db, chrono::Local::now().date_naive()).unwrap();
         let position = positions.iter().find(|item| item.code == code).unwrap();
 
         assert_eq!(position.avg_buy_price, 10.0);
@@ -1093,12 +1081,12 @@ mod tests {
     #[serial_test::serial]
     fn aggregate_computes_fifo_remaining_cost_and_first_sellable_date() {
         let code = unique_code("FIFO_REMAINING");
-        let _guard = PaperSellGuard::new(vec![code.clone()]);
-        insert_buy(&code, "测试甲", 10.0, 200, "2026-08-03 10:00:00");
-        insert_buy(&code, "测试甲", 12.0, 100, "2026-08-05 10:00:00");
-        insert_sell(&code, 11.0, 100, "2026-08-06 10:00:00");
+        let (db, _dir) = test_store();
+        insert_buy(&db, &code, "测试甲", 10.0, 200, "2026-08-03 10:00:00");
+        insert_buy(&db, &code, "测试甲", 12.0, 100, "2026-08-05 10:00:00");
+        insert_sell(&db, &code, 11.0, 100, "2026-08-06 10:00:00");
 
-        let positions = aggregate_open_positions_at(date(2026, 8, 7)).unwrap();
+        let positions = aggregate_open_positions_at(&db, date(2026, 8, 7)).unwrap();
         let pos = positions
             .iter()
             .find(|p| p.code == code)
@@ -1117,10 +1105,10 @@ mod tests {
     #[serial_test::serial]
     fn aggregate_drops_fully_sold_positions() {
         let code = unique_code("FULLY_SOLD");
-        let _guard = PaperSellGuard::new(vec![code.clone()]);
-        insert_buy(&code, "测试乙", 10.0, 100, "2026-08-03 10:00:00");
-        insert_sell(&code, 11.0, 100, "2026-08-06 10:00:00");
-        let positions = aggregate_open_positions_at(date(2026, 8, 7)).unwrap();
+        let (db, _dir) = test_store();
+        insert_buy(&db, &code, "测试乙", 10.0, 100, "2026-08-03 10:00:00");
+        insert_sell(&db, &code, 11.0, 100, "2026-08-06 10:00:00");
+        let positions = aggregate_open_positions_at(&db, date(2026, 8, 7)).unwrap();
         assert!(!positions.iter().any(|p| p.code == code));
     }
 
@@ -1129,19 +1117,20 @@ mod tests {
     fn already_sold_today_returns_true_after_sell() {
         let sold_code = unique_code("SOLD_TODAY");
         let untouched_code = unique_code("NOT_SOLD_TODAY");
-        let _guard = PaperSellGuard::new(vec![sold_code.clone(), untouched_code.clone()]);
-        insert_sell(&sold_code, 11.0, 100, "2026-08-06 10:00:00");
-        assert!(already_sold_today(&sold_code, "2026-08-06").unwrap());
-        assert!(!already_sold_today(&sold_code, "2026-08-07").unwrap());
-        assert!(!already_sold_today(&untouched_code, "2026-08-06").unwrap());
+        let (db, _dir) = test_store();
+        insert_sell(&db, &sold_code, 11.0, 100, "2026-08-06 10:00:00");
+        assert!(already_sold_today(&db, &sold_code, "2026-08-06").unwrap());
+        assert!(!already_sold_today(&db, &sold_code, "2026-08-07").unwrap());
+        assert!(!already_sold_today(&db, &untouched_code, "2026-08-06").unwrap());
     }
 
     #[test]
     #[serial_test::serial]
     fn mixed_position_exposes_only_overnight_quantity_and_cost() {
         let code = unique_code("MIXED");
-        let _guard = PaperSellGuard::new(vec![code.clone()]);
+        let (db, _dir) = test_store();
         insert_fill(
+            &db,
             &code,
             "混合持仓",
             "buy",
@@ -1151,6 +1140,7 @@ mod tests {
             "2026-08-03 10:00:00",
         );
         insert_fill(
+            &db,
             &code,
             "混合持仓",
             "buy",
@@ -1160,7 +1150,7 @@ mod tests {
             "2026-08-05 10:00:00",
         );
 
-        let positions = aggregate_open_positions_at(date(2026, 8, 5)).unwrap();
+        let positions = aggregate_open_positions_at(&db, date(2026, 8, 5)).unwrap();
         let position = positions.iter().find(|item| item.code == code).unwrap();
 
         assert_eq!(position.quantity, 200);
@@ -1173,8 +1163,9 @@ mod tests {
     #[serial_test::serial]
     fn same_day_only_position_is_not_a_sell_candidate() {
         let code = unique_code("LOCKED_ONLY");
-        let _guard = PaperSellGuard::new(vec![code.clone()]);
+        let (db, _dir) = test_store();
         insert_fill(
+            &db,
             &code,
             "当日锁定",
             "buy",
@@ -1184,7 +1175,7 @@ mod tests {
             "2026-08-05 10:00:00",
         );
 
-        let positions = aggregate_open_positions_at(date(2026, 8, 5)).unwrap();
+        let positions = aggregate_open_positions_at(&db, date(2026, 8, 5)).unwrap();
 
         assert!(!positions.iter().any(|item| item.code == code));
     }
@@ -1193,8 +1184,9 @@ mod tests {
     #[serial_test::serial]
     fn aggregate_rejects_missing_fill_price_for_the_whole_batch() {
         let code = unique_code("MISSING_FILL");
-        let _guard = PaperSellGuard::new(vec![code.clone()]);
+        let (db, _dir) = test_store();
         insert_fill(
+            &db,
             &code,
             "缺成交价",
             "buy",
@@ -1204,10 +1196,10 @@ mod tests {
             "2026-08-03 10:00:00",
         );
 
-        let first_error =
-            aggregate_open_positions_at(date(2026, 8, 5)).expect_err("Filled 缺成交价必须整批失败");
-        let replay_error =
-            aggregate_open_positions_at(date(2026, 8, 5)).expect_err("同一坏事实重放仍必须失败");
+        let first_error = aggregate_open_positions_at(&db, date(2026, 8, 5))
+            .expect_err("Filled 缺成交价必须整批失败");
+        let replay_error = aggregate_open_positions_at(&db, date(2026, 8, 5))
+            .expect_err("同一坏事实重放仍必须失败");
 
         assert!(
             first_error.contains("Filled") && first_error.contains("incomplete terminal facts"),
@@ -1222,15 +1214,16 @@ mod tests {
             replay_error.contains("disposition=existing"),
             "{replay_error}"
         );
-        assert_eq!(inventory_failure_audit_count(&code), 1);
+        assert_eq!(inventory_failure_audit_count(&db, &code), 1);
     }
 
     #[test]
     #[serial_test::serial]
     fn aggregate_persists_t1_failure_before_any_order_attempt() {
         let code = unique_code("T1_AUDIT");
-        let _guard = PaperSellGuard::new(vec![code.clone()]);
+        let (db, _dir) = test_store();
         insert_fill(
+            &db,
             &code,
             "T+1审计",
             "buy",
@@ -1240,6 +1233,7 @@ mod tests {
             "2026-08-05 01:31:00",
         );
         insert_fill(
+            &db,
             &code,
             "T+1审计",
             "sell",
@@ -1248,15 +1242,15 @@ mod tests {
             100,
             "2026-08-05 06:31:00",
         );
-        let order_attempts_before = order_audit_count(&code);
+        let order_attempts_before = order_audit_count(&db, &code);
 
-        let error = aggregate_open_positions_at(date(2026, 8, 12))
+        let error = aggregate_open_positions_at(&db, date(2026, 8, 12))
             .expect_err("同日卖出必须在订单前失败并审计");
 
         assert!(error.contains("T+1"), "{error}");
         assert!(error.contains("BR-249 audit_id="), "{error}");
-        assert_eq!(inventory_failure_audit_count(&code), 1);
-        assert_eq!(order_audit_count(&code), order_attempts_before);
+        assert_eq!(inventory_failure_audit_count(&db, &code), 1);
+        assert_eq!(order_audit_count(&db, &code), order_attempts_before);
     }
 
     #[test]
@@ -1264,8 +1258,9 @@ mod tests {
     fn aggregate_rejects_sqlite_time_modifiers_and_partial_times() {
         for (label, raw_timestamp) in [("SQLITE_NOW", "now"), ("TIME_ONLY", "12:34")] {
             let code = unique_code(label);
-            let _guard = PaperSellGuard::new(vec![code.clone()]);
+            let (db, _dir) = test_store();
             insert_fill(
+                &db,
                 &code,
                 "非法成交时间",
                 "buy",
@@ -1275,7 +1270,7 @@ mod tests {
                 raw_timestamp,
             );
 
-            let error = aggregate_open_positions_at(date(2099, 1, 1))
+            let error = aggregate_open_positions_at(&db, date(2099, 1, 1))
                 .expect_err("raw paper fill timestamp must be complete and immutable");
 
             assert!(
@@ -1374,7 +1369,10 @@ mod tests {
         bars.reverse(); // 降序：最新在前
         let atr = atr14(&bars).expect("15 根降序日线必须可算 ATR14");
         let expected = (2.2 + 13.0 * 2.0) / 14.0;
-        assert!((atr - expected).abs() < 1e-9, "atr={atr} expected={expected}");
+        assert!(
+            (atr - expected).abs() < 1e-9,
+            "atr={atr} expected={expected}"
+        );
     }
 
     #[test]

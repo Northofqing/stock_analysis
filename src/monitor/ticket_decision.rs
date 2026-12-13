@@ -485,22 +485,26 @@ pub fn persist_proposal(db: &DatabaseManager, context: &DecisionContext) -> Resu
     persist_proposal_on(&mut conn, context)
 }
 
-fn persist_proposal_on(
+pub(super) fn persist_proposal_on(
     conn: &mut SqliteConnection,
     context: &DecisionContext,
 ) -> Result<(), String> {
+    if context.compute_decision_id() != context.decision_id {
+        return Err("unsealed decision context".into());
+    }
     let source_health = serde_json::to_string(&context.source_health)
         .map_err(|error| format!("source_health 序列化失败: {error}"))?;
     let context_json = context.to_json()?;
     diesel::sql_query(
-        "INSERT OR IGNORE INTO ticket_decision (\
+        "INSERT INTO ticket_decision (\
          decision_id, ticket_id, code, as_of, source, regime, entry_mode,\
          price_low, price_high, trigger_level, abandon, proposal_status,\
          valid_from, valid_until, source_health, evidence_grade,\
          context_json, rule_version, supersedes, \
          target_price, trail_pct, exit_rule, expected_r, \
          qty, output_kind, sizing_model_version, context_schema_version, config_hash) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+         ON CONFLICT(decision_id) DO NOTHING",
     )
     .bind::<Text, _>(&context.decision_id)
     .bind::<BigInt, _>(context.ticket_id)
@@ -581,12 +585,21 @@ pub fn load_context_by_id(
             .get_result::<Row>(conn)
             .optional()
             .map_err(|error| format!("ticket_decision context 查询失败: {error}"))?;
-    match row {
-        Some(row) => serde_json::from_str(&row.context_json)
-            .map(Some)
-            .map_err(|error| format!("ticket_decision context 解析失败: {error}")),
-        None => Ok(None),
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let context: DecisionContext = serde_json::from_str(&row.context_json)
+        .map_err(|error| format!("ticket_decision context 解析失败: {error}"))?;
+    // 用原始 JSON 核对哈希，避免浮点往返或新增 serde 默认字段改变历史字节。
+    let original = row.context_json.replacen(decision_id, "", 1);
+    if context.decision_id != decision_id
+        || format!("td-{}", hex::encode(Sha256::digest(original.as_bytes()))) != decision_id
+    {
+        return Err(format!(
+            "ticket_decision context hash mismatch: {decision_id}"
+        ));
     }
+    Ok(Some(context))
 }
 
 /// 规则+配置身份。只包含会改变决策语义的配置，不包含行情、日期或决策内容，
@@ -636,7 +649,7 @@ pub fn update_proposal_status(
 ) -> Result<bool, String> {
     let changed = diesel::sql_query(
         "UPDATE ticket_decision SET proposal_status = ?, updated_at = CURRENT_TIMESTAMP \
-         WHERE decision_id = ?",
+         WHERE decision_id = ? AND proposal_status = 'open'",
     )
     .bind::<Text, _>(status.as_str())
     .bind::<Text, _>(decision_id)
@@ -1229,6 +1242,17 @@ mod tests {
         context.expected_r = Some(1.5);
         context.seal();
         persist_proposal_on(&mut conn, &context).expect("persist proposal");
+        assert!(
+            diesel::sql_query("UPDATE ticket_decision SET context_json='{}'")
+                .execute(&mut conn)
+                .is_err()
+        );
+        let mut altered = context.clone();
+        altered.price_low = Some(8.0);
+        assert!(persist_proposal_on(&mut conn, &altered).is_err());
+        assert!(load_context_by_id(&mut conn, &context.decision_id)
+            .unwrap()
+            .is_some());
         let loaded = latest_open_proposal(&mut conn, 1)
             .expect("load proposal")
             .expect("open proposal");

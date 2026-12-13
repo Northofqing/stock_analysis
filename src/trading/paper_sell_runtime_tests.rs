@@ -255,6 +255,10 @@ impl LedgerFixture {
 }
 
 impl PaperSellReadIo for SaleReadIo {
+    fn ledger_db(&self) -> Result<&DatabaseManager, String> {
+        Ok(&self.store.db)
+    }
+
     fn positions(&self, today: chrono::NaiveDate) -> Result<Vec<PaperPosition>, String> {
         crate::trading::paper_ledger_runtime::sellable_positions_on(
             &self.store.db,
@@ -484,41 +488,25 @@ fn sell_exit_links_effective_lot_to_unique_decision() {
     let mut conn = diesel::SqliteConnection::establish(":memory:").expect("in-memory sqlite");
     crate::database::decision_outcome::create_schema(&mut conn).expect("outcome schema");
     conn.batch_execute(
-        "CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL);\
+        "CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL,direction TEXT DEFAULT 'buy',status TEXT DEFAULT 'Filled');\
          CREATE TABLE paper_trade_decision (plan_id TEXT PRIMARY KEY, decision_id TEXT NOT NULL);\
          INSERT INTO paper_trades(id, plan_id) VALUES (1, 'paper:epoch:pushed-stock-buy-v1:1');\
          INSERT INTO paper_trade_decision(plan_id, decision_id) \
            VALUES ('paper:epoch:pushed-stock-buy-v1:1', 'td-exit');",
     )
     .expect("paper link fixture");
-    let pos = PaperPosition {
-        code: "002131".to_owned(),
-        name: "利欧股份".to_owned(),
-        quantity: 100,
-        avg_buy_price: 10.0,
-        buy_fee_cost: 0.0,
-        first_buy_date: chrono::NaiveDate::from_ymd_opt(2026, 12, 7).expect("date"),
-        inventory_audit_evidence: "test".to_owned(),
-        lot_ids: vec!["effective:1".to_owned()],
-        checkpoint: None,
+    use crate::trading::paper_ledger::{Money, SaleAllocation};
+    let allocation = SaleAllocation {
+        buy_id: 1,
+        qty: 100,
+        basis: Money::from_cny(10.0).unwrap(),
+        price: Money::from_cny(9.0).unwrap(),
+        fees: Money::ZERO,
+        acquired_on: chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+        sold_at: "2026-12-08 10:00:00".into(),
+        sold_on: chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap(),
     };
-    let result = PaperSellResult {
-        code: pos.code.clone(),
-        name: pos.name.clone(),
-        quantity: pos.quantity,
-        price: 9.0,
-        return_rate_pct: -10.0,
-        reason: "stop_loss".to_owned(),
-    };
-    persist_sell_exit_outcome(
-        &mut conn,
-        &pos,
-        &result,
-        -10.0,
-        -10.0,
-        chrono::NaiveDate::from_ymd_opt(2026, 12, 8).expect("date"),
-    )
-    .expect("exit leg");
+    persist_sale_allocations(&mut conn, 2, "stop_loss", "test", &[allocation]).expect("exit leg");
 
     #[derive(QueryableByName)]
     struct Row {
