@@ -1,4 +1,4 @@
-"""只读核对 Ticket 模拟执行。passed 仅指流程样本达标，成交证据单列。"""
+"""只读核对 Ticket 模拟执行。默认验收流程样本，--require-fill 额外要求模拟成交证据。"""
 
 import argparse
 import hashlib
@@ -7,6 +7,7 @@ import sqlite3
 from collections import Counter
 from contextlib import closing
 from datetime import date
+from math import ceil
 from pathlib import Path
 from statistics import median
 
@@ -113,9 +114,10 @@ def rejection_kind(reason):
     return "other"
 
 
-def audit(db, since):
+def audit(db, since, *, require_fill=False):
     db.row_factory = sqlite3.Row
     states, reasons, elapsed = {}, {}, {}
+    session_expiries = set()
     for row in db.execute(TRIGGERS, (since,)):
         key = row["id"]
         states[key] = "duplicate_outcome" if key in states else classify(row)
@@ -123,33 +125,42 @@ def audit(db, since):
             elapsed[key] = int(row["resolution_ms"])
         if row["status"] == "rejected":
             reasons[key] = rejection_kind(row["reject_reason"] or "")
+        elif row["status"] == "expired" and row["reject_reason"] == "execution session elapsed":
+            session_expiries.add(key)
     counts = Counter(states.values())
     terminal = ("filled", "not_filled", "rejected", "expired")
     complete = sum(counts[k] for k in terminal)
-    durations = [ms for key, ms in elapsed.items() if ms >= 0 and states[key] in terminal]
+    durations = sorted(ms for key, ms in elapsed.items() if ms >= 0 and states[key] in terminal)
+    # 最近秩 P95。保留最大值以显示小样本中的单次长等待。
+    p95 = durations[ceil(0.95 * len(durations)) - 1] if durations else None
     gaps = len(states) - complete - counts["reference"]
     # 只对闭环且唯一的决策分类。保留缺回执等历史拒单的原始分布供排障。
     verified = Counter(kind for key, kind in reasons.items() if states[key] == "rejected")
     failures = verified["quote_unavailable"]
     evaluated = counts["filled"] + counts["not_filled"] + sum(
         verified[kind] for kind in ("above_limit", "concentration", "risk"))
+    sample_passed = evaluated >= TARGET and gaps == 0
+    fill_observed = counts["filled"] > 0
     return dict(since=since, target=TARGET, complete=complete, gaps=gaps,
                 states=dict(counts), rejections=dict(Counter(reasons.values())),
                 evaluated=evaluated, technical_failures=failures,
                 technical_failure_rate=failures / complete if complete else None,
-                resolution_ms=dict(n=len(durations), median=median(durations) if durations else None,
+                session_expired=sum(states[k] == "expired" for k in session_expiries),
+                resolution_ms=dict(n=len(durations), median=median(durations) if durations else None, p95=p95,
                                    max=max(durations, default=None)),
-                fill_observed=counts["filled"] > 0,
-                passed=evaluated >= TARGET and gaps == 0)
+                sample_passed=sample_passed, fill_required=require_fill, fill_observed=fill_observed,
+                passed=sample_passed and (fill_observed or not require_fill))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", required=True, type=Path)
     parser.add_argument("--since", required=True, type=date.fromisoformat)
+    parser.add_argument("--require-fill", action="store_true",
+                        help="样本达标之外，还须至少一笔模拟买入通过成交、批次和决策关联核对")
     args = parser.parse_args()
     with closing(sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
-        result = audit(db, args.since.isoformat())
+        result = audit(db, args.since.isoformat(), require_fill=args.require_fill)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     raise SystemExit(0 if result["passed"] else 1)

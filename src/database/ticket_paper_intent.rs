@@ -123,7 +123,7 @@ pub fn load_pending(
     conn: &mut SqliteConnection,
     now: &str,
 ) -> Result<Vec<PendingTicketPaperIntent>, String> {
-    Ok(pending_with_time(conn, now)?
+    Ok(pending_with_time(conn, Some(now))?
         .into_iter()
         .map(|row| row.intent)
         .collect())
@@ -139,16 +139,16 @@ pub(crate) struct Pending {
 
 pub(crate) fn pending_with_time(
     conn: &mut SqliteConnection,
-    now: &str,
+    valid_on: Option<&str>,
 ) -> Result<Vec<Pending>, String> {
     diesel::sql_query(
         "SELECT decision_id, ticket_id, code, name, qty, limit_price, valid_until, created_at
            FROM ticket_paper_intent
           WHERE status = 'pending'
-            AND (valid_until IS NULL OR valid_until >= ?1)
+            AND (?1 IS NULL OR valid_until IS NULL OR valid_until >= ?1)
           ORDER BY created_at, decision_id",
     )
-    .bind::<Text, _>(now)
+    .bind::<Nullable<Text>, _>(valid_on)
     .load(conn)
     .map_err(|error| format!("ticket_paper_intent pending: {error}"))
 }

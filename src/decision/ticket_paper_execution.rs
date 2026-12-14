@@ -34,7 +34,7 @@ pub fn execute_pending_ticket_intents(
     let mut conn = db.get_conn().map_err(|error| error.to_string())?;
     let today = now.format("%Y-%m-%d").to_string();
     let expired = queue::expire_before(&mut conn, &today)?;
-    let pending = queue::pending_with_time(&mut conn, &today)?;
+    let pending = queue::pending_with_time(&mut conn, Some(&today))?;
     let mut report = TicketPaperReport {
         seen: pending.len(),
         expired,
@@ -321,6 +321,47 @@ fn persist_result(
     }).map_err(|e|e.to_string())
 }
 
+/// This recovery path never quotes, claims, or touches a submitted order.
+pub(crate) fn expire_elapsed(
+    conn: &mut SqliteConnection,
+    now: DateTime<Utc>,
+) -> Result<usize, String> {
+    let shanghai = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let today = now.with_timezone(&shanghai).date_naive().to_string();
+    let mut expired = 0;
+    let mut errors = Vec::new();
+    for row in queue::pending_with_time(conn, None)? {
+        let id = &row.intent.decision_id;
+        let created = match row.created_at.parse::<DateTime<Utc>>() {
+            Ok(time) => time,
+            Err(error) => {
+                errors.push(format!("invalid ticket time {id}: {error}"));
+                continue;
+            }
+        };
+        // A concurrent insert can postdate the clock sampled for this sweep.
+        if created > now {
+            continue;
+        }
+        let until = row.intent.valid_until.as_ref();
+        let reason = if until.is_some_and(|day| day < &today) {
+            "valid_until elapsed"
+        } else if !same_execution_session(created, now) {
+            "execution session elapsed"
+        } else {
+            continue;
+        };
+        match queue::mark_terminal(conn, id, queue::STATUS_EXPIRED, None, None, Some(reason)) {
+            Ok(()) => expired += 1,
+            Err(error) => errors.push(format!("{id}: {error}")),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!("expired={expired}, {}", errors.join(", ")));
+    }
+    Ok(expired)
+}
+
 fn same_execution_session(created: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     let shanghai = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
     let start = created.with_timezone(&shanghai).naive_local();
@@ -335,14 +376,86 @@ fn same_execution_session(created: DateTime<Utc>, now: DateTime<Utc>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diesel::connection::SimpleConnection;
+
+    fn at(t: &str) -> DateTime<Utc> {
+        format!("2026-12-14T{t}+08:00").parse().unwrap()
+    }
+
+    #[test]
+    fn ticket_expiry_without_risk_or_quotes_is_atomic_and_preserves_claimed_orders() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        queue::create_schema(&mut conn).unwrap();
+        conn.batch_execute(
+            "INSERT INTO ticket_paper_intent
+             (decision_id,ticket_id,code,name,side,qty,limit_price,status,created_at,valid_until)
+             VALUES
+             ('am',1,'A','A','buy',100,10,'pending','2026-12-14T02:23:39.000Z','2026-12-15'),
+             ('other',3,'C','C','buy',100,10,'pending','2026-12-14T02:23:40.000Z',NULL),
+             ('claimed',2,'B','B','buy',100,10,'pending','2026-12-14T02:23:39.000Z',NULL);
+             CREATE TRIGGER block_outcome BEFORE INSERT ON decision_outcome
+             WHEN NEW.decision_id='am'
+             BEGIN SELECT RAISE(ABORT,'receipt fault'); END;",
+        )
+        .unwrap();
+        queue::mark_submitted(&mut conn, "claimed", "paper:test:ticket-buy-v1:claimed").unwrap();
+        assert_eq!(expire_elapsed(&mut conn, at("11:29:59")).unwrap(), 0);
+        let error = expire_elapsed(&mut conn, at("11:30:00")).unwrap_err();
+        assert!(error.contains("receipt fault"), "{error}");
+        assert_eq!(
+            queue::load_pending(&mut conn, "2026-12-14").unwrap().len(),
+            1
+        );
+        conn.batch_execute("DROP TRIGGER block_outcome").unwrap();
+        assert_eq!(expire_elapsed(&mut conn, at("11:30:00")).unwrap(), 1);
+        assert_eq!(expire_elapsed(&mut conn, at("11:30:30")).unwrap(), 0);
+        assert_eq!(queue::load_submitted(&mut conn).unwrap().len(), 1);
+        #[derive(QueryableByName)]
+        struct Count {
+            #[diesel(sql_type = BigInt)]
+            n: i64,
+        }
+        let rows = diesel::sql_query(
+            "SELECT COUNT(*) AS n FROM ticket_paper_intent i
+             JOIN decision_outcome o ON i.decision_id=o.decision_id
+             WHERE i.decision_id='am' AND i.status='expired'
+             AND o.no_fill_reason='execution session elapsed' AND o.filled_qty=0
+             AND o.lot_ref IS NULL AND o.source='paper' AND o.exit_leg=1",
+        )
+        .get_result::<Count>(&mut conn)
+        .unwrap();
+        assert_eq!(rows.n, 1);
+    }
+
+    #[test]
+    fn ticket_restart_after_lunch_keeps_current_session_and_expires_at_close() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        queue::create_schema(&mut conn).unwrap();
+        conn.batch_execute(
+            "INSERT INTO ticket_paper_intent
+             (decision_id,ticket_id,code,name,side,qty,limit_price,status,created_at,valid_until)
+             VALUES
+             ('am',1,'A','A','buy',100,10,'pending','2026-12-14T02:23:39.000Z',NULL),
+             ('pm',2,'B','B','buy',100,10,'pending','2026-12-14T05:00:00.000Z',NULL),
+             ('later',3,'C','C','buy',100,10,'pending','2026-12-14T05:00:01.000Z',NULL);",
+        )
+        .unwrap();
+        assert_eq!(expire_elapsed(&mut conn, at("13:00:00")).unwrap(), 1);
+        let pending = queue::load_pending(&mut conn, "2026-12-14").unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|r| r.decision_id.as_str())
+                .collect::<Vec<_>>(),
+            ["pm", "later"]
+        );
+        assert_eq!(expire_elapsed(&mut conn, at("14:59:59")).unwrap(), 0);
+        assert_eq!(expire_elapsed(&mut conn, at("15:00:00")).unwrap(), 2);
+        assert_eq!(expire_elapsed(&mut conn, at("15:00:30")).unwrap(), 0);
+    }
 
     #[test]
     fn same_day_proposal_cannot_replay_a_morning_trigger_after_lunch() {
-        let at = |t: &str| {
-            format!("2026-12-14T{t}+08:00")
-                .parse::<DateTime<Utc>>()
-                .unwrap()
-        };
         let morning = at("09:31:00");
         assert!(same_execution_session(morning, at("09:35:00")));
         assert!(!same_execution_session(morning, at("09:30:00")));

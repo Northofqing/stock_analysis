@@ -24,7 +24,7 @@ class TicketPilot(unittest.TestCase):
                 avg_entry, no_fill_reason, source, exit_leg);
         """)
 
-    def reject(self, ticket):
+    def reject(self, ticket, reason="above limit"):
         ctx = dict(decision_id="", ticket_id=ticket, code="TEST", qty=100,
                    config_hash="test", output_kind="executable_price", valid_until="2026-12-11")
         key = "td-" + hashlib.sha256(json.dumps(ctx).encode()).hexdigest()
@@ -33,10 +33,10 @@ class TicketPilot(unittest.TestCase):
         self.db.execute("""INSERT INTO ticket_decision VALUES(?,?,'TEST',100,'test',
             'executable','triggered',?,'2026-12-11','2026-12-11')""", (key, ticket, json.dumps(ctx)))
         self.db.execute("""INSERT INTO ticket_paper_intent VALUES(?,'rejected','TEST',?,100,
-            10,'2026-12-11',NULL,NULL,'above limit',
-            '2026-12-11T01:30:00.000Z','2026-12-11T01:30:01.250Z')""", (key, ticket))
-        self.db.execute("""INSERT INTO decision_outcome VALUES(?,?,0,NULL,NULL,'above limit',
-            'paper',1)""", (key, key))
+            10,'2026-12-11',NULL,NULL,?,
+            '2026-12-11T01:30:00.000Z','2026-12-11T01:30:01.250Z')""", (key, ticket, reason))
+        self.db.execute("""INSERT INTO decision_outcome VALUES(?,?,0,NULL,NULL,?,
+            'paper',1)""", (key, key, reason))
         return key
 
     def test_only_distinct_complete_paper_decisions_count(self):
@@ -46,6 +46,9 @@ class TicketPilot(unittest.TestCase):
         key = self.reject(19)
         self.db.execute("PRAGMA query_only=ON")
         self.assertTrue(audit(self.db, "2026-12-11")["passed"])
+        strict = audit(self.db, "2026-12-11", require_fill=True)
+        self.assertTrue(strict["sample_passed"])
+        self.assertFalse(strict["passed"])
         self.db.execute("PRAGMA query_only=OFF")
         self.db.execute("INSERT INTO decision_outcome SELECT * FROM decision_outcome WHERE decision_id=?", (key,))
         report = audit(self.db, "2026-12-11")
@@ -80,6 +83,22 @@ class TicketPilot(unittest.TestCase):
         self.assertEqual(result["technical_failure_rate"], 0.5)
         self.assertFalse(result["fill_observed"])
 
+    def test_twenty_receipts_with_eight_quote_failures_are_only_twelve_samples(self):
+        reasons = (["quote unavailable: stale"] * 8 +
+                   ["post-trade concentration exceeds pretrade-equity policy"] * 3 +
+                   ["above limit"] * 9)
+        for i, reason in enumerate(reasons):
+            self.reject(i, reason)
+        self.db.execute("UPDATE ticket_paper_intent SET updated_at='2026-12-11T05:15:24Z' WHERE ticket_id=0")
+        self.db.execute("PRAGMA query_only=ON")
+        report = audit(self.db, "2026-12-11")
+        self.assertEqual((report["complete"], report["evaluated"], report["gaps"]), (20, 12, 0))
+        self.assertEqual(report["rejections"], {"quote_unavailable": 8, "concentration": 3, "above_limit": 9})
+        self.assertEqual(report["technical_failure_rate"], 0.4)
+        self.assertEqual(report["resolution_ms"]["p95"], 1250)
+        self.assertGreater(report["resolution_ms"]["max"], 10000000)
+        self.assertFalse(report["passed"])
+
     def test_latency_and_failure_rate_exclude_missing_receipts(self):
         for ticket in range(3):
             self.reject(ticket)
@@ -89,16 +108,15 @@ class TicketPilot(unittest.TestCase):
                         "(SELECT decision_id FROM ticket_paper_intent WHERE ticket_id=2)")
         result = audit(self.db, "2026-12-11")
         self.assertEqual(result["gaps"], 1)
-        self.assertEqual(result["resolution_ms"], {"n": 2, "median": 1250, "max": 1250})
+        self.assertEqual(result["resolution_ms"], {"n": 2, "median": 1250, "p95": 1250, "max": 1250})
 
     def test_unknown_or_expired_does_not_count_as_evaluated(self):
-        self.reject(1)
-        self.reject(2)
+        self.reject(1, "execution session elapsed")
+        self.reject(2, "unclassified")
         self.db.execute("UPDATE ticket_paper_intent SET status='expired' WHERE ticket_id=1")
-        self.db.execute("UPDATE ticket_paper_intent SET reject_reason='unclassified'")
-        self.db.execute("UPDATE decision_outcome SET no_fill_reason='unclassified'")
         result = audit(self.db, "2026-12-11")
         self.assertEqual((result["complete"], result["evaluated"], result["gaps"]), (2, 0, 0))
+        self.assertEqual(result["session_expired"], 1)
 
     def test_fill_requires_matching_lot_trade_and_decision(self):
         key = self.reject(1)
@@ -113,6 +131,12 @@ class TicketPilot(unittest.TestCase):
         report = audit(self.db, "2026-12-11")
         self.assertEqual(report["states"], {"filled": 1})
         self.assertTrue(report["fill_observed"])
+        self.assertFalse(audit(self.db, "2026-12-11", require_fill=True)["passed"])
+        self.db.execute("SAVEPOINT full_sample")
+        for i in range(2, 21):
+            self.reject(i)
+        self.assertTrue(audit(self.db, "2026-12-11", require_fill=True)["passed"])
+        self.db.execute("ROLLBACK TO full_sample")
         self.db.execute("UPDATE ticket_paper_intent SET limit_price=9.99")
         self.assertEqual(audit(self.db, "2026-12-11")["states"], {"trade_outcome_conflict": 1})
         self.db.execute("UPDATE decision_outcome SET source='calibration'")

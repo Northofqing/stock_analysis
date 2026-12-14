@@ -249,6 +249,12 @@ pub fn recover_saved_candidate_buys() -> Result<usize, String> {
     let binding = paper_ledger_runtime::active_binding()?;
     let db = DatabaseManager::try_get().ok_or("DB not initialized")?;
     let mut conn = db.get_conn().map_err(|error| error.to_string())?;
+    // A missing risk snapshot must not extend an intent past lunch or close.
+    match super::ticket_paper_execution::expire_elapsed(&mut conn, chrono::Utc::now()) {
+        Ok(n) if n > 0 => log::info!("[ticket-paper] expired pending={n}"),
+        Ok(_) => {}
+        Err(error) => log::warn!("[ticket-paper] pending expiry failed: {error}"),
+    }
     reconcile_persisted_candidate_buys(&mut conn, &Local::now(), &binding)
 }
 

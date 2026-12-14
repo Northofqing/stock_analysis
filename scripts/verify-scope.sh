@@ -55,8 +55,15 @@ test_targets=()
 bins=()
 selection_touched=0
 cargo_manifest=0
+ticket_pilot=0
 
 while IFS= read -r path; do
+    case "$path" in
+        scripts/ticket_paper_pilot.py|scripts/tests/test_ticket_paper_pilot.py|\
+        src/database/ticket_paper_intent.rs|src/database/decision_outcome.rs|\
+        src/decision/ticket_paper_execution.rs|src/decision/intraday_monitor.rs|\
+        src/monitor/ticket_entry_trigger.rs|src/broker/ticket.rs) ticket_pilot=1 ;;
+    esac
     case "$path" in
         *.md|docs/*|AGENTS.md|CLAUDE.md) docs_check=1 ;;
         src/*)
@@ -96,6 +103,10 @@ case " ${modules[*]-} " in *" selection "*) selection_touched=1 ;; esac
 
 if [ "$docs_check" -eq 1 ]; then
     plan+=("python3 scripts/agent-docs/check.py")
+fi
+
+if [ "$ticket_pilot" -eq 1 ]; then
+    plan+=("python3 -B -m unittest scripts.tests.test_ticket_paper_pilot")
 fi
 
 if [ "$code" -eq 1 ]; then

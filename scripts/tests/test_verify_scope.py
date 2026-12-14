@@ -90,6 +90,26 @@ class VerifyScopeTest(unittest.TestCase):
             ["git diff --check", "cargo fmt --all -- --check", "cargo test --lib risk::"],
         )
 
+    def test_ticket_audit_runs_once_before_formatting_and_keeps_rust_checks(self):
+        command = "python3 -B -m unittest scripts.tests.test_ticket_paper_pilot"
+        self.touch("src/decision/ticket_paper_execution.rs")
+        plan, _ = run_plan(self.tmp)
+        self.assertIn(command, plan)
+        self.assertLess(plan.index(command), plan.index("cargo fmt --all -- --check"))
+        self.assertIn("cargo test --lib decision::", plan)
+        self.touch("scripts/ticket_paper_pilot.py")
+        self.touch("src/database/ticket_paper_intent.rs")
+        plan, _ = run_plan(self.tmp)
+        self.assertEqual(plan.count(command), 1)
+        self.assertIn("cargo test --lib database::", plan)
+
+    def test_pilot_change_alone_runs_the_audit(self):
+        self.touch("scripts/ticket_paper_pilot.py")
+        plan, _ = run_plan(self.tmp)
+        self.assertEqual(plan, [
+            "git diff --check", "python3 -B -m unittest scripts.tests.test_ticket_paper_pilot"
+        ])
+
     def test_binary_change_targets_the_binary(self):
         self.touch("src/bin/monitor/main.rs")
         plan, _ = run_plan(self.tmp)
