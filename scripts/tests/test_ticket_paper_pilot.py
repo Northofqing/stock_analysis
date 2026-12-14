@@ -17,7 +17,7 @@ class TicketPilot(unittest.TestCase):
             CREATE TABLE ticket_decision(decision_id, ticket_id, code, qty, config_hash,
                 output_kind, proposal_status, context_json, valid_until, updated_at);
             CREATE TABLE ticket_paper_intent(decision_id, status, code, ticket_id, qty,
-                limit_price, valid_until, paper_plan_id, paper_trade_id, reject_reason, created_at);
+                limit_price, valid_until, paper_plan_id, paper_trade_id, reject_reason, created_at, updated_at);
             CREATE TABLE paper_trades(plan_id, id, status, quantity, fill_price, code, direction);
             CREATE TABLE paper_trade_decision(plan_id, decision_id);
             CREATE TABLE decision_outcome(decision_id, outcome_id, filled_qty, lot_ref,
@@ -33,7 +33,8 @@ class TicketPilot(unittest.TestCase):
         self.db.execute("""INSERT INTO ticket_decision VALUES(?,?,'TEST',100,'test',
             'executable','triggered',?,'2026-12-11','2026-12-11')""", (key, ticket, json.dumps(ctx)))
         self.db.execute("""INSERT INTO ticket_paper_intent VALUES(?,'rejected','TEST',?,100,
-            10,'2026-12-11',NULL,NULL,'above limit','2026-12-11')""", (key, ticket))
+            10,'2026-12-11',NULL,NULL,'above limit',
+            '2026-12-11T01:30:00.000Z','2026-12-11T01:30:01.250Z')""", (key, ticket))
         self.db.execute("""INSERT INTO decision_outcome VALUES(?,?,0,NULL,NULL,'above limit',
             'paper',1)""", (key, key))
         return key
@@ -79,6 +80,26 @@ class TicketPilot(unittest.TestCase):
         self.assertEqual(result["technical_failure_rate"], 0.5)
         self.assertFalse(result["fill_observed"])
 
+    def test_latency_and_failure_rate_exclude_missing_receipts(self):
+        for ticket in range(3):
+            self.reject(ticket)
+        self.db.execute("""UPDATE ticket_paper_intent SET updated_at='2026-12-11T01:35:00.000Z'
+            WHERE ticket_id=2""")
+        self.db.execute("DELETE FROM decision_outcome WHERE decision_id IN "
+                        "(SELECT decision_id FROM ticket_paper_intent WHERE ticket_id=2)")
+        result = audit(self.db, "2026-12-11")
+        self.assertEqual(result["gaps"], 1)
+        self.assertEqual(result["resolution_ms"], {"n": 2, "median": 1250, "max": 1250})
+
+    def test_unknown_or_expired_does_not_count_as_evaluated(self):
+        self.reject(1)
+        self.reject(2)
+        self.db.execute("UPDATE ticket_paper_intent SET status='expired' WHERE ticket_id=1")
+        self.db.execute("UPDATE ticket_paper_intent SET reject_reason='unclassified'")
+        self.db.execute("UPDATE decision_outcome SET no_fill_reason='unclassified'")
+        result = audit(self.db, "2026-12-11")
+        self.assertEqual((result["complete"], result["evaluated"], result["gaps"]), (2, 0, 0))
+
     def test_fill_requires_matching_lot_trade_and_decision(self):
         key = self.reject(1)
         plan = "paper:epoch:ticket-buy-v1:" + key
@@ -92,5 +113,7 @@ class TicketPilot(unittest.TestCase):
         report = audit(self.db, "2026-12-11")
         self.assertEqual(report["states"], {"filled": 1})
         self.assertTrue(report["fill_observed"])
+        self.db.execute("UPDATE ticket_paper_intent SET limit_price=9.99")
+        self.assertEqual(audit(self.db, "2026-12-11")["states"], {"trade_outcome_conflict": 1})
         self.db.execute("UPDATE decision_outcome SET source='calibration'")
         self.assertEqual(audit(self.db, "2026-12-11")["states"], {"missing_outcome": 1})

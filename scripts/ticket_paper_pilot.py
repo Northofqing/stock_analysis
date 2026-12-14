@@ -8,6 +8,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import date
 from pathlib import Path
+from statistics import median
 
 TARGET = 20
 
@@ -34,6 +35,7 @@ SELECT e.id, e.events, e.ticket, d.ticket_id, d.code, d.qty, d.config_hash,
        i.status, i.code AS intent_code, i.ticket_id AS intent_ticket,
        i.qty AS intent_qty, i.limit_price, i.valid_until AS intent_until,
        i.paper_plan_id, i.paper_trade_id, i.reject_reason,
+       ROUND((julianday(i.updated_at) - julianday(i.created_at)) * 86400000) AS resolution_ms,
        p.id AS trade, p.status AS trade_status, p.quantity, p.fill_price,
        p.code AS trade_code, p.direction, l.decision_id AS linked,
        o.outcome_id, o.filled_qty, o.lot_ref, o.avg_entry, o.no_fill_reason
@@ -113,14 +115,18 @@ def rejection_kind(reason):
 
 def audit(db, since):
     db.row_factory = sqlite3.Row
-    states, reasons = {}, {}
+    states, reasons, elapsed = {}, {}, {}
     for row in db.execute(TRIGGERS, (since,)):
         key = row["id"]
         states[key] = "duplicate_outcome" if key in states else classify(row)
+        if row["resolution_ms"] is not None:
+            elapsed[key] = int(row["resolution_ms"])
         if row["status"] == "rejected":
             reasons[key] = rejection_kind(row["reject_reason"] or "")
     counts = Counter(states.values())
-    complete = sum(counts[k] for k in ("filled", "not_filled", "rejected", "expired"))
+    terminal = ("filled", "not_filled", "rejected", "expired")
+    complete = sum(counts[k] for k in terminal)
+    durations = [ms for key, ms in elapsed.items() if ms >= 0 and states[key] in terminal]
     gaps = len(states) - complete - counts["reference"]
     # 只对闭环且唯一的决策分类。保留缺回执等历史拒单的原始分布供排障。
     verified = Counter(kind for key, kind in reasons.items() if states[key] == "rejected")
@@ -131,6 +137,8 @@ def audit(db, since):
                 states=dict(counts), rejections=dict(Counter(reasons.values())),
                 evaluated=evaluated, technical_failures=failures,
                 technical_failure_rate=failures / complete if complete else None,
+                resolution_ms=dict(n=len(durations), median=median(durations) if durations else None,
+                                   max=max(durations, default=None)),
                 fill_observed=counts["filled"] > 0,
                 passed=evaluated >= TARGET and gaps == 0)
 

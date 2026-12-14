@@ -6,21 +6,15 @@ use std::collections::HashMap;
 
 pub(crate) struct TicketQuotes<'a> {
     provider: &'a dyn QuoteProvider,
-    quotes: HashMap<String, ExecutionQuote>,
+    quotes: Result<HashMap<String, ExecutionQuote>, String>,
 }
 
 impl<'a> TicketQuotes<'a> {
     pub(crate) fn new(provider: &'a dyn QuoteProvider, codes: &[String]) -> Self {
-        // Never execute a partial/invalid batch. Reacquire independent full
-        // evidence for each decision if the group could not be admitted.
-        let quotes = provider.get_execution_batch(codes).unwrap_or_else(|error| {
-            log::warn!(
-                "[ticket-paper] batch unavailable, isolating {} codes: {error}",
-                codes.len()
-            );
-            HashMap::new()
-        });
-        Self { provider, quotes }
+        Self {
+            provider,
+            quotes: provider.get_execution_batch(codes),
+        }
     }
 
     pub(crate) fn take(
@@ -29,7 +23,8 @@ impl<'a> TicketQuotes<'a> {
         created_at: DateTime<Utc>,
         clock: impl Fn() -> DateTime<Utc>,
     ) -> Result<ExecutionQuote, String> {
-        if let Some(quote) = self.quotes.remove(code) {
+        let quotes = self.quotes.as_mut().map_err(|error| error.clone())?;
+        if let Some(quote) = quotes.remove(code) {
             let now = clock();
             if quote.observed_at > now {
                 return Err(format!("future quote for {code}"));
@@ -170,5 +165,28 @@ mod tests {
             .quote(0)
             .check_age("a", now - Duration::nanoseconds(1))
             .is_err());
+    }
+
+    #[test]
+    fn provider_outage_does_not_fan_out_into_single_requests() {
+        struct Offline;
+        impl QuoteProvider for Offline {
+            fn get_execution_batch(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, ExecutionQuote>, String> {
+                Err("offline".into())
+            }
+            fn get_execution_quote(&self, _: &str) -> Result<ExecutionQuote, String> {
+                panic!("outage fan-out");
+            }
+        }
+        let mut quotes = TicketQuotes::new(&Offline, &["a".into(), "b".into()]);
+        for code in ["a", "b"] {
+            assert_eq!(
+                quotes.take(code, Utc::now(), Utc::now).unwrap_err(),
+                "offline"
+            );
+        }
     }
 }

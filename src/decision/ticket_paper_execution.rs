@@ -46,51 +46,60 @@ pub fn execute_pending_ticket_intents(
         let mut codes: Vec<_> = chunk.iter().map(|row| row.intent.code.clone()).collect();
         codes.sort_unstable();
         codes.dedup();
-        let mut quotes =
-            crate::broker::ticket::TicketQuotes::new(crate::broker::quote_provider()?, &codes);
+        let mut quotes = match crate::broker::quote_provider() {
+            Ok(provider) => crate::broker::ticket::TicketQuotes::new(provider, &codes),
+            Err(error) => {
+                log::warn!("[ticket-paper] pending without provider: {error}");
+                report.errors += chunk.len();
+                continue;
+            }
+        };
         for row in chunk {
             let intent = &row.intent;
             let decision_id = &intent.decision_id;
-            let created = row
-                .created_at
-                .parse::<DateTime<Utc>>()
-                .map_err(|error| format!("invalid ticket time {decision_id}: {error}"))?;
-            let quote = quotes.take(&intent.code, created, Utc::now);
-            let quote = match quote {
-                _ if !same_execution_session(created, Utc::now()) => {
-                    let mut conn = db.get_conn().map_err(|e| e.to_string())?;
-                    queue::mark_terminal(
-                        &mut conn,
-                        decision_id,
-                        queue::STATUS_EXPIRED,
-                        None,
-                        None,
-                        Some("execution session elapsed"),
-                    )?;
-                    report.expired += 1;
+            let created = match row.created_at.parse::<DateTime<Utc>>() {
+                Ok(created) => created,
+                Err(error) => {
+                    log::warn!("[ticket-paper] invalid ticket time {decision_id}: {error}");
+                    report.errors += 1;
                     continue;
                 }
-                Ok(quote) if quote.price <= intent.limit_price + f64::EPSILON => quote,
+            };
+            // A refresh may have crossed a session boundary. Recheck before claim.
+            let quote = same_execution_session(created, Utc::now())
+                .then(|| quotes.take(&intent.code, created, Utc::now))
+                .filter(|_| same_execution_session(created, Utc::now()));
+            let quote = match quote {
+                Some(Ok(quote)) if quote.price <= intent.limit_price + f64::EPSILON => quote,
                 other => {
-                    let reason = match other {
-                        Err(error) => format!("quote unavailable: {error}"),
-                        Ok(q) => {
-                            format!("price {:.4} above limit {:.4}", q.price, intent.limit_price)
-                        }
+                    let (status, reason) = match other {
+                        None => (
+                            queue::STATUS_EXPIRED,
+                            "execution session elapsed".to_owned(),
+                        ),
+                        Some(Err(error)) => (
+                            queue::STATUS_REJECTED,
+                            format!("quote unavailable: {error}"),
+                        ),
+                        Some(Ok(q)) => (
+                            queue::STATUS_REJECTED,
+                            format!("price {:.4} above limit {:.4}", q.price, intent.limit_price),
+                        ),
                     };
                     let mut conn = db.get_conn().map_err(|e| e.to_string())?;
                     match queue::mark_terminal(
                         &mut conn,
                         decision_id,
-                        queue::STATUS_REJECTED,
+                        status,
                         None,
                         None,
                         Some(&reason),
                     ) {
+                        Ok(()) if status == queue::STATUS_EXPIRED => report.expired += 1,
                         Ok(()) => report.rejected += 1,
                         Err(error) => {
                             report.errors += 1;
-                            log::warn!("[ticket-paper] decision={decision_id} reject: {error}");
+                            log::warn!("[ticket-paper] decision={decision_id} {status}: {error}");
                         }
                     }
                     continue;

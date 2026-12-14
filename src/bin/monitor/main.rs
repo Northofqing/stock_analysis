@@ -178,7 +178,9 @@ fn paper_refresh_due(
     if complete {
         return false;
     }
-    let local = now.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap()).naive_local();
+    let local = now
+        .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+        .naive_local();
     let session = calendar::session_at(local);
     let key = (local.date(), session);
     if !session.is_trading() || *last == Some(key) {
@@ -10724,7 +10726,8 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                 log::warn!("[intraday_monitor] saved paper candidate recovery blocked: {error}");
             }
             let mut banner = current_banner_for("v16.3 paper decision");
-            if std::env::var_os(stock_analysis::trading::paper_ledger_runtime::BINDING_ENV).is_some()
+            if std::env::var_os(stock_analysis::trading::paper_ledger_runtime::BINDING_ENV)
+                .is_some()
                 && paper_refresh_due(
                     &mut last_paper_refresh,
                     chrono::Utc::now(),

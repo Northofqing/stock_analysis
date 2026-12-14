@@ -175,3 +175,34 @@
   日志 `monitor-manual.log` 里那条 `retained monitor requires an existing
   Schema9 store, got 14`。
 
+## 2026-12-14　Ticket 执行与验收中已淘汰的方案
+
+- 只按完整记录数验收会产生误判。基线 `ba4746903` 在内存库里把 20 次
+  取价失败算作通过。同一批输入在修复后得到 `complete=20`、`evaluated=0`、
+  `passed=false`。运行
+  `python3 -B -m unittest scripts.tests.test_ticket_paper_pilot.TicketPilot.test_quote_failures_are_traceable_but_cannot_pass_the_pilot`
+  可检查这一条件。测试数据不进入生产样本。
+- 不直接把触发价当作执行报价。`TriggerHit` 没有保留行情源时间和当日价带。
+  用 `git show ba4746903:src/monitor/ticket_entry_trigger.rs` 检查字段即可复核。
+  触发价仍是买入限价。执行时单独取得可核验的行情。
+- 不对整批服务中断逐票重试。在 `e6f383df6` 的 `TicketQuotes::new` 中，
+  批量失败会被转换为空表。断网测试会在第一笔单票请求触发
+  `outage fan-out`。网关标记可重试时，整批最多再取一次。
+  整批仍然失败就保留错误，仅局部异常走独立取价。
+  运行 `cargo test --lib broker::ticket::tests` 可验证中断、时间边界和调用次数。
+  50 票中 1 票过时的受控测试记录了逐票 50 次、批量加刷新 2 次。
+  这里只统计行情接口调用，不推断线上耗时、价带请求数或成交改善。
+- 不能把 5 秒超时全部归因于上游。12 月 14 日 09:35 至 09:51 的 7 次
+  过期拒单，行情完成审计时已过去 3,649 至 4,850 毫秒，距拒单还有
+  438 至 4,386 毫秒。复核时按 `src/data_gateway/review.rs` 的
+  `acquisition_request_hash` 计算 `RealtimeMarketQuotes` 单票请求哈希，
+  取拒单前最近的同哈希成功记录，比较 `data_acquisition_audit.source_at`、
+  `created_at` 和 `ticket_paper_intent.updated_at`。7 条记录的首尾时差与
+  拒单原因内的 `age_ms` 相差不超过 1 毫秒。没有逐段耗时，无法继续拆分价带查询和本地处理。
+- 仅在开盘补刷账户指标无法保证盘中持续可用。生产日志在 10:14 至 10:42
+  多次出现 `paper account valuation requires complete fresh qualified quotes`。
+  10:41:55 的 `max_age_ms=16137` 超过 10 秒。旧版先读持仓、再取价，
+  随后重放账本和归因记录，最后再读一次版本。取价提前消耗了时间预算。
+  当前先读取带归因的持仓视图，按去重代码批量取价，取价后复核版本和事件哈希，
+  最后再做 10 秒检查。用 `cargo test --lib paper_ledger_runtime::account_metrics_tests`
+  检查缺价、并发变更和时间限制。线上等待是否缩短仍需部署后验证。
