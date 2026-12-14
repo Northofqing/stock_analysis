@@ -50,6 +50,9 @@ class TicketPilot(unittest.TestCase):
         report = audit(self.db, "2026-12-11")
         self.assertEqual((report["complete"], report["gaps"]), (19, 1))
         self.assertEqual(report["states"]["duplicate_outcome"], 1)
+        self.assertEqual(report["rejections"], {"above_limit": 20})
+        self.assertEqual(report["evaluated"], 19)
+        self.assertFalse(report["passed"])
 
     def test_missing_trigger_and_tampered_context_are_gaps(self):
         self.reject(1)
@@ -58,6 +61,23 @@ class TicketPilot(unittest.TestCase):
         self.db.execute("UPDATE ticket_decision SET context_json='{}' WHERE ticket_id=2")
         self.assertEqual(audit(self.db, "2026-12-11")["states"],
                          {"missing_trigger": 1, "context_hash_mismatch": 1})
+
+    def test_quote_failures_are_traceable_but_cannot_pass_the_pilot(self):
+        for ticket in range(20):
+            self.reject(ticket)
+        reason = "quote unavailable: realtime quote for TEST is stale: age_ms=5288"
+        self.db.execute("UPDATE ticket_paper_intent SET reject_reason=?", (reason,))
+        self.db.execute("UPDATE decision_outcome SET no_fill_reason=?", (reason,))
+        result = audit(self.db, "2026-12-11")
+        self.assertEqual((result["complete"], result["gaps"]), (20, 0))
+        self.assertFalse(result["passed"])
+        self.assertEqual((result["evaluated"], result["technical_failures"]), (0, 20))
+        for ticket in range(20, 40):
+            self.reject(ticket)
+        result = audit(self.db, "2026-12-11")
+        self.assertEqual((result["evaluated"], result["technical_failures"]), (20, 20))
+        self.assertEqual(result["technical_failure_rate"], 0.5)
+        self.assertFalse(result["fill_observed"])
 
     def test_fill_requires_matching_lot_trade_and_decision(self):
         key = self.reject(1)
@@ -69,6 +89,8 @@ class TicketPilot(unittest.TestCase):
         self.db.execute("INSERT INTO paper_trades VALUES(?,7,'Filled',100,10,'TEST','buy')", (plan,))
         self.assertEqual(audit(self.db, "2026-12-11")["states"], {"trade_link_conflict": 1})
         self.db.execute("INSERT INTO paper_trade_decision VALUES(?,?)", (plan, key))
-        self.assertEqual(audit(self.db, "2026-12-11")["states"], {"filled": 1})
+        report = audit(self.db, "2026-12-11")
+        self.assertEqual(report["states"], {"filled": 1})
+        self.assertTrue(report["fill_observed"])
         self.db.execute("UPDATE decision_outcome SET source='calibration'")
         self.assertEqual(audit(self.db, "2026-12-11")["states"], {"missing_outcome": 1})

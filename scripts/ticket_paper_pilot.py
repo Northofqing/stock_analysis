@@ -1,4 +1,4 @@
-"""只读核对指定日期以来的 Ticket 模拟执行链。退出码 1 表示流程验收未通过。"""
+"""只读核对 Ticket 模拟执行。passed 仅指流程样本达标，成交证据单列。"""
 
 import argparse
 import hashlib
@@ -97,27 +97,42 @@ def classify(row):
     return "trade_outcome_conflict"
 
 
+def rejection_kind(reason):
+    if reason.startswith("quote unavailable"):
+        return "quote_unavailable"
+    if reason == "above limit" or (reason.startswith("price ") and " above limit " in reason):
+        return "above_limit"
+    if reason == "post-trade concentration exceeds pretrade-equity policy":
+        return "concentration"
+    if reason.startswith(("post-trade cash floor", "account gate:", "Unsafe 禁止成交")):
+        return "risk"
+    if reason in ("ticket no longer executable", "legacy candidate already filled"):
+        return "ineligible"
+    return "other"
+
+
 def audit(db, since):
     db.row_factory = sqlite3.Row
-    states, reasons = {}, Counter()
+    states, reasons = {}, {}
     for row in db.execute(TRIGGERS, (since,)):
         key = row["id"]
         states[key] = "duplicate_outcome" if key in states else classify(row)
         if row["status"] == "rejected":
-            reason = row["reject_reason"] or ""
-            if reason.startswith("quote unavailable"):
-                reasons["quote_unavailable"] += 1
-            elif "above limit" in reason:
-                reasons["above_limit"] += 1
-            elif "concentration" in reason:
-                reasons["concentration"] += 1
-            else:
-                reasons["other"] += 1
+            reasons[key] = rejection_kind(row["reject_reason"] or "")
     counts = Counter(states.values())
     complete = sum(counts[k] for k in ("filled", "not_filled", "rejected", "expired"))
     gaps = len(states) - complete - counts["reference"]
+    # 只对闭环且唯一的决策分类。保留缺回执等历史拒单的原始分布供排障。
+    verified = Counter(kind for key, kind in reasons.items() if states[key] == "rejected")
+    failures = verified["quote_unavailable"]
+    evaluated = counts["filled"] + counts["not_filled"] + sum(
+        verified[kind] for kind in ("above_limit", "concentration", "risk"))
     return dict(since=since, target=TARGET, complete=complete, gaps=gaps,
-                states=dict(counts), rejections=dict(reasons), passed=complete >= TARGET and gaps == 0)
+                states=dict(counts), rejections=dict(Counter(reasons.values())),
+                evaluated=evaluated, technical_failures=failures,
+                technical_failure_rate=failures / complete if complete else None,
+                fill_observed=counts["filled"] > 0,
+                passed=evaluated >= TARGET and gaps == 0)
 
 
 if __name__ == "__main__":
