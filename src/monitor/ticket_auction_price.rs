@@ -28,6 +28,7 @@ use diesel::sql_types::{Double, Nullable, Text};
 use crate::database::{ticket_lifecycle, DatabaseManager};
 use crate::monitor::auction_watch::AuctionRow;
 use crate::monitor::ticket_card;
+use crate::monitor::ticket_decision::{DecisionContext, EntryMode};
 use crate::monitor::ticket_regime::{self, Regime};
 
 /// Q4：保成交上浮比例（operator 可改）。
@@ -149,7 +150,7 @@ pub struct PriceLine {
     pub risk_note: Option<String>,
     /// 竞价量比（首段）；缺失写 N/A，不补 0。
     pub auction_volume_ratio: Option<f64>,
-    /// 日线指标摘要（截至上一交易日收盘）；盘中不冒充分钟级。
+    /// 日线量价摘要，自带实际行情日期。
     pub tech_note: Option<String>,
     /// 最新提案区间与竞价位置；终态提案只作复盘，不再当新参考。
     pub plan_note: Option<String>,
@@ -225,9 +226,7 @@ impl PriceLine {
             format!("{base}\n  {}", self.position_note)
         };
         if let Some(note) = &self.tech_note {
-            // 2026-12-08：tech_note 来自 volume_price_before（上一根日线）；周一/节假日后
-            // 不是“昨日”，统一标“上一交易日”，避免日期误导。
-            rendered.push_str(&format!("\n  上一交易日{note}"));
+            rendered.push_str(&format!("\n  {note}"));
         }
         if let Some(note) = &self.plan_note {
             rendered.push_str(&format!("\n  {note}"));
@@ -271,8 +270,7 @@ impl TrendReviewLine {
             out.push_str(&format!("\n  {}", self.position_note));
         }
         if let Some(note) = &self.tech_note {
-            // 2026-12-08：上一交易日日线量价（同 EmotionLine）。
-            out.push_str(&format!("\n  上一交易日{note}"));
+            out.push_str(&format!("\n  {note}"));
         }
         if let Some(note) = &self.plan_note {
             out.push_str(&format!("\n  {note}"));
@@ -645,45 +643,8 @@ fn plan_note_on(conn: &mut SqliteConnection, ticket_id: i64, auction_price: f64)
         status_text,
         "triggered" | "invalidated" | "expired" | "superseded"
     );
-    let mut note = match (context.price_low, context.price_high) {
-        (Some(low), Some(high)) if high > 0.0 => {
-            let zero_width = (high - low).abs() < 0.005;
-            let breakout = context.entry_mode.as_str() == "breakout";
-            let breakout_trigger = context.trigger_level.unwrap_or(low);
-            let position = if breakout {
-                if auction_price >= breakout_trigger {
-                    "竞价站上触发位（价格已触及，非成交）"
-                } else {
-                    "竞价低于触发位（等待）"
-                }
-            } else if auction_price > high {
-                "竞价高于上沿（不追）"
-            } else if auction_price < low {
-                "竞价低于下沿（等待）"
-            } else {
-                "竞价在区间内"
-            };
-            let range = if zero_width {
-                format!("触发位 {low:.2}")
-            } else {
-                format!("区间 {low:.2}~{high:.2}")
-            };
-            let trigger = if zero_width {
-                String::new()
-            } else {
-                context
-                    .trigger_level
-                    .map(|value| format!("｜突破 {value:.2}"))
-                    .unwrap_or_default()
-            };
-            let abandon = context
-                .abandon
-                .map(|value| format!("｜放弃 {value:.2}"))
-                .unwrap_or_default();
-            format!("提案：{range}{trigger}{abandon}｜{position}")
-        }
-        _ => format!("提案：{}（无区间）", proposal_status_label(status_text)),
-    };
+    let mut note = auction_plan_note(&context, auction_price)
+        .unwrap_or_else(|| format!("提案：{}（无区间）", proposal_status_label(status_text)));
     if terminal {
         note.push_str(&format!(
             "｜提案已{}，仅复盘",
@@ -691,6 +652,50 @@ fn plan_note_on(conn: &mut SqliteConnection, ticket_id: i64, auction_price: f64)
         ));
     }
     Some(note)
+}
+
+fn auction_plan_note(context: &DecisionContext, auction_price: f64) -> Option<String> {
+    let (low, high) = (context.price_low?, context.price_high.filter(|v| *v > 0.0)?);
+    let single = (high - low).abs() < 0.005;
+    let mut range = if single {
+        format!("参考价 {low:.2}")
+    } else {
+        format!("区间 {low:.2}~{high:.2}")
+    };
+    // 这里比较的是提案快照。盘中实际突破位由触发日行情决定。
+    let breakout = context.entry_mode == EntryMode::Breakout;
+    if !breakout && !single {
+        if let Some(level) = context.trigger_level {
+            range.push_str(&format!("｜提案前高 {level:.2}"));
+        }
+    }
+    let position = if breakout {
+        match context.trigger_level {
+            Some(level) if auction_price >= level => {
+                format!("竞价触及提案突破位 {level:.2}（非成交）")
+            }
+            Some(level) => format!("竞价低于提案突破位 {level:.2}（等待）"),
+            None => "提案突破位缺失".to_owned(),
+        }
+    } else if single {
+        match auction_price.total_cmp(&low) {
+            std::cmp::Ordering::Greater => "竞价高于参考价",
+            std::cmp::Ordering::Less => "竞价低于参考价",
+            std::cmp::Ordering::Equal => "竞价等于参考价",
+        }
+        .to_owned()
+    } else if auction_price > high {
+        "竞价高于上沿（不追）".to_owned()
+    } else if auction_price < low {
+        "竞价低于下沿（等待）".to_owned()
+    } else {
+        "竞价在区间内".to_owned()
+    };
+    let abandon = context
+        .abandon
+        .map(|value| format!("｜放弃 {value:.2}"))
+        .unwrap_or_default();
+    Some(format!("提案：{range}{abandon}｜{position}"))
 }
 
 /// 给情绪型活跃票算竞价买价。
@@ -1037,6 +1042,34 @@ mod tests {
     }
 
     #[test]
+    fn auction_compares_and_displays_the_same_proposal_level() {
+        let mut plan = DecisionContext::new(
+            1,
+            "000030",
+            "2026-12-11",
+            "test",
+            "emotion",
+            EntryMode::Breakout,
+        );
+        plan.price_low = Some(3.44);
+        plan.price_high = Some(3.44);
+        plan.trigger_level = Some(3.71);
+        let below = auction_plan_note(&plan, 3.60).unwrap();
+        assert!(below.contains("参考价 3.44"));
+        assert!(below.contains("竞价低于提案突破位 3.71"));
+        let at = auction_plan_note(&plan, 3.71).unwrap();
+        assert!(at.contains("竞价触及提案突破位 3.71（非成交）"));
+        plan.trigger_level = None;
+        assert!(auction_plan_note(&plan, 4.08)
+            .unwrap()
+            .contains("提案突破位缺失"));
+        plan.entry_mode = EntryMode::Pullback;
+        assert!(auction_plan_note(&plan, 3.60)
+            .unwrap()
+            .contains("高于参考价"));
+    }
+
+    #[test]
     fn render_includes_volume_indicators_and_plan_status() {
         let line = PriceLine {
             code: "002205".to_string(),
@@ -1051,15 +1084,16 @@ mod tests {
             position: PositionContext::NoPosition,
             risk_note: None,
             auction_volume_ratio: Some(1.32),
-            tech_note: Some("竞价量比 1.32｜量价 放量上涨".to_string()),
+            tech_note: Some("竞价量比 1.32｜量价 放量上涨（2026-11-12 未复权）".to_string()),
             plan_note: Some(
                 "提案：区间 10.25~10.85｜突破 10.85｜放弃 9.21｜竞价低于下沿（等待）".to_string(),
             ),
         };
         let text = line.render_as(OutputKind::ReferencePrice);
         assert!(text.contains("竞价量比 1.32"));
-        assert!(text.contains("上一交易日竞价量比 1.32"));
-        assert!(text.contains("量价 放量上涨"));
+        assert!(!text.contains("上一交易日竞价量比"));
+        assert!(text.contains("量价 放量上涨（2026-11-12 未复权）"));
+        assert!(!text.contains("上一交易日量价"));
         assert!(!text.contains("MACD"));
         assert!(!text.contains("KDJ"));
         assert!(!text.contains("RSI"));
@@ -1093,7 +1127,7 @@ mod tests {
                 auction_pct: 0.51,
                 position_note: "持仓：无".to_string(),
                 auction_volume_ratio: Some(1.1),
-                tech_note: Some("量价 放量上涨".to_string()),
+                tech_note: Some("量价 放量上涨（2026-11-12 未复权）".to_string()),
                 plan_note: Some("提案：区间 10.25~10.85".to_string()),
             }],
             ..Default::default()
@@ -1104,7 +1138,8 @@ mod tests {
         assert!(text.contains("趋势复核（只读）"));
         assert!(text.contains("只读复核，不自动买入"));
         assert!(!text.contains("ma 回踩"));
-        assert!(text.contains("量价 放量上涨"));
+        assert!(text.contains("量价 放量上涨（2026-11-12 未复权）"));
+        assert!(!text.contains("上一交易日量价"));
         assert!(!text.contains("MACD"));
         assert!(!text.contains("→ 竞价参考价"));
         assert!(!text.contains("→ 买价"));

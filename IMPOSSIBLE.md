@@ -227,3 +227,41 @@
   严格核查使用 `scripts/ticket_paper_pilot.py` 的 `--require-fill`。
   用 `python3 -B -m unittest scripts.tests.test_ticket_paper_pilot`
   复核零成交、关联错误和有效成交，测试库与生产库隔离。
+
+## 2026-12-14　主推送量价不能假定为上一交易日
+
+- 在提交 `0fcea2df3` 上，`volume_description` 会把正常标签渲染为“量价 量价正常”。
+  `920396` 在 12 月 11 日竞价正文里被标作“上一交易日”，但在当次只读行情快照中，
+  12 月 11 日之前最近的有效日线是 12 月 9 日。12 月 14 日的 4 条异动说明也只取到这根。
+  用下列查询核对。缺表外证据，不能推断是停牌还是上游漏数。
+
+```sql
+SELECT code, max(date) FROM stock_daily
+WHERE code IN ('920396', '920403') AND date < '2026-12-11' AND close > 0
+GROUP BY code;
+```
+
+- 仅检查旧版审计的退出码会遗漏中文紧邻指标名的情况。
+  在该提交上，`find_flags('站上MA20均线，RSI6超买')` 返回空列表。
+  现在用 `python3 -B -m unittest scripts.tests.test_audit_push_tech_caliber`
+  检查中文、不同周期、非交易日、盘中误用当日日线和零样本。
+- 仅有涨跌幅缺失不能断言涨停状态未知。有精确涨停价且明确未涨停时，
+  旧标签“涨停判定缺失”与 `limit_up_known=true` 冲突。
+  用 `cargo test --lib monitor::ticket_card::tests` 复核精确价、两个量比的分母、除权日和日期上界。
+  未复权标注不等于完成复权。只读库的 `corporate_action` 最新生效日为 2026-10-23，
+  据此无法排除之后发生的公司行动。
+
+## 2026-12-14　参考价和突破位混用
+
+12 月 11 日和 14 日的两次日志抽样中，69 条突破确认有 14 条给两个不同价位都标了“触发位”。
+用代码和事件日期关联 `ticket_event` 与 `ticket_decision`，核验时还要求
+`occurrence_identity=decision_id` 且原摘要与日志一致。以 12 月 14 日的 000030 为例，
+旧正文同时显示“站上触发位 4.08”和“触发位 3.44”。3.44 是提案区间两端重合时的参考价。
+提案保存的突破位是 3.71，盘中按触发日之前最近的最高价 4.08 判断。
+
+旧竞价文案也会比较提案突破位却展示区间下沿。抽样 277 条有提案的竞价记录，
+其中 31 条突破提案的单点参考价与比较值不同，13 条的两个值分处竞价两侧。
+在 `0fcea2df3` 中检查 `plan_note_on` 的 `zero_width` 分支可复现。
+现用 `auction_compares_and_displays_the_same_proposal_level` 和
+`zero_width_range_renders_trigger_not_degenerate` 核对比较值和展示值。
+保留已有价格判据、终态、告警去重分组及成交核验逻辑。

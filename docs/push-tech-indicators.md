@@ -7,7 +7,7 @@ MACD/KDJ/SKDJ/RSI/5日量比等分析数值不再进入主推送正文，保留�
 
 F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中异动告警也一并只展示量价描述；全量 MACD/KDJ/SKDJ/RSI/5日量比只保留在技术卡/分析层。
 
-> **部署状态（2026-12-11 09:55 CST，已核对）**：当前运行根 binary 为
+> **历史部署记录（2026-12-11 09:55 CST）** 当时运行根 binary 为
 > `6504f278e20a4c2cbd6edb1be32347bab8d1291d333cb4c4d1c6c3e47394eaec`，PID `962`，
 > 包含 NewsFlash 同批高分强度排序、N02 Top3 同强度确定性/时间排序，以及此前的
 > `config_hash`/`output_kind`、ticket_paper_intent、明日计划日期和观察池名修复；
@@ -43,11 +43,13 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 
 ## 1. 数据口径
 
-- 取该股票**最后一根日线**，不是当日盘中量比。
-- 该日线当前来自 `HistoricalBars`；按 2026-11-04 上游回函（`grpc_handoffs/2026-11-04-deep-report-data-gaps-windows-response.md:26/:171`），`HistoricalBars` 实测为 **Unadjusted（未复权）**，不是前复权；跨除权日的 MA/ATR/MACD/RSI 等会失真。涨停判定用交易所口径 `pct_chg`，不受影响。
+- 盘前、竞价及盘中只读业务日之前已入库的日线。R-07 盘后允许读取当日已入库的日线。
+- 量价摘要显示实际取到的日线日期，如 `量价 正常（2026-12-11 未复权）`。个股缺数时可能早于上一交易日。少于 7 根、前收无效或前五日均量为零时不生成摘要。
+- 量价仅用于解释历史行情。它不参与 Ticket 触发、风控、报价资格或成交验收。
+- 该日线当前来自 `HistoricalBars`；按 2026-11-04 上游回函（`grpc_handoffs/2026-11-04-deep-report-data-gaps-windows-response.md:26/:171`），`HistoricalBars` 实测为 **Unadjusted（未复权）**，不是前复权；跨除权日的 MA/ATR/MACD/RSI 等会失真。涨停判定优先使用该日精确涨停价，缺失才按 `pct_chg` 和板块阈值判断。
 - `ticket_card` 和 `buy_zone` 自 2026-12-02 起对回看窗口内的公司行动打 `adjustment_gap`，分别显示“除权窗口（指标未复权）”和“除权窗口：指标未复权，MA/买点仅作参考”；这是可见性标记，不是复权修复。其它直接消费日线的路径尚未统一加这个标记。
 - `5日量比 = 最后一根成交量 / 前 5 个交易日平均成交量`（不含最后一根）。
-- 阈值常量在 `src/monitor/ticket_card.rs:588-593`：
+- 阈值常量见 `src/monitor/ticket_card.rs` 的 `VOLUME_HEAVY_RATIO` 等。
   - 放量：`ratio >= 1.8`
   - 缩量：`ratio <= 0.8`
   - 放量滞涨的“价格没动”：`|涨跌幅| <= 1%`
@@ -55,8 +57,7 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 
 ## 2. 分析层字段（主推送不展示）
 
-主推送正文只保留 `量价 <描述>`；下面这些字段只留在技术卡/分析层，便于追溯，
-不进入盘前热点、09:25、R-07、触发确认和异动告警的主推送正文。
+主推送的日线摘要只保留定性量价、日期和复权口径。完整数值留在技术卡和分析层。
 
 | 字段 | 参数/口径 | 含义 | 参与触发？ |
 |---|---|---|---|
@@ -67,7 +68,7 @@ F2-A 口径（2026-12-01）：R-07 明日观察池、盘中触发确认、盘中
 | RSI | 6/12/24 周期 | `RSI6/RSI12/RSI24` 三个数 | 否 |
 | 形态 / 量价 | 最后一根日线的量价标签，见下表 | 如 `放量上涨`、`缩量涨停` | 否 |
 | 5日量比 | 最后一根日线量 / 前 5 个交易日均量 | 量能倍数 | 否 |
-| MA20 | 20 日均线；仅技术卡/分析层 | 现价在上方/下方（技术卡） | 否 |
+| MA20 | 20 日均线；仅技术卡/分析层 | 该日收盘价相对均线的位置（技术卡） | 否 |
 | ATR14 | 14 日真实波幅；仅技术卡/分析层 | `ATR14` 与 `1×/2×ATR`（技术卡） | 否 |
 | 振幅 | `(high−low)/前收×100`；仅 ticket card 渲染 | 日振幅 | 否 |
 
@@ -99,22 +100,30 @@ ST 票的 5% 涨停：`ticket_regime`、`ticket_card` 和 `buy_zone` 现在都�
 
 ## 4. 容易误读的点
 
-- `放量上涨` 只表示“昨天涨 + 昨天成交量至少是前 5 日均量的 1.8 倍”，
+- `放量上涨` 表示所标日期收涨、成交量至少是此前 5 日均量的 1.8 倍，且未优先归为涨停或滞涨，
   不表示突破、不表示主力流入、不表示今天还能涨。
 - `5日量比` 不是竞价量比；09:25 文案里的
   `竞价量比 0.00（未参与触发）` 是另一项，且当前不参与触发。
 - 还有一对容易混的“量比”：
   - `stock_daily.volume_ratio` 是“当日量 / 含当日的近 5 日均量”
   - `ticket_card` 的 `5日量比` 是“当日量 / 不含当日的近 5 日均量”
-  - 展示层已把前者标成 `量比(含当日)`；两者不能直接相等比较。
+  - 技术卡分别标为 `量比(含当日)` 和 `5日量比(不含当日)`。
 - ST 票 5% 涨停只在 `trading_fact_snapshot.limit_up` 有当日记录时可识别；facts 缺失时 `昨日涨停（不追高）` 和涨停标签对 ST 仍可能失效。
 - 量价背离（新高缩量）是按最近 3 日均量对比此前 10 日均量判断；它可能与 `放量上涨` 同时存在，因为当日量高、但 3 日均量仍低。看到两者并存时，以“近 3 日缩量”解释背离，不要误读成互相矛盾。
 - `ATR14` 是 `SMA(TR,14)`，不是 Wilder/RMA；技术卡给 1×/2× 参考位，持仓摘要不再展示技术指标。
-- 标签来自日线，盘前看到的是**前一交易日**的量价，不是今天早盘实时量。
+- 以摘要中的实际日线日期为准。停牌或缺少行情都可能导致日线滞后，单凭日期无法区分原因。
 - 代码注释明确写“阈值是定性观察口径，不是买卖信号；后续要用触发后收益校准”
   （`ticket_card.rs:596`）。
 - 因此不能用“放量上涨”单独解释买入推送；真正的 paper 买入还需要
   `PaperRiskContext`、触发、成交和 `PaperBuy` 投递。
+
+### 提案价格和盘中突破
+
+- 提案区间两端相同时，竞价、定向监控和突破确认将该单价标为参考价。回踩判定仍使用区间。
+- 竞价文案比较提案快照中的突破位，同时展示用于比较的值。缺少该值就标缺失。
+- 盘中突破判定使用触发日之前最近一根有最高价的日线。该值可能不同于提案快照。
+  例如 `000030` 的提案参考价为 3.44，提案突破位为 3.71，12 月 14 日盘中实际比较的前高为 4.08。
+  价格触及、生成模拟意图和模拟成交是三个独立事实。
 
 ## 5. 代码位置
 
@@ -155,13 +164,13 @@ ST 票的 5% 涨停：`ticket_regime`、`ticket_card` 和 `buy_zone` 现在都�
 
 - ticket 入场当前是 `confirmation = price_only`；`ticket_entry_proposal.rs` 把 `volume_ratio` 放进 `missing_fields`，没有量能确认。
 - `buy_zone.rs` 文案明确写“量比未校验（自行确认）”。
-- 量价标签、MACD/KDJ/RSI 等只解释“昨天发生了什么”，不能单独解释买入推送。
+- 量价标签、MACD/KDJ/RSI 说明所标日期的历史行情，不能单独解释买入推送。
 - 不能用当天收盘成交量回填当天入场，否则是未来函数；日线量比只能作为入场前已知的背景。
-- 指标窗口是最近 120 根日线；EMA 以窗口首值播种，数值与全历史客户端可能有微差。
+- 纯量价摘要最多读取 21 根日线，足够对比此前 20 日最高收盘价。完整技术卡仍读取最近 120 根，EMA 以窗口首值播种，数值与全历史客户端可能有微差。
 - RSI24 需要至少 25 根；20–24 根时 `compute_tech` 不输出 RSI，并记录 `rsi24_bars<25`。
 - ATR14 是 `SMA(TR,14)`；技术卡用 1×/2×，持仓摘要不再展示技术指标。
 - `stock_daily.volume_ratio` 含当日；`ticket_card` 的 5日量比不含当日，两者不是同一个数。
-- `pct_chg` 缺失时，涨停状态是**未知**：`TechView.limit_up_known=false`，`compute_volume_price` 输出 `涨停判定缺失`，不输出缩量/放量涨停标签，不触发“昨日涨停（不追高）”护栏；不能把 `limit_up=false` 当成“非涨停”。
+- 精确涨停价和 `pct_chg` 均缺时，`limit_up_known=false`，显示“涨停判定缺失”。已知未涨停但缺 `pct_chg` 时显示“涨跌幅缺失”。有精确涨停价且收盘已达涨停时，可以按量能区分缩量、放量和中性。
 
 ## 7. 后续优化方案（未实施）
 
@@ -453,7 +462,7 @@ Phase 4  生产：有显著证据后再启用
 
 - `src/bin/ticket_card.rs` 支持 `--json`；
 - 输出的 `Card` 已包含 `TechView`（`macd_dif/dea/hist`、`kdj`、`skdj`、`rsi`、`ma20`、`atr14`、`limit_up`）
-  和 `VolumePriceView`（`ratio_5d`、`amplitude_pct`、`tags`）；
+  和 `VolumePriceView`（`as_of`、`ratio_5d`、`amplitude_pct`、`tags`）；
 - `stock_daily` 可只读提取原始 bar。
 
 新增工具：
@@ -497,12 +506,15 @@ Phase 4  生产：有显著证据后再启用
 python3 scripts/audit_push_tech_caliber.py --date YYYY-MM-DD
 python3 scripts/audit_push_tech_caliber.py --date YYYY-MM-DD --json
 python3 scripts/audit_push_tech_caliber.py --date YYYY-MM-DD --fail-on-violation
+python3 scripts/audit_push_tech_caliber.py --date YYYY-MM-DD --check-daily --json
 ```
 
 - 读取运行根 `data/push_log/<date>/*_audit_pending.json` 的 `rendered_content`，以及同目录原始 `*.md` 正文。
-- 六类范围：`PreopenNewsHot`、`AuctionVolume`、`HoldingPlan`、`TomorrowWatch`、`EntryTrigger`、`AnomalyAlert`；raw markdown 通过标题识别 `竞价参考价`、`明日观察池`、`突破确认`、`定向监控`。
-- 越界项只匹配数值型/技术字段：`MACD`、`KDJ`、`SKDJ`、`RSI`、`MA5/MA10/MA20`、`ATR14`、`5日量比`、`技术参考`。
+- 六类范围：`PreopenNewsHot`、竞价（`AuctionVolume` 和 `AuctionReference`）、`HoldingPlan`、`TomorrowWatch`、`EntryTrigger`、`AnomalyAlert`；raw markdown 通过标题识别 `竞价参考价`、`明日观察池`、`突破确认`、`定向监控`。
+- 同一行出现不同数值的两个“触发位”计为冲突。禁用技术字段包括 `MACD`、`KDJ`、`SKDJ`、`RSI`、`MA5/MA10/MA20`、`ATR14`、`5日量比`、`技术参考`。
 - `--fail-on-violation` 发现越界返回 exit 1，可接 CI 或盘后巡检；脚本不修改任何数据，也不接入 monitor 主循环。
+- `--check-daily` 按日志目录日期和项目交易日历检查每条量价说明。盘前和盘中以上一交易日为上限，明日观察池允许当日收盘。日期越界、缺日期或未复权标记、出现禁用字段、整日没有量价样本都返回 1。日历不覆盖审计业务日时返回 2。
+- 早于上述日期的日线逐行告警，重复的“量价”按消息告警。加 `--fail-on-warning` 可让告警也返回 1。该检查只核对文案和日历，无法判断缺行情的原因，也无法证明外部通道送达。
 
 基线：
 

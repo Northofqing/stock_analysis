@@ -56,8 +56,16 @@ bins=()
 selection_touched=0
 cargo_manifest=0
 ticket_pilot=0
+push_caliber=0
 
 while IFS= read -r path; do
+    case "$path" in
+        scripts/audit_push_tech_caliber.py|scripts/tests/test_audit_push_tech_caliber.py|\
+        src/monitor/ticket_card.rs|src/monitor/ticket_auction_price.rs|\
+        src/monitor/watch_pool_monitor.rs|src/monitor/ticket_entry_trigger.rs|\
+        src/bin/monitor/push_templates.rs|\
+        config/a_share_market_holidays.csv|scripts/reliability_common.py) push_caliber=1 ;;
+    esac
     case "$path" in
         scripts/ticket_paper_pilot.py|scripts/tests/test_ticket_paper_pilot.py|\
         src/database/ticket_paper_intent.rs|src/database/decision_outcome.rs|\
@@ -107,6 +115,10 @@ fi
 
 if [ "$ticket_pilot" -eq 1 ]; then
     plan+=("python3 -B -m unittest scripts.tests.test_ticket_paper_pilot")
+fi
+
+if [ "$push_caliber" -eq 1 ]; then
+    plan+=("python3 -B -m unittest scripts.tests.test_audit_push_tech_caliber")
 fi
 
 if [ "$code" -eq 1 ]; then

@@ -110,6 +110,16 @@ class VerifyScopeTest(unittest.TestCase):
             "git diff --check", "python3 -B -m unittest scripts.tests.test_ticket_paper_pilot"
         ])
 
+    def test_indicator_audit_for_script_and_rust_renderers(self):
+        command = "python3 -B -m unittest scripts.tests.test_audit_push_tech_caliber"
+        self.touch("scripts/audit_push_tech_caliber.py")
+        self.assertEqual(run_plan(self.tmp)[0], ["git diff --check", command])
+        self.touch("src/monitor/ticket_card.rs")
+        plan, _ = run_plan(self.tmp)
+        self.assertEqual(plan.count(command), 1)
+        self.assertLess(plan.index(command), plan.index("cargo fmt --all -- --check"))
+        self.assertIn("cargo test --lib monitor::", plan)
+
     def test_binary_change_targets_the_binary(self):
         self.touch("src/bin/monitor/main.rs")
         plan, _ = run_plan(self.tmp)
