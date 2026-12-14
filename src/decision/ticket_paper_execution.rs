@@ -34,87 +34,116 @@ pub fn execute_pending_ticket_intents(
     let mut conn = db.get_conn().map_err(|error| error.to_string())?;
     let today = now.format("%Y-%m-%d").to_string();
     let expired = queue::expire_before(&mut conn, &today)?;
-    let pending = queue::load_pending(&mut conn, &today)?;
+    let pending = queue::pending_with_time(&mut conn, &today)?;
     let mut report = TicketPaperReport {
         seen: pending.len(),
         expired,
         ..Default::default()
     };
     drop(conn);
-    for intent in pending {
-        let decision_id = &intent.decision_id;
-        let quote = crate::broker::execution_quote(&intent.code);
-        let quote = match quote {
-            Ok(quote) if quote.price <= intent.limit_price + f64::EPSILON => quote,
-            other => {
-                let reason = match other {
-                    Err(error) => format!("quote unavailable: {error}"),
-                    Ok(q) => format!("price {:.4} above limit {:.4}", q.price, intent.limit_price),
-                };
+    // Keep the queue's original order. Only reads can be shared, never claims.
+    for chunk in pending.chunks(50) {
+        let mut codes: Vec<_> = chunk.iter().map(|row| row.intent.code.clone()).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        let mut quotes =
+            crate::broker::ticket::TicketQuotes::new(crate::broker::quote_provider()?, &codes);
+        for row in chunk {
+            let intent = &row.intent;
+            let decision_id = &intent.decision_id;
+            let created = row
+                .created_at
+                .parse::<DateTime<Utc>>()
+                .map_err(|error| format!("invalid ticket time {decision_id}: {error}"))?;
+            let quote = quotes.take(&intent.code, created, Utc::now);
+            let quote = match quote {
+                _ if !same_execution_session(created, Utc::now()) => {
+                    let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+                    queue::mark_terminal(
+                        &mut conn,
+                        decision_id,
+                        queue::STATUS_EXPIRED,
+                        None,
+                        None,
+                        Some("execution session elapsed"),
+                    )?;
+                    report.expired += 1;
+                    continue;
+                }
+                Ok(quote) if quote.price <= intent.limit_price + f64::EPSILON => quote,
+                other => {
+                    let reason = match other {
+                        Err(error) => format!("quote unavailable: {error}"),
+                        Ok(q) => {
+                            format!("price {:.4} above limit {:.4}", q.price, intent.limit_price)
+                        }
+                    };
+                    let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+                    match queue::mark_terminal(
+                        &mut conn,
+                        decision_id,
+                        queue::STATUS_REJECTED,
+                        None,
+                        None,
+                        Some(&reason),
+                    ) {
+                        Ok(()) => report.rejected += 1,
+                        Err(error) => {
+                            report.errors += 1;
+                            log::warn!("[ticket-paper] decision={decision_id} reject: {error}");
+                        }
+                    }
+                    continue;
+                }
+            };
+            let plan_id = format!("ticket-buy-v1:{decision_id}");
+            let qualified = format!("paper:{}:{plan_id}", binding.epoch_id);
+            let quantity =
+                u32::try_from(intent.qty).map_err(|_| format!("invalid qty {decision_id}"))?;
+            {
                 let mut conn = db.get_conn().map_err(|e| e.to_string())?;
-                match queue::mark_terminal(
-                    &mut conn,
-                    decision_id,
-                    queue::STATUS_REJECTED,
-                    None,
-                    None,
-                    Some(&reason),
-                ) {
-                    Ok(()) => report.rejected += 1,
+                match claim_for_execution(&mut conn, intent, &qualified, &binding.epoch_id, &today)
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        report.rejected += 1;
+                        continue;
+                    }
                     Err(error) => {
                         report.errors += 1;
-                        log::warn!("[ticket-paper] decision={decision_id} reject: {error}");
+                        log::warn!("[ticket-paper] claim {decision_id}: {error}");
+                        continue;
                     }
                 }
-                continue;
             }
-        };
-        let plan_id = format!("ticket-buy-v1:{decision_id}");
-        let qualified = format!("paper:{}:{plan_id}", binding.epoch_id);
-        let quantity =
-            u32::try_from(intent.qty).map_err(|_| format!("invalid qty {decision_id}"))?;
-        {
-            let mut conn = db.get_conn().map_err(|e| e.to_string())?;
-            match claim_for_execution(&mut conn, &intent, &qualified, &binding.epoch_id, &today) {
-                Ok(true) => {}
-                Ok(false) => {
-                    report.rejected += 1;
-                    continue;
-                }
-                Err(error) => {
-                    report.errors += 1;
-                    log::warn!("[ticket-paper] claim {decision_id}: {error}");
-                    continue;
-                }
-            }
-        }
-        let (is_limit_up, is_limit_down) = (
-            quote.price >= quote.limit_up_price,
-            quote.price <= quote.limit_down_price,
-        );
-        let signal = PaperSignal {
-            plan_id,
-            code: intent.code.clone(),
-            name: intent.name.clone(),
-            direction: Direction::Buy,
-            price: intent.limit_price,
-            quantity,
-            virtual_reason: "ticket_decision".to_owned(),
-            is_limit_up,
-            is_limit_down,
-            is_suspended: false,
-            limit_up_price: Some(quote.limit_up_price),
-            limit_down_price: Some(quote.limit_down_price),
-            secondary_confirmed: false,
-            quote_observed_at: quote.observed_at,
-            risk_context,
-        };
+            let (is_limit_up, is_limit_down) = (
+                quote.price >= quote.limit_up_price,
+                quote.price <= quote.limit_down_price,
+            );
+            let signal = PaperSignal {
+                plan_id,
+                code: intent.code.clone(),
+                name: intent.name.clone(),
+                direction: Direction::Buy,
+                price: intent.limit_price,
+                quantity,
+                virtual_reason: "ticket_decision".to_owned(),
+                is_limit_up,
+                is_limit_down,
+                is_suspended: false,
+                limit_up_price: Some(quote.limit_up_price),
+                limit_down_price: Some(quote.limit_down_price),
+                secondary_confirmed: false,
+                quote_observed_at: quote.observed_at,
+                risk_context,
+            };
 
-        // Err 既可能是风控拒单，也可能发生在提交后。只按已验证账本事实收口。
-        if let Err(error) =
-            paper_ledger_runtime::execute(binding, &signal, &quote, &AtomicBool::new(false))
-        {
-            log::warn!("[ticket-paper] decision={decision_id} checking receipt after: {error}");
+            // Err 既可能是风控拒单，也可能发生在提交后。只按已验证账本事实收口。
+            if let Err(error) =
+                paper_ledger_runtime::execute(binding, &signal, &quote, &AtomicBool::new(false))
+            {
+                log::warn!("[ticket-paper] decision={decision_id} checking receipt after: {error}");
+            }
         }
     }
     reconcile_submitted(db, binding, &mut report)?;
@@ -281,4 +310,38 @@ fn persist_result(
         decision_outcome::record_paper_entry_with_costs(conn,id,plan,if filled{intent.qty}else{0},price,order.reason.as_deref(),Some(&costs))?;
         Ok(())
     }).map_err(|e|e.to_string())
+}
+
+fn same_execution_session(created: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    let shanghai = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let start = created.with_timezone(&shanghai).naive_local();
+    let end = now.with_timezone(&shanghai).naive_local();
+    let session = crate::calendar::session_at(end);
+    start <= end
+        && start.date() == end.date()
+        && session.is_trading()
+        && crate::calendar::session_at(start) == session
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_day_proposal_cannot_replay_a_morning_trigger_after_lunch() {
+        let at = |t: &str| {
+            format!("2026-12-14T{t}+08:00")
+                .parse::<DateTime<Utc>>()
+                .unwrap()
+        };
+        let morning = at("09:31:00");
+        assert!(same_execution_session(morning, at("09:35:00")));
+        assert!(!same_execution_session(morning, at("09:30:00")));
+        assert!(!same_execution_session(morning, at("11:30:00")));
+        assert!(!same_execution_session(morning, at("13:00:00")));
+        assert!(!same_execution_session(
+            morning,
+            morning + chrono::Duration::days(1)
+        ));
+    }
 }

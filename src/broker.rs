@@ -6,6 +6,7 @@
 //! keeps one fail-closed, evidence-preserving remote market-data Gateway seam.
 
 use std::sync::OnceLock;
+pub(crate) mod ticket;
 
 /// Broker-reported stock status stored by position modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +49,18 @@ pub struct ExecutionQuote {
     pub observed_at: chrono::DateTime<chrono::Utc>,
 }
 
+impl ExecutionQuote {
+    fn check_age(&self, code: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(), String> {
+        let age = now.signed_duration_since(self.observed_at);
+        if !(chrono::Duration::zero()..=chrono::Duration::seconds(5)).contains(&age) {
+            return Err(format!(
+                "realtime quote for {code} is stale: age_ms={}", age.num_milliseconds()
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl BrokerSource {
     pub fn label(self) -> &'static str {
         match self {
@@ -59,11 +72,25 @@ impl BrokerSource {
 /// Synchronous quote boundary. Failures and missing data are explicit.
 pub trait QuoteProvider: Send + Sync {
     fn get_execution_quote(&self, code: &str) -> Result<ExecutionQuote, String>;
+
+    fn get_execution_batch(
+        &self,
+        _codes: &[String],
+    ) -> Result<std::collections::HashMap<String, ExecutionQuote>, String> {
+        Err("provider supports single quotes only".into())
+    }
 }
 
 struct PublicQuoteProvider;
 
 impl QuoteProvider for PublicQuoteProvider {
+    fn get_execution_batch(
+        &self,
+        codes: &[String],
+    ) -> Result<std::collections::HashMap<String, ExecutionQuote>, String> {
+        acquire_execution_quotes(codes)
+    }
+
     fn get_execution_quote(&self, code: &str) -> Result<ExecutionQuote, String> {
         let requested = vec![code.to_string()];
         let batch = crate::data_gateway::MarketDataGateway::new()
@@ -233,6 +260,19 @@ pub fn closing_execution_quote(
 pub fn execution_quotes(
     codes: &[String],
 ) -> Result<std::collections::HashMap<String, ExecutionQuote>, String> {
+    let quotes = acquire_execution_quotes(codes)?;
+    let now = chrono::Utc::now();
+    for code in codes {
+        quotes[code].check_age(code, now)?;
+    }
+    Ok(quotes)
+}
+
+// Both callers require complete coverage and a verified price band. Account
+// marks are checked together; Ticket checks age when each order is prepared.
+fn acquire_execution_quotes(
+    codes: &[String],
+) -> Result<std::collections::HashMap<String, ExecutionQuote>, String> {
     if codes.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
@@ -243,16 +283,8 @@ pub fn execution_quotes(
         .realtime_quote_coverage(codes)
         .require_complete()
         .map_err(|error| format!("remote realtime quotes: {error}"))?;
-    let now = chrono::Utc::now();
     let mut quotes = std::collections::HashMap::with_capacity(codes.len());
     for quote in batch.records() {
-        let age_ms = now.signed_duration_since(quote.source_at).num_milliseconds();
-        if !(0..=5_000).contains(&age_ms) {
-            return Err(format!(
-                "realtime quote for {} is stale: age_ms={age_ms}",
-                quote.code
-            ));
-        }
         let price = validate_quote_price(&quote.code, quote.price)?;
         let (limit_down_price, limit_up_price) = limits
             .get(&quote.code)
@@ -466,19 +498,14 @@ pub fn quote_price(code: &str) -> Result<f64, String> {
     execution_quote(code).map(|quote| quote.price)
 }
 
+pub(crate) fn quote_provider() -> Result<&'static dyn QuoteProvider, String> {
+    QUOTE_PROVIDER.get().map(Box::as_ref)
+        .ok_or_else(|| "QuoteProvider is not registered".to_string())
+}
+
 pub fn execution_quote(code: &str) -> Result<ExecutionQuote, String> {
-    let provider = QUOTE_PROVIDER
-        .get()
-        .ok_or_else(|| "QuoteProvider is not registered".to_string())?;
-    let quote = provider.get_execution_quote(code)?;
-    let age_ms = chrono::Utc::now()
-        .signed_duration_since(quote.observed_at)
-        .num_milliseconds();
-    if !(0..=5_000).contains(&age_ms) {
-        return Err(format!(
-            "realtime quote for {code} is stale: age_ms={age_ms}"
-        ));
-    }
+    let quote = quote_provider()?.get_execution_quote(code)?;
+    quote.check_age(code, chrono::Utc::now())?;
     Ok(quote)
 }
 
