@@ -49,34 +49,22 @@ pub fn account_metrics() -> Result<PaperAccountMetrics, String> {
     let binding = active_binding()?;
     let db = DatabaseManager::try_get().ok_or("DB not initialized")?;
     let live = super::paper_sell::intraday_session_open_at(Utc::now());
-    if !live {
-        return account_metrics_on(db, &binding, &Utc::now, None);
-    }
-    // 一次性批量取所有持仓报价：逐票拉取会让后面的票超过 5s 新鲜度门
-    // （6 只持仓实测第 4 只已 5.9s），导致账户指标长期不完整、卖出扫描停摆。
-    let view = PaperLedger::open(db, &Utc::now)
-        .read(&binding)
-        .map_err(|error| error.to_string())?;
-    let codes: Vec<String> = view
-        .lots
-        .iter()
-        .map(|lot| lot.code.as_str().to_owned())
-        .collect();
-    let quotes = crate::broker::execution_quotes(&codes)?;
-    let lookup = |code: &str| {
-        quotes
-            .get(code)
-            .cloned()
-            .ok_or_else(|| format!("paper quote missing for {code}"))
-    };
-    account_metrics_on(db, &binding, &Utc::now, Some(&lookup))
+    let fetch = crate::broker::execution_quotes;
+    account_metrics_on(
+        db,
+        &binding,
+        &Utc::now,
+        if live { Some(&fetch) } else { None },
+    )
 }
+
+type AccountQuotes = std::collections::HashMap<String, ExecutionQuote>;
 
 pub(crate) fn account_metrics_on(
     db: &DatabaseManager,
     binding: &AccountBinding,
     clock: &(dyn Fn() -> DateTime<Utc> + Sync),
-    quotes: Option<&dyn Fn(&str) -> Result<ExecutionQuote, String>>,
+    quotes: Option<&dyn Fn(&[String]) -> Result<AccountQuotes, String>>,
 ) -> Result<PaperAccountMetrics, String> {
     let ledger = PaperLedger::open(db, clock);
     let evaluated_at = clock();
@@ -102,33 +90,45 @@ pub(crate) fn account_metrics_on(
         .filter(|(code, _)| held_codes.contains(code.as_str()))
         .map(|(code, mark)| (code.clone(), mark.clone()))
         .collect::<std::collections::BTreeMap<_, _>>();
-    if let Some(quotes) = quotes {
-        for code in held_codes {
-            let quote = quotes(code)?;
+    if let Some(fetch) = quotes {
+        // The verified projection already owns the complete set of lots.
+        // Fetch only after replay, so replay time does not age the quotes.
+        let codes: Vec<_> = held_codes.into_iter().map(str::to_owned).collect();
+        let batch = if codes.is_empty() {
+            AccountQuotes::new()
+        } else {
+            fetch(&codes)?
+        };
+        for code in codes {
+            let quote = batch
+                .get(&code)
+                .ok_or_else(|| format!("paper quote missing for {code}"))?;
             marks.insert(
-                code.to_string(),
+                code.clone(),
                 Mark {
-                    code: code.into(),
+                    code,
                     price: Money::from_cny(quote.price).map_err(|error| error.to_string())?,
                     observed_at: quote.observed_at,
                     source: "qualified_execution_quote_v1".into(),
                 },
             );
         }
+        // Quote acquisition occurs outside the storage lock. A concurrent fill
+        // must force a retry rather than combine new prices with old funds.
+        let current = ledger.read(binding).map_err(|error| error.to_string())?;
+        if current.version != view.version || current.event_hash != view.event_hash {
+            return Err(LedgerError::VersionChanged.to_string());
+        }
+        // Keep both the broker admission limit and the processing limit.
         let completed_at = clock();
-        // `execution_quotes` already rejects quotes older than 5s at
-        // acquisition.  This second check runs after limits/coverage and the
-        // ledger read, so allow up to 10s total processing time; otherwise a
-        // 1-code batch that takes 6s to fetch fails every 30s tick even though
-        // the quote was fresh when acquired.
         let mut max_age_ms = 0_i64;
         let mut invalid = false;
         for mark in marks.values() {
-            let age = completed_at
-                .signed_duration_since(mark.observed_at)
-                .num_milliseconds();
-            max_age_ms = max_age_ms.max(age);
-            if mark.price <= Money::ZERO || !(0..=10_000).contains(&age) {
+            let age = completed_at.signed_duration_since(mark.observed_at);
+            max_age_ms = max_age_ms.max(age.num_milliseconds());
+            if mark.price <= Money::ZERO
+                || !(chrono::Duration::zero()..=chrono::Duration::seconds(10)).contains(&age)
+            {
                 invalid = true;
             }
         }
@@ -136,12 +136,6 @@ pub(crate) fn account_metrics_on(
             return Err(format!(
                 "paper account valuation requires complete fresh qualified quotes (max_age_ms={max_age_ms})"
             ));
-        }
-        // Quote acquisition occurs outside the storage lock. A concurrent fill
-        // must force a retry rather than combine new prices with old funds.
-        let current = ledger.read(binding).map_err(|error| error.to_string())?;
-        if current.version != view.version || current.event_hash != view.event_hash {
-            return Err(LedgerError::VersionChanged.to_string());
         }
     }
     let effective_at = view

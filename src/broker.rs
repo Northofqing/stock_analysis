@@ -6,6 +6,7 @@
 //! keeps one fail-closed, evidence-preserving remote market-data Gateway seam.
 
 use std::sync::OnceLock;
+pub(crate) mod ticket;
 
 /// Broker-reported stock status stored by position modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +49,19 @@ pub struct ExecutionQuote {
     pub observed_at: chrono::DateTime<chrono::Utc>,
 }
 
+impl ExecutionQuote {
+    fn check_age(&self, code: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(), String> {
+        let age = now.signed_duration_since(self.observed_at);
+        if !(chrono::Duration::zero()..=chrono::Duration::seconds(5)).contains(&age) {
+            return Err(format!(
+                "realtime quote for {code} is stale: age_ms={}",
+                age.num_milliseconds()
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl BrokerSource {
     pub fn label(self) -> &'static str {
         match self {
@@ -59,11 +73,37 @@ impl BrokerSource {
 /// Synchronous quote boundary. Failures and missing data are explicit.
 pub trait QuoteProvider: Send + Sync {
     fn get_execution_quote(&self, code: &str) -> Result<ExecutionQuote, String>;
+
+    /// Missing entries need independent acquisition. A batch error blocks
+    /// the group, so a transport outage never spawns N quote requests.
+    fn get_execution_batch(
+        &self,
+        _codes: &[String],
+    ) -> Result<std::collections::HashMap<String, ExecutionQuote>, String> {
+        Ok(std::collections::HashMap::new())
+    }
 }
 
 struct PublicQuoteProvider;
 
 impl QuoteProvider for PublicQuoteProvider {
+    fn get_execution_batch(
+        &self,
+        codes: &[String],
+    ) -> Result<std::collections::HashMap<String, ExecutionQuote>, String> {
+        match ticket_batch(|| acquire_execution_quotes(codes)) {
+            Ok(quotes) => Ok(quotes),
+            Err(BatchFailure::Unavailable(error) | BatchFailure::Retryable(error)) => Err(error),
+            Err(BatchFailure::Isolate(error)) => {
+                log::warn!(
+                    "[ticket-paper] isolating {} instruments: {error}",
+                    codes.len()
+                );
+                Ok(std::collections::HashMap::new())
+            }
+        }
+    }
+
     fn get_execution_quote(&self, code: &str) -> Result<ExecutionQuote, String> {
         let requested = vec![code.to_string()];
         let batch = crate::data_gateway::MarketDataGateway::new()
@@ -109,7 +149,7 @@ fn authority_limits(
 fn execution_limits_batch(
     codes: &[String],
     effective_on: chrono::NaiveDate,
-) -> Result<std::collections::HashMap<String, (f64, f64)>, String> {
+) -> Result<std::collections::HashMap<String, (f64, f64)>, BatchFailure> {
     let mut limits = std::collections::HashMap::with_capacity(codes.len());
     let mut missing = Vec::new();
     for code in codes {
@@ -131,7 +171,9 @@ fn execution_limits_batch(
                 missing.push(code.clone());
             }
             Err(error) => {
-                return Err(format!("remote realtime quote {code}: {error}"));
+                return Err(BatchFailure::Isolate(format!(
+                    "remote realtime quote {code}: {error}"
+                )));
             }
         }
     }
@@ -233,36 +275,102 @@ pub fn closing_execution_quote(
 pub fn execution_quotes(
     codes: &[String],
 ) -> Result<std::collections::HashMap<String, ExecutionQuote>, String> {
+    let quotes = acquire_execution_quotes(codes)?;
+    let now = chrono::Utc::now();
+    for code in codes {
+        quotes[code].check_age(code, now)?;
+    }
+    Ok(quotes)
+}
+
+#[derive(Debug)]
+enum BatchFailure {
+    Retryable(String),
+    Unavailable(String),
+    Isolate(String),
+}
+
+fn ticket_batch<T>(mut fetch: impl FnMut() -> Result<T, BatchFailure>) -> Result<T, BatchFailure> {
+    match fetch() {
+        Err(BatchFailure::Retryable(_)) => fetch(),
+        result => result,
+    }
+}
+
+#[test]
+fn retry_only_a_transient_batch_once() {
+    let mut calls = 0;
+    let result = ticket_batch(|| {
+        calls += 1;
+        if calls == 1 {
+            Err(BatchFailure::Retryable("temporary".into()))
+        } else {
+            Ok(7)
+        }
+    });
+    assert_eq!(result.unwrap(), 7);
+    assert_eq!(calls, 2);
+    for transient in [true, false] {
+        let mut calls = 0;
+        let result = ticket_batch::<()>(|| {
+            calls += 1;
+            Err(if transient {
+                BatchFailure::Retryable("offline".into())
+            } else {
+                BatchFailure::Unavailable("invalid evidence".into())
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, if transient { 2 } else { 1 });
+    }
+}
+
+impl From<BatchFailure> for String {
+    fn from(failure: BatchFailure) -> Self {
+        match failure {
+            BatchFailure::Unavailable(error)
+            | BatchFailure::Retryable(error)
+            | BatchFailure::Isolate(error) => error,
+        }
+    }
+}
+
+// Both callers require complete coverage and a verified price band. Account
+// marks are checked together; Ticket checks age when each order is prepared.
+fn acquire_execution_quotes(
+    codes: &[String],
+) -> Result<std::collections::HashMap<String, ExecutionQuote>, BatchFailure> {
     if codes.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
     let shanghai = chrono::FixedOffset::east_opt(8 * 60 * 60).expect("Shanghai UTC offset is fixed");
     let today = chrono::Utc::now().with_timezone(&shanghai).date_naive();
     let limits = execution_limits_batch(codes, today)?;
-    let batch = crate::data_gateway::MarketDataGateway::new()
-        .realtime_quote_coverage(codes)
-        .require_complete()
-        .map_err(|error| format!("remote realtime quotes: {error}"))?;
-    let now = chrono::Utc::now();
+    let coverage = crate::data_gateway::MarketDataGateway::new().realtime_quote_coverage(codes);
+    let partial = coverage.disposition() == crate::data_gateway::QuoteCoverageDisposition::Partial;
+    let batch = coverage.require_complete().map_err(|error| {
+        let reason = format!("remote realtime quotes: {error}");
+        if partial {
+            BatchFailure::Isolate(reason)
+        } else if error.retryable() {
+            BatchFailure::Retryable(reason)
+        } else {
+            BatchFailure::Unavailable(reason)
+        }
+    })?;
     let mut quotes = std::collections::HashMap::with_capacity(codes.len());
     for quote in batch.records() {
-        let age_ms = now.signed_duration_since(quote.source_at).num_milliseconds();
-        if !(0..=5_000).contains(&age_ms) {
-            return Err(format!(
-                "realtime quote for {} is stale: age_ms={age_ms}",
-                quote.code
-            ));
-        }
-        let price = validate_quote_price(&quote.code, quote.price)?;
-        let (limit_down_price, limit_up_price) = limits
-            .get(&quote.code)
-            .cloned()
-            .ok_or_else(|| format!("realtime quote for {} missing band", quote.code))?;
+        let price =
+            validate_quote_price(&quote.code, quote.price).map_err(BatchFailure::Isolate)?;
+        let (limit_down_price, limit_up_price) =
+            limits.get(&quote.code).cloned().ok_or_else(|| {
+                BatchFailure::Isolate(format!("realtime quote for {} missing band", quote.code))
+            })?;
         if !(price >= limit_down_price && price <= limit_up_price) {
-            return Err(format!(
+            return Err(BatchFailure::Isolate(format!(
                 "remote realtime quote {}: price {price} outside observed band {limit_down_price}..{limit_up_price}",
                 quote.code
-            ));
+            )));
         }
         quotes.insert(
             quote.code.clone(),
@@ -276,9 +384,9 @@ pub fn execution_quotes(
     }
     for code in codes {
         if !quotes.contains_key(code) {
-            return Err(format!(
+            return Err(BatchFailure::Isolate(format!(
                 "realtime quote for {code} missing from complete batch"
-            ));
+            )));
         }
     }
     Ok(quotes)
@@ -311,7 +419,7 @@ fn observed_execution_limits(code: &str, date: chrono::NaiveDate) -> Result<(f64
 fn observed_execution_limits_batch(
     codes: &[String],
     date: chrono::NaiveDate,
-) -> Result<std::collections::HashMap<String, (f64, f64)>, String> {
+) -> Result<std::collections::HashMap<String, (f64, f64)>, BatchFailure> {
     let mut limits = std::collections::HashMap::with_capacity(codes.len());
     let mut need = Vec::new();
     {
@@ -331,7 +439,10 @@ fn observed_execution_limits_batch(
         return Ok(limits);
     }
     if need.len() > 50 {
-        return Err(format!("op67 单次最多 50 只，实际 {}", need.len()));
+        return Err(BatchFailure::Unavailable(format!(
+            "op67 单次最多 50 只，实际 {}",
+            need.len()
+        )));
     }
     let instruments: Vec<serde_json::Value> = need
         .iter()
@@ -349,15 +460,15 @@ fn observed_execution_limits_batch(
         "include": ["lifecycle", "price_band"],
     });
     let bridge = crate::data_gateway::grpc_source::bridge_for("QualifiedTradingFacts")
-        .map_err(|error| format!("op67 桥不可用: {error}"))?;
+        .map_err(|error| BatchFailure::Unavailable(format!("op67 桥不可用: {error}")))?;
     let result = bridge
         .qualified_trading_facts(params)
-        .map_err(|error| format!("op67 查询失败: {error}"))?;
+        .map_err(|error| BatchFailure::Unavailable(format!("op67 查询失败: {error}")))?;
     if !result.diagnostic_blocker.is_empty() {
-        return Err(format!(
+        return Err(BatchFailure::Unavailable(format!(
             "op67 诊断读取被拒: {}",
             result.diagnostic_blocker
-        ));
+        )));
     }
     let mut cache = OBSERVED_BANDS
         .lock()
@@ -376,13 +487,15 @@ fn observed_execution_limits_batch(
         if !need.iter().any(|wanted| wanted == code) {
             continue;
         }
-        let pair = limits_from_observed_fact(&value, code, date)?;
+        let pair = limits_from_observed_fact(&value, code, date).map_err(BatchFailure::Isolate)?;
         limits.insert(code.to_owned(), pair);
         cache.insert((code.to_owned(), date), (pair.0, pair.1, std::time::Instant::now()));
     }
     for code in need {
         if !limits.contains_key(&code) {
-            return Err(format!("op67 未返回 {code} 的观察价带"));
+            return Err(BatchFailure::Isolate(format!(
+                "op67 未返回 {code} 的观察价带"
+            )));
         }
     }
     Ok(limits)
@@ -466,19 +579,16 @@ pub fn quote_price(code: &str) -> Result<f64, String> {
     execution_quote(code).map(|quote| quote.price)
 }
 
-pub fn execution_quote(code: &str) -> Result<ExecutionQuote, String> {
-    let provider = QUOTE_PROVIDER
+pub(crate) fn quote_provider() -> Result<&'static dyn QuoteProvider, String> {
+    QUOTE_PROVIDER
         .get()
-        .ok_or_else(|| "QuoteProvider is not registered".to_string())?;
-    let quote = provider.get_execution_quote(code)?;
-    let age_ms = chrono::Utc::now()
-        .signed_duration_since(quote.observed_at)
-        .num_milliseconds();
-    if !(0..=5_000).contains(&age_ms) {
-        return Err(format!(
-            "realtime quote for {code} is stale: age_ms={age_ms}"
-        ));
-    }
+        .map(Box::as_ref)
+        .ok_or_else(|| "QuoteProvider is not registered".to_string())
+}
+
+pub fn execution_quote(code: &str) -> Result<ExecutionQuote, String> {
+    let quote = quote_provider()?.get_execution_quote(code)?;
+    quote.check_age(code, chrono::Utc::now())?;
     Ok(quote)
 }
 

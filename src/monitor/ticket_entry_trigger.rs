@@ -273,14 +273,16 @@ impl TriggerHit {
         (self.entry_high - self.entry_low).abs() < 0.005
     }
 
-    /// 零宽区间（entry_low≈entry_high）退化为「触发位」，避免「参考区间 11.34-11.34」
-    /// （2026-12-08 审计：突破确认 32% 退化区间）。与 p01 渲染 zero_width 口径一致。
+    /// 突破按触发日前高判断。提案区间收窄成单价时也不能叫第二个触发位。
     fn range_label(&self) -> String {
-        if self.zero_width() {
-            format!("触发位 {:.2}", self.entry_low)
-        } else {
-            format!("参考区间 {:.2}-{:.2}", self.entry_low, self.entry_high)
+        if !self.zero_width() {
+            return format!("参考区间 {:.2}-{:.2}", self.entry_low, self.entry_high);
         }
+        let label = match self.entry_mode {
+            EntryMode::Pullback => "触发位",
+            _ => "提案参考价",
+        };
+        format!("{label} {:.2}", self.entry_low)
     }
 
     pub fn render(&self) -> String {
@@ -1481,7 +1483,9 @@ mod tests {
             trigger_level: Some(12.48),
         };
         let b = hit.basis();
-        assert!(b.contains("触发位 11.34"), "零宽应退化为触发位: {b}");
+        assert!(b.contains("站上触发位 12.48"));
+        assert!(b.contains("提案参考价 11.34"));
+        assert_eq!(b.matches("触发位 ").count(), 1);
         assert!(!b.contains("11.34-11.34"), "不应有退化区间: {b}");
 
         let mut pullback = hit.clone();

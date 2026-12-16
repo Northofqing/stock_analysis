@@ -1,4 +1,4 @@
-"""只读核对指定日期以来的 Ticket 模拟执行链。退出码 1 表示流程验收未通过。"""
+"""只读核对 Ticket 模拟执行。默认验收流程样本，--require-fill 额外要求模拟成交证据。"""
 
 import argparse
 import hashlib
@@ -7,7 +7,9 @@ import sqlite3
 from collections import Counter
 from contextlib import closing
 from datetime import date
+from math import ceil
 from pathlib import Path
+from statistics import median
 
 TARGET = 20
 
@@ -34,6 +36,7 @@ SELECT e.id, e.events, e.ticket, d.ticket_id, d.code, d.qty, d.config_hash,
        i.status, i.code AS intent_code, i.ticket_id AS intent_ticket,
        i.qty AS intent_qty, i.limit_price, i.valid_until AS intent_until,
        i.paper_plan_id, i.paper_trade_id, i.reject_reason,
+       ROUND((julianday(i.updated_at) - julianday(i.created_at)) * 86400000) AS resolution_ms,
        p.id AS trade, p.status AS trade_status, p.quantity, p.fill_price,
        p.code AS trade_code, p.direction, l.decision_id AS linked,
        o.outcome_id, o.filled_qty, o.lot_ref, o.avg_entry, o.no_fill_reason
@@ -97,36 +100,67 @@ def classify(row):
     return "trade_outcome_conflict"
 
 
-def audit(db, since):
+def rejection_kind(reason):
+    if reason.startswith("quote unavailable"):
+        return "quote_unavailable"
+    if reason == "above limit" or (reason.startswith("price ") and " above limit " in reason):
+        return "above_limit"
+    if reason == "post-trade concentration exceeds pretrade-equity policy":
+        return "concentration"
+    if reason.startswith(("post-trade cash floor", "account gate:", "Unsafe 禁止成交")):
+        return "risk"
+    if reason in ("ticket no longer executable", "legacy candidate already filled"):
+        return "ineligible"
+    return "other"
+
+
+def audit(db, since, *, require_fill=False):
     db.row_factory = sqlite3.Row
-    states, reasons = {}, Counter()
+    states, reasons, elapsed = {}, {}, {}
+    session_expiries = set()
     for row in db.execute(TRIGGERS, (since,)):
         key = row["id"]
         states[key] = "duplicate_outcome" if key in states else classify(row)
+        if row["resolution_ms"] is not None:
+            elapsed[key] = int(row["resolution_ms"])
         if row["status"] == "rejected":
-            reason = row["reject_reason"] or ""
-            if reason.startswith("quote unavailable"):
-                reasons["quote_unavailable"] += 1
-            elif "above limit" in reason:
-                reasons["above_limit"] += 1
-            elif "concentration" in reason:
-                reasons["concentration"] += 1
-            else:
-                reasons["other"] += 1
+            reasons[key] = rejection_kind(row["reject_reason"] or "")
+        elif row["status"] == "expired" and row["reject_reason"] == "execution session elapsed":
+            session_expiries.add(key)
     counts = Counter(states.values())
-    complete = sum(counts[k] for k in ("filled", "not_filled", "rejected", "expired"))
+    terminal = ("filled", "not_filled", "rejected", "expired")
+    complete = sum(counts[k] for k in terminal)
+    durations = sorted(ms for key, ms in elapsed.items() if ms >= 0 and states[key] in terminal)
+    # 最近秩 P95。保留最大值以显示小样本中的单次长等待。
+    p95 = durations[ceil(0.95 * len(durations)) - 1] if durations else None
     gaps = len(states) - complete - counts["reference"]
+    # 只对闭环且唯一的决策分类。保留缺回执等历史拒单的原始分布供排障。
+    verified = Counter(kind for key, kind in reasons.items() if states[key] == "rejected")
+    failures = verified["quote_unavailable"]
+    evaluated = counts["filled"] + counts["not_filled"] + sum(
+        verified[kind] for kind in ("above_limit", "concentration", "risk"))
+    sample_passed = evaluated >= TARGET and gaps == 0
+    fill_observed = counts["filled"] > 0
     return dict(since=since, target=TARGET, complete=complete, gaps=gaps,
-                states=dict(counts), rejections=dict(reasons), passed=complete >= TARGET and gaps == 0)
+                states=dict(counts), rejections=dict(Counter(reasons.values())),
+                evaluated=evaluated, technical_failures=failures,
+                technical_failure_rate=failures / complete if complete else None,
+                session_expired=sum(states[k] == "expired" for k in session_expiries),
+                resolution_ms=dict(n=len(durations), median=median(durations) if durations else None, p95=p95,
+                                   max=max(durations, default=None)),
+                sample_passed=sample_passed, fill_required=require_fill, fill_observed=fill_observed,
+                passed=sample_passed and (fill_observed or not require_fill))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", required=True, type=Path)
     parser.add_argument("--since", required=True, type=date.fromisoformat)
+    parser.add_argument("--require-fill", action="store_true",
+                        help="样本达标之外，还须至少一笔模拟买入通过成交、批次和决策关联核对")
     args = parser.parse_args()
     with closing(sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
-        result = audit(db, args.since.isoformat())
+        result = audit(db, args.since.isoformat(), require_fill=args.require_fill)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     raise SystemExit(0 if result["passed"] else 1)

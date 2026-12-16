@@ -168,6 +168,28 @@ mod market_data; // BR-148: capability probes remain independent from governance
 /// 共用此常量, 避免两处 30s 字面量各自漂移。
 const PAPER_DECISION_TICK: std::time::Duration = std::time::Duration::from_secs(30);
 
+// A pre-open valuation can lack today's P&L. Do not wait for the news
+// loop's five-minute refresh, or revalue the whole account every 30s.
+fn paper_refresh_due(
+    last: &mut Option<(chrono::NaiveDate, MarketSession)>,
+    now: chrono::DateTime<chrono::Utc>,
+    complete: bool,
+) -> bool {
+    if complete {
+        return false;
+    }
+    let local = now
+        .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+        .naive_local();
+    let session = calendar::session_at(local);
+    let key = (local.date(), session);
+    if !session.is_trading() || *last == Some(key) {
+        return false;
+    }
+    *last = Some(key);
+    true
+}
+
 /// g5b 无可用 LLM provider 时的退避: 出声后消耗一个 tick, 再由调用方跳过本
 /// tick 的归因。抽成独立异步函数是为了能用暂停时钟做行为测试 —— 常驻循环里的
 /// 空转无法直接观察, 而"是否消耗了一个 tick"可以。
@@ -10688,6 +10710,7 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
         use chrono::Timelike;
         use stock_analysis::decision::intraday_monitor::{evening_review, IntradayMonitor};
         let monitor = IntradayMonitor;
+        let mut last_paper_refresh = None;
         loop {
             // Existing Unit recovery/finalization is independent of market,
             // provider and Quiet/Halted source scheduling. Fresh acquisition
@@ -10702,7 +10725,21 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
             {
                 log::warn!("[intraday_monitor] saved paper candidate recovery blocked: {error}");
             }
-            let risk_context = current_banner_for("v16.3 paper decision").and_then(|banner| {
+            let mut banner = current_banner_for("v16.3 paper decision");
+            if std::env::var_os(stock_analysis::trading::paper_ledger_runtime::BINDING_ENV)
+                .is_some()
+                && paper_refresh_due(
+                    &mut last_paper_refresh,
+                    chrono::Utc::now(),
+                    banner.as_ref().is_some_and(|b| b.account_metrics_complete),
+                )
+            {
+                if let Err(error) = refresh_banner_state().await {
+                    log::warn!("[PaperLedger-account] session refresh failed: {error}");
+                }
+                banner = current_banner_for("paper session refresh");
+            }
+            let risk_context = banner.and_then(|banner| {
                 match push_templates::paper_risk_context_from_banner(&banner) {
                     Ok(context) => Some(context),
                     Err(error) if std::env::var_os(stock_analysis::trading::paper_ledger_runtime::BINDING_ENV).is_some() => {

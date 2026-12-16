@@ -175,3 +175,93 @@
   日志 `monitor-manual.log` 里那条 `retained monitor requires an existing
   Schema9 store, got 14`。
 
+## 2026-12-14　Ticket 执行与验收中已淘汰的方案
+
+- 只按完整记录数验收会产生误判。基线 `ba4746903` 在内存库里把 20 次
+  取价失败算作通过。同一批输入在修复后得到 `complete=20`、`evaluated=0`、
+  `passed=false`。运行
+  `python3 -B -m unittest scripts.tests.test_ticket_paper_pilot.TicketPilot.test_quote_failures_are_traceable_but_cannot_pass_the_pilot`
+  可检查这一条件。测试数据不进入生产样本。
+- 不直接把触发价当作执行报价。`TriggerHit` 没有保留行情源时间和当日价带。
+  用 `git show ba4746903:src/monitor/ticket_entry_trigger.rs` 检查字段即可复核。
+  触发价仍是买入限价。执行时单独取得可核验的行情。
+- 不对整批服务中断逐票重试。在 `e6f383df6` 的 `TicketQuotes::new` 中，
+  批量失败会被转换为空表。断网测试会在第一笔单票请求触发
+  `outage fan-out`。网关标记可重试时，整批最多再取一次。
+  整批仍然失败就保留错误，仅局部异常走独立取价。
+  运行 `cargo test --lib broker::ticket::tests` 可验证中断、时间边界和调用次数。
+  50 票中 1 票过时的受控测试记录了逐票 50 次、批量加刷新 2 次。
+  这里只统计行情接口调用，不推断线上耗时、价带请求数或成交改善。
+- 不能把 5 秒超时全部归因于上游。12 月 14 日 09:35 至 09:51 的 7 次
+  过期拒单，行情完成审计时已过去 3,649 至 4,850 毫秒，距拒单还有
+  438 至 4,386 毫秒。复核时按 `src/data_gateway/review.rs` 的
+  `acquisition_request_hash` 计算 `RealtimeMarketQuotes` 单票请求哈希，
+  取拒单前最近的同哈希成功记录，比较 `data_acquisition_audit.source_at`、
+  `created_at` 和 `ticket_paper_intent.updated_at`。7 条记录的首尾时差与
+  拒单原因内的 `age_ms` 相差不超过 1 毫秒。没有逐段耗时，无法继续拆分价带查询和本地处理。
+- 仅在开盘补刷账户指标无法保证盘中持续可用。生产日志在 10:14 至 10:42
+  多次出现 `paper account valuation requires complete fresh qualified quotes`。
+  10:41:55 的 `max_age_ms=16137` 超过 10 秒。旧版先读持仓、再取价，
+  随后重放账本和归因记录，最后再读一次版本。取价提前消耗了时间预算。
+  当前先读取带归因的持仓视图，按去重代码批量取价，取价后复核版本和事件哈希，
+  最后再做 10 秒检查。用 `cargo test --lib paper_ledger_runtime::account_metrics_tests`
+  检查缺价、并发变更和时间限制。线上等待是否缩短仍需部署后验证。
+
+## 2026-12-14　等待账户恢复后才处理 Ticket 过期
+
+- 生产旧版一条意图于北京时间 10:23:39 创建，13:15:24 因行情已过
+  5,389 毫秒而拒绝。创建到终态相差 10,304,589 毫秒，包含午休。
+  在只读库中查 `ticket_paper_intent`，按 `created_at` 的 UTC 时间
+  `2026-12-14T02:23:39` 前缀筛选，可核对时间和原因。当天 13:21
+  的同一快照有 20 条完整记录、8 次报价失败、12 次有效评估、0 次成交。
+  基线 `ba4746903` 的验收脚本返回通过，`78519eefd` 返回未通过。
+- `78519eefd` 已在领取前拒绝跨时段执行，但只靠执行入口或按
+  `valid_until` 日期扫描，账户指标缺失时中午不会写过期回执。
+  测试把未到日期的意图推进到 11:30，原日期扫描没有触发回执。
+  第一版逐条过期在一条回执写入失败后提前返回，导致两条都留在队列。
+  现在逐条保留失败原因，其余条目照常处理，已提交订单保留原状态。
+  用 `cargo test --lib decision::ticket_paper_execution::tests`
+  复核回执故障、午后重启和收盘边界。实际清理时机取决于监控恢复循环
+  和账本绑定可用性，不能把 30 秒调度间隔当成最大处理延迟。
+- 20 次有效限价拒绝可以满足流程样本条件，仍没有成交证据。
+  严格核查使用 `scripts/ticket_paper_pilot.py` 的 `--require-fill`。
+  用 `python3 -B -m unittest scripts.tests.test_ticket_paper_pilot`
+  复核零成交、关联错误和有效成交，测试库与生产库隔离。
+
+## 2026-12-14　主推送量价不能假定为上一交易日
+
+- 在提交 `0fcea2df3` 上，`volume_description` 会把正常标签渲染为“量价 量价正常”。
+  `920396` 在 12 月 11 日竞价正文里被标作“上一交易日”，但在当次只读行情快照中，
+  12 月 11 日之前最近的有效日线是 12 月 9 日。12 月 14 日的 4 条异动说明也只取到这根。
+  用下列查询核对。缺表外证据，不能推断是停牌还是上游漏数。
+
+```sql
+SELECT code, max(date) FROM stock_daily
+WHERE code IN ('920396', '920403') AND date < '2026-12-11' AND close > 0
+GROUP BY code;
+```
+
+- 仅检查旧版审计的退出码会遗漏中文紧邻指标名的情况。
+  在该提交上，`find_flags('站上MA20均线，RSI6超买')` 返回空列表。
+  现在用 `python3 -B -m unittest scripts.tests.test_audit_push_tech_caliber`
+  检查中文、不同周期、非交易日、盘中误用当日日线和零样本。
+- 仅有涨跌幅缺失不能断言涨停状态未知。有精确涨停价且明确未涨停时，
+  旧标签“涨停判定缺失”与 `limit_up_known=true` 冲突。
+  用 `cargo test --lib monitor::ticket_card::tests` 复核精确价、两个量比的分母、除权日和日期上界。
+  未复权标注不等于完成复权。只读库的 `corporate_action` 最新生效日为 2026-10-23，
+  据此无法排除之后发生的公司行动。
+
+## 2026-12-14　参考价和突破位混用
+
+12 月 11 日和 14 日的两次日志抽样中，69 条突破确认有 14 条给两个不同价位都标了“触发位”。
+用代码和事件日期关联 `ticket_event` 与 `ticket_decision`，核验时还要求
+`occurrence_identity=decision_id` 且原摘要与日志一致。以 12 月 14 日的 000030 为例，
+旧正文同时显示“站上触发位 4.08”和“触发位 3.44”。3.44 是提案区间两端重合时的参考价。
+提案保存的突破位是 3.71，盘中按触发日之前最近的最高价 4.08 判断。
+
+旧竞价文案也会比较提案突破位却展示区间下沿。抽样 277 条有提案的竞价记录，
+其中 31 条突破提案的单点参考价与比较值不同，13 条的两个值分处竞价两侧。
+在 `0fcea2df3` 中检查 `plan_note_on` 的 `zero_width` 分支可复现。
+现用 `auction_compares_and_displays_the_same_proposal_level` 和
+`zero_width_range_renders_trigger_not_degenerate` 核对比较值和展示值。
+保留已有价格判据、终态、告警去重分组及成交核验逻辑。

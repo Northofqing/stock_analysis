@@ -448,3 +448,24 @@ fn post_close_scan_waits_for_closing_marks_not_1530_window() {
         "15:30 窗口不得再触发盘后卖出扫描"
     );
 }
+
+#[test]
+fn refresh_incomplete_paper_account_once_per_open_session() {
+    let at = |t: &str| {
+        format!("2026-12-14T{t}+08:00")
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+    };
+    let mut last = None;
+    assert!(!paper_refresh_due(&mut last, at("09:29:59"), false));
+    assert!(!paper_refresh_due(&mut last, at("09:30:00"), true));
+    assert!(paper_refresh_due(&mut last, at("09:30:10"), false));
+    assert!(!paper_refresh_due(&mut last, at("09:30:40"), false));
+    assert!(!paper_refresh_due(&mut last, at("11:30:00"), false));
+    assert!(paper_refresh_due(&mut last, at("13:00:00"), false));
+    assert!(paper_refresh_due(
+        &mut last,
+        at("09:30:00") + chrono::Duration::days(1),
+        false
+    ));
+}

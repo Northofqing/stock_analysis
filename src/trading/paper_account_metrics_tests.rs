@@ -67,6 +67,26 @@ fn quote(price: f64, at: DateTime<Utc>) -> ExecutionQuote {
     }
 }
 
+fn batch(codes: &[String], at: DateTime<Utc>) -> Result<AccountQuotes, String> {
+    assert_eq!(codes, &["TEST_CODE_000001"]);
+    Ok(AccountQuotes::from([(codes[0].clone(), quote(12., at))]))
+}
+
+#[test]
+fn paper_metrics_never_fall_back_to_stored_prices_for_a_missing_batch_member() {
+    let (_dir, db, binding) = fixture();
+    seed_close(&db, &binding);
+    let calls = std::cell::Cell::new(0);
+    let missing = |codes: &[String]| {
+        assert_eq!(codes, &["TEST_CODE_000001"]);
+        calls.set(calls.get() + 1);
+        Ok(AccountQuotes::new())
+    };
+    let result = account_metrics_on(&db, &binding, &monday, Some(&missing));
+    assert!(result.unwrap_err().contains("paper quote missing"));
+    assert_eq!(calls.get(), 1);
+}
+
 fn seed_close(db: &DatabaseManager, binding: &AccountBinding) {
     settle_closing_valuation_on(db, binding, china_day(friday()), &friday, &|_, _| {
         Ok((
@@ -158,7 +178,7 @@ fn paper_metrics_live_quotes_use_previous_paper_close_without_refreshing_stored_
     seed_close(&db, &binding);
     let ledger = PaperLedger::open(&db, &monday);
     let before = ledger.read(&binding).unwrap();
-    let quotes = |_: &str| Ok(quote(12., monday() - Duration::seconds(2)));
+    let quotes = |codes: &[String]| batch(codes, monday() - Duration::seconds(2));
     let result = account_metrics_on(&db, &binding, &monday, Some(&quotes)).unwrap();
     assert_eq!(result.cash, 7254.94);
     assert_eq!(result.total_assets, 19254.94);
@@ -182,17 +202,17 @@ fn paper_metrics_live_quotes_use_previous_paper_close_without_refreshing_stored_
 #[test]
 fn paper_metrics_missing_previous_close_and_stale_quotes_fail_closed() {
     let (_dir, db, binding) = fixture();
-    let quotes = |_: &str| Ok(quote(12., monday()));
+    let quotes = |codes: &[String]| batch(codes, monday());
     let result = account_metrics_on(&db, &binding, &monday, Some(&quotes)).unwrap();
     assert!(result.metrics.today_pnl_pct.is_none());
     assert!(result.pnl_period.is_none());
     assert!(!result.metrics.is_complete());
-    let processing_grace = |_: &str| Ok(quote(12., monday() - Duration::seconds(6)));
+    let processing_grace = |codes: &[String]| batch(codes, monday() - Duration::seconds(6));
     assert!(
         account_metrics_on(&db, &binding, &monday, Some(&processing_grace)).is_ok(),
         "6s total age is allowed because execution_quotes already checked 5s at acquisition"
     );
-    let stale = |_: &str| Ok(quote(12., monday() - Duration::seconds(11)));
+    let stale = |codes: &[String]| batch(codes, monday() - Duration::seconds(11));
     assert!(account_metrics_on(&db, &binding, &monday, Some(&stale))
         .unwrap_err()
         .contains("fresh qualified quotes"));
@@ -208,14 +228,14 @@ fn paper_metrics_missing_previous_close_and_stale_quotes_fail_closed() {
 #[test]
 fn paper_metrics_live_quote_acquisition_rejects_concurrent_head_change() {
     let (_dir, db, binding) = fixture();
-    let quotes = |_: &str| {
+    let quotes = |codes: &[String]| {
         settle_closing_valuation_on(&db, &binding, china_day(friday()), &friday, &|_, _| {
             Ok((
                 Money::from_cny(10.).unwrap(),
                 "TEST_CODE_raced_close".into(),
             ))
         })?;
-        Ok(quote(12., monday()))
+        batch(codes, monday())
     };
     let error = account_metrics_on(&db, &binding, &monday, Some(&quotes)).unwrap_err();
     assert!(error.contains("version changed"), "{error}");
@@ -294,7 +314,7 @@ fn paper_metrics_full_sell_cash_only_does_not_require_an_obsolete_quote() {
         &db,
         &binding,
         &later,
-        Some(&|_: &str| panic!("cash-only paper account has no quote dependency")),
+        Some(&|_: &[String]| panic!("cash-only paper account has no quote dependency")),
     )
     .unwrap();
     assert_eq!(result.metrics.total_pos_cheng, Some(0));

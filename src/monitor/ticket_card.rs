@@ -33,6 +33,17 @@ struct Bar {
     limit_up_price: Option<f64>,
 }
 
+impl Bar {
+    // 精确涨停价优先。两项均缺时不能跨除权或停牌用前收自行推算涨跌幅。
+    fn limit_up(&self, code: &str) -> Option<bool> {
+        if let Some(price) = self.limit_up_price.filter(|price| *price > 0.0) {
+            return Some(self.close >= price - 0.005);
+        }
+        self.pct_chg
+            .map(|pct| pct >= ticket_regime::limit_up_pct(code))
+    }
+}
+
 #[derive(QueryableByName)]
 struct BarRow {
     #[diesel(sql_type = Text)]
@@ -71,9 +82,9 @@ pub struct TechView {
     pub ma20: Option<f64>,
     /// 14 日 ATR（真实波幅均值）；不足 15 根为 None。
     pub atr14: Option<f64>,
-    /// 最后一根日线是否涨停（按板分档，和 ticket_regime 同源）。
+    /// 最后一根日线是否涨停。精确价优先，其次按板分档。
     pub limit_up: bool,
-    /// `limit_up` 是否有可靠输入；`pct_chg` 缺失时为 false。
+    /// 精确涨停价和涨跌幅均缺时为 false。
     /// false 表示“未判定”，不能当成“非涨停”使用。
     pub limit_up_known: bool,
     /// 回看窗口内存在公司行动；未复权指标跨除权日可能失真。
@@ -83,11 +94,13 @@ pub struct TechView {
 /// 量价形态视图（日线口径）：放量/缩量 + 涨停/滞涨/涨跌的组合。
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct VolumePriceView {
+    /// 停牌或缺数时可能早于上一交易日。
+    pub as_of: String,
     /// 当日成交量 / 前 5 日均量（不含当日）。
     pub ratio_5d: Option<f64>,
     /// 当日振幅（(high-low)/前收 × 100）。
     pub amplitude_pct: Option<f64>,
-    /// `pct_chg` 是否可用于涨停判定；缺失时为 false。
+    /// 精确涨停价和涨跌幅均缺时为 false。
     pub limit_up_known: bool,
     pub tags: Vec<&'static str>,
 }
@@ -207,15 +220,7 @@ pub fn build_card(
 ) -> Result<Card, String> {
     let code = code.trim();
     let bars = load_bars(conn, code, as_of, 120)?;
-    let mut tech = compute_tech(code, &bars);
-    if let (Some(first), Some(last)) = (bars.first(), bars.last()) {
-        tech.adjustment_gap = corporate_action_guard::has_corporate_action_between(
-            conn,
-            code,
-            &first.date,
-            &last.date,
-        );
-    }
+    let tech = tech_with_adjustment_gap(conn, code, &bars);
     let volume_price = compute_volume_price(code, &bars);
 
     let mut plan = PlanView::default();
@@ -316,7 +321,7 @@ impl Card {
         if !self.tech.limit_up_known {
             out.push_str("｜涨停判定缺失");
         } else if self.tech.limit_up {
-            out.push_str("｜昨日涨停（不追高）");
+            out.push_str("｜该日涨停（不追高）");
         }
         if self.tech.adjustment_gap {
             out.push_str("｜除权窗口（指标未复权）");
@@ -331,9 +336,9 @@ impl Card {
             fmt_triplet(self.tech.rsi)
         ));
         out.push_str(&format!(
-            "  量价: {}｜5日量比 {}｜振幅 {}\n",
+            "  量价: {}｜5日量比(不含当日) {}｜振幅 {}\n",
             if self.volume_price.tags.is_empty() {
-                "N/A（日线<7根）".to_owned()
+                "N/A（日线或成交量不足）".to_owned()
             } else {
                 self.volume_price.tags.join("+")
             },
@@ -346,7 +351,7 @@ impl Card {
         if self.holding {
             let stop_text = match (self.plan.stop, self.tech.close) {
                 (Some(stop), Some(close)) if close <= stop => {
-                    format!("成本止损线 {stop:.2}（已跌破，现价 {close:.2}）")
+                    format!("成本止损线 {stop:.2}（已跌破，收盘价 {close:.2}）")
                 }
                 (Some(stop), _) => format!("止损参考 {stop:.2}"),
                 _ => "成本待校准，不生成止损".to_owned(),
@@ -367,7 +372,7 @@ impl Card {
             out.push('\n');
             if let (Some(ma20), Some(close)) = (self.tech.ma20, self.tech.close) {
                 let position = if close >= ma20 { "站上" } else { "低于" };
-                out.push_str(&format!("  技术参考: MA20 {ma20:.2}（现价{position}）"));
+                out.push_str(&format!("  技术参考: MA20 {ma20:.2}（收盘价{position}）"));
                 if let Some(atr) = self.tech.atr14 {
                     out.push_str(&format!(
                         "｜ATR14 {atr:.2}｜1×ATR 参考位 {:.2}｜2×ATR 参考位 {:.2}",
@@ -464,14 +469,17 @@ fn load_bars_at(
 }
 
 /// 09:25 用：截至 `before`（不含）最后一个交易日的日线指标与量价形态。
-/// 只提供事实，不参与给价；`as_of` 为空表示日线不足 7 根。
+/// 无日线时 TechView.as_of 为空。量价形态至少需要 7 根。
 pub fn daily_tech_before(
     conn: &mut SqliteConnection,
     code: &str,
     before: &str,
 ) -> Result<(TechView, VolumePriceView), String> {
     let bars = load_bars_at(conn, code, before, 120, false)?;
-    Ok((compute_tech(code, &bars), compute_volume_price(code, &bars)))
+    Ok((
+        tech_with_adjustment_gap(conn, code, &bars),
+        compute_volume_price(code, &bars),
+    ))
 }
 
 /// 盘中定向监控用：只取量价形态，不重复算 MACD/KDJ。
@@ -480,7 +488,8 @@ pub(crate) fn volume_price_before(
     code: &str,
     before: &str,
 ) -> Result<VolumePriceView, String> {
-    let bars = load_bars_at(conn, code, before, 120, false)?;
+    // 最长窗口是收盘价与此前 20 根的比较。完整指标仍取 120 根。
+    let bars = load_bars_at(conn, code, before, VOLUME_WINDOW as i64, false)?;
     Ok(compute_volume_price(code, &bars))
 }
 
@@ -495,8 +504,10 @@ pub fn daily_description_before(
 
 /// 主推送只展示量价描述，不展示 MACD/KDJ/RSI 等分析数值。
 pub fn volume_description(view: &VolumePriceView) -> Option<String> {
-    view.ratio_5d
-        .map(|_| format!("量价 {}", view.tags.join("+")))
+    view.ratio_5d?;
+    let tags = view.tags.join("+");
+    let label = tags.strip_prefix("量价").unwrap_or(&tags);
+    Some(format!("量价 {label}（{} 未复权）", view.as_of))
 }
 
 /// P01/R-07 等推送用的一行日线摘要（截至 `before`，不含）。
@@ -557,6 +568,19 @@ fn format_daily_note(tech: &TechView, volume_price: &VolumePriceView) -> Option<
     ))
 }
 
+fn tech_with_adjustment_gap(conn: &mut SqliteConnection, code: &str, bars: &[Bar]) -> TechView {
+    let mut tech = compute_tech(code, bars);
+    if let (Some(first), Some(last)) = (bars.first(), bars.last()) {
+        tech.adjustment_gap = corporate_action_guard::has_corporate_action_between(
+            conn,
+            code,
+            &first.date,
+            &last.date,
+        );
+    }
+    tech
+}
+
 fn compute_tech(code: &str, bars: &[Bar]) -> TechView {
     let mut view = TechView::default();
     let Some(last) = bars.last() else {
@@ -566,14 +590,9 @@ fn compute_tech(code: &str, bars: &[Bar]) -> TechView {
     view.close = Some(last.close);
     view.pct_chg = last.pct_chg;
     view.volume_ratio = last.volume_ratio;
-    let exact_limit_up = last.limit_up_price.filter(|value| *value > 0.0);
-    view.limit_up_known = exact_limit_up.is_some() || last.pct_chg.is_some();
-    view.limit_up = match exact_limit_up {
-        Some(limit_up) => last.close >= limit_up - 0.005,
-        None => last
-            .pct_chg
-            .is_some_and(|pct| pct >= ticket_regime::limit_up_pct(code)),
-    };
+    let limit_up = last.limit_up(code);
+    view.limit_up_known = limit_up.is_some();
+    view.limit_up = limit_up == Some(true);
 
     if bars.len() >= 20 {
         let sum: f64 = bars[bars.len() - 20..].iter().map(|bar| bar.close).sum();
@@ -629,6 +648,7 @@ fn compute_tech(code: &str, bars: &[Bar]) -> TechView {
     view
 }
 
+const VOLUME_WINDOW: usize = 21;
 /// 放量/缩量阈值（与 trend_analyzer 的 heavy/shrink 同量级：1.8 / 0.8）。
 const VOLUME_HEAVY_RATIO: f64 = 1.8;
 const VOLUME_SHRINK_RATIO: f64 = 0.8;
@@ -661,21 +681,12 @@ fn compute_volume_price(code: &str, bars: &[Bar]) -> VolumePriceView {
     view.ratio_5d = Some(ratio);
     view.amplitude_pct = Some(amplitude);
 
-    // 优先用交易所/元数据精确涨停价；没有该日快照时，才用 pct_chg + 板分阈值。
-    // pct_chg 缺失且没有精确涨停价时，不能拿 close/prev_close 兜底断言涨停：
-    // 混源/除权/停牌边界下，自算涨幅可能和交易所口径不一致。
-    let exact_limit_up = last.limit_up_price.filter(|value| *value > 0.0);
-    view.limit_up_known = exact_limit_up.is_some() || last.pct_chg.is_some();
-    let limit_up = match exact_limit_up {
-        Some(limit_up) => last.close >= limit_up - 0.005,
-        None => {
-            let Some(pct) = last.pct_chg else {
-                view.tags.push("涨停判定缺失");
-                return view;
-            };
-            pct >= ticket_regime::limit_up_pct(code)
-        }
+    view.as_of = last.date.clone();
+    let Some(limit_up) = last.limit_up(code) else {
+        view.tags.push("涨停判定缺失");
+        return view;
     };
+    view.limit_up_known = true;
 
     if limit_up && ratio <= VOLUME_SHRINK_RATIO {
         view.tags.push("缩量涨停");
@@ -685,7 +696,7 @@ fn compute_volume_price(code: &str, bars: &[Bar]) -> VolumePriceView {
         view.tags.push("涨停（量能中性）");
     } else {
         let Some(pct) = last.pct_chg else {
-            view.tags.push("涨停判定缺失");
+            view.tags.push("涨跌幅缺失");
             return view;
         };
         if ratio >= VOLUME_HEAVY_RATIO && pct.abs() <= STALL_PCT && amplitude >= STALL_AMPLITUDE_PCT
@@ -705,10 +716,8 @@ fn compute_volume_price(code: &str, bars: &[Bar]) -> VolumePriceView {
     }
     // 2026-11-19：量价背离（只读标记）——价格创 20 日新高，但近 3 日均量
     // 低于此前 10 日均量的 80%，说明新高由缩量推动。只做展示，不参与触发。
-    if !limit_up && bars.len() >= 21 {
-        let recent = &bars[bars.len() - 21..];
-        let last_close = recent[20].close;
-        let prior_high = recent[..20]
+    if !limit_up && bars.len() >= VOLUME_WINDOW {
+        let prior_high = bars[bars.len() - VOLUME_WINDOW..bars.len() - 1]
             .iter()
             .map(|bar| bar.close)
             .fold(f64::NEG_INFINITY, f64::max);
@@ -722,7 +731,7 @@ fn compute_volume_price(code: &str, bars: &[Bar]) -> VolumePriceView {
             .map(|bar| bar.volume)
             .sum::<f64>()
             / 10.0;
-        if last_close > prior_high && vol_prev10 > 0.0 && vol3 < vol_prev10 * 0.8 {
+        if last.close > prior_high && vol_prev10 > 0.0 && vol3 < vol_prev10 * 0.8 {
             view.tags
                 .retain(|tag| *tag != "量价正常" && *tag != "缩量上涨");
             view.tags.push("量价背离（新高缩量）");
@@ -749,7 +758,7 @@ fn tech_missing(tech: &TechView, bar_count: usize) -> Vec<String> {
     if tech.volume_ratio.is_none() {
         missing.push("volume_ratio".to_owned());
     }
-    if !tech.limit_up_known {
+    if tech.pct_chg.is_none() {
         missing.push("pct_chg<missing>".to_owned());
     }
     if tech.ma20.is_none() {
@@ -1104,6 +1113,62 @@ mod tests {
         assert_eq!(vp.tags, vec!["缩量涨停"]);
     }
 
+    #[test]
+    fn push_uses_last_available_date_and_excludes_intraday_bars() {
+        use diesel::{connection::SimpleConnection, Connection};
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute(
+            "CREATE TABLE stock_daily (code TEXT, date TEXT, high REAL, low REAL, close REAL,
+                volume REAL, pct_chg REAL, volume_ratio REAL);
+             CREATE TABLE trading_fact_snapshot (code TEXT, trade_date TEXT, limit_up REAL);
+             CREATE TABLE corporate_action (code TEXT, ex_on TEXT, effective_on TEXT);
+             INSERT INTO corporate_action VALUES ('600000','2026-12-14','2026-12-10');
+             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<119)
+             INSERT INTO stock_daily
+             SELECT '600000', date('2026-12-10', '-' || i || ' days'), 10.1, 9.9, 10, 1000, 0, 1
+             FROM n;
+             INSERT INTO stock_daily VALUES ('600000','2026-12-14',11,10,11,4000,10,2.5);",
+        )
+        .unwrap();
+        let before = "2026-12-14";
+        let (tech, full) = daily_tech_before(&mut conn, "600000", before).unwrap();
+        assert_eq!(tech.as_of, "2026-12-10");
+        assert!(!tech.adjustment_gap);
+        let short = volume_price_before(&mut conn, "600000", before).unwrap();
+        assert_eq!(full, short);
+        assert_eq!(
+            daily_description_before(&mut conn, "600000", before)
+                .unwrap()
+                .as_deref(),
+            Some("量价 正常（2026-12-10 未复权）")
+        );
+        let (tech, volume) = daily_tech_before(&mut conn, "600000", "2026-12-15").unwrap();
+        assert!(tech.adjustment_gap);
+        assert_eq!(tech.volume_ratio, Some(2.5));
+        assert_eq!(volume.ratio_5d, Some(4.0));
+        assert_eq!(
+            volume_description(&volume).as_deref(),
+            Some("量价 放量涨停（2026-12-14 未复权）")
+        );
+        assert_eq!(
+            daily_description_before(&mut conn, "000000", before).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn known_non_limit_with_missing_change_does_not_claim_unknown_limit() {
+        let mut bars = vec![flat_bar(1000.0); 7];
+        bars[6].pct_chg = None;
+        bars[6].limit_up_price = Some(11.0);
+        let tech = compute_tech("600000", &bars);
+        assert!(tech.limit_up_known && !tech.limit_up);
+        let view = compute_volume_price("600000", &bars);
+        assert!(view.limit_up_known);
+        assert_eq!(view.tags, vec!["涨跌幅缺失"]);
+        assert!(tech_missing(&tech, bars.len()).contains(&"pct_chg<missing>".to_owned()));
+    }
+
     fn flat_bar(volume: f64) -> Bar {
         Bar {
             date: "2026-11-11".to_owned(),
@@ -1134,6 +1199,10 @@ mod tests {
         };
         let view = compute_volume_price("600000", &bars);
         assert_eq!(view.tags, vec!["量价背离（新高缩量）"]);
+        assert_eq!(
+            volume_description(&view).as_deref(),
+            Some("量价 背离（新高缩量）（2026-11-19 未复权）")
+        );
     }
 
     #[test]
