@@ -1040,7 +1040,7 @@ fn record_trigger_on(
                     code: hit.code.clone(),
                     name: hit.name.clone(),
                     qty: context.qty.ok_or("missing qty")?,
-                    limit_price: hit.price,
+                    limit_price: paper_limit_price(hit, &context),
                     valid_until: context.valid_until,
                 };
                 if !ticket_paper_intent::insert_pending(conn, &intent)? {
@@ -1051,6 +1051,23 @@ fn record_trigger_on(
         Ok(RecordOutcome::Recorded)
     })
     .map_err(|error| error.to_string())
+}
+
+/// 模拟盘 intent 的限价（2026-12-17）：执行取价在触发后 30–60 秒，锁死触发价 = 要求价格一分不涨。
+/// 按入场模式分开：
+/// - Pullback：区间上沿 price_high（回踩区间内都允许成交；缺区间退回触发价）
+/// - Breakout / AuctionReference：触发价上浮 0.5% 容忍
+/// - Unknown：原样，不猜
+const ENTRY_LIMIT_TOLERANCE: f64 = 0.005;
+
+fn paper_limit_price(hit: &TriggerHit, context: &DecisionContext) -> f64 {
+    match context.entry_mode {
+        EntryMode::Pullback => context.price_high.unwrap_or(hit.price),
+        EntryMode::Breakout | EntryMode::AuctionReference => {
+            hit.price * (1.0 + ENTRY_LIMIT_TOLERANCE)
+        }
+        EntryMode::Unknown => hit.price,
+    }
 }
 
 /// 把一次命中写进库。同日同票同动作只记一次。
@@ -1461,6 +1478,49 @@ mod tests {
         let t = target(10.30, None);
         let (price, change) = quote(8.00, -9.0);
         assert_eq!(judge(&t, price, change), None);
+    }
+
+    #[test]
+    fn paper_limit_price_follows_entry_mode() {
+        let mut ctx = DecisionContext::new(
+            1,
+            "002696",
+            "2026-12-17",
+            "board_rotation",
+            "trend",
+            EntryMode::Pullback,
+        );
+        ctx.price_low = Some(17.44);
+        ctx.price_high = Some(17.79);
+        ctx.seal();
+        let mut hit = TriggerHit {
+            ticket_id: 1,
+            code: "002696".to_string(),
+            name: "测试".to_string(),
+            price: 17.52,
+            change_pct: 1.0,
+            prev_high: 17.5,
+            entry_low: 17.44,
+            entry_high: 17.79,
+            abandon: Some(16.0),
+            regime: Regime::Emotion,
+            action: HitAction::Triggered,
+            decision_id: None,
+            entry_mode: EntryMode::Pullback,
+            trigger_level: None,
+        };
+        // pullback：走区间上沿，不是触发价
+        assert_eq!(paper_limit_price(&hit, &ctx), 17.79);
+        // breakout / auction：触发价上浮 0.5%
+        ctx.entry_mode = EntryMode::Breakout;
+        hit.price = 30.32;
+        let want = 30.32 * (1.0 + ENTRY_LIMIT_TOLERANCE);
+        assert!((paper_limit_price(&hit, &ctx) - want).abs() < 1e-9);
+        ctx.entry_mode = EntryMode::AuctionReference;
+        assert!((paper_limit_price(&hit, &ctx) - want).abs() < 1e-9);
+        // unknown：原样
+        ctx.entry_mode = EntryMode::Unknown;
+        assert_eq!(paper_limit_price(&hit, &ctx), hit.price);
     }
 
     #[test]
