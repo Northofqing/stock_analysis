@@ -380,28 +380,32 @@ pub(super) fn append(
 }
 
 /// 启动时做一次全链校验；append 不再调用全表 validate_rows。
+/// 全链与 base 索引计数必须在同一个读事务里取：否则并发 append 落在两次读之间，
+/// 会把「链里 N 条、索引 N+k 条」误报成 count mismatch。
 pub(super) fn validate_global_chain_on_startup(
     conn: &mut SqliteConnection,
 ) -> NewsAiAssessmentAuditResult<()> {
-    // 全链校验一次并写入缓存；后续 has_base 命中缓存。
-    let all = validated_rows(conn)?;
     #[derive(QueryableByName)]
     struct CountRow {
         #[diesel(sql_type = BigInt)]
         count: i64,
     }
-    let base: CountRow =
-        diesel::sql_query("SELECT COUNT(*) AS count FROM news_ai_global_critical_base_v1")
-            .get_result(conn)
-            .map_err(NewsAiAssessmentAuditError::from)?;
-    if base.count != all.len() as i64 {
-        return Err(audit(format!(
-            "global base index count mismatch: rows={} index={}",
-            all.len(),
-            base.count
-        )));
-    }
-    Ok(())
+    conn.transaction::<_, NewsAiAssessmentAuditError, _>(|conn| {
+        // 全链校验一次并写入缓存；后续 has_base 命中缓存。
+        let all = validated_rows(conn)?;
+        let base: CountRow =
+            diesel::sql_query("SELECT COUNT(*) AS count FROM news_ai_global_critical_base_v1")
+                .get_result(conn)
+                .map_err(NewsAiAssessmentAuditError::from)?;
+        if base.count != all.len() as i64 {
+            return Err(audit(format!(
+                "global base index count mismatch: rows={} index={}",
+                all.len(),
+                base.count
+            )));
+        }
+        Ok(())
+    })
 }
 
 impl DatabaseManager {
@@ -613,5 +617,54 @@ pub(crate) mod tests {
         assert_eq!(rows(&mut cold).unwrap().len(), 1);
         cold.batch_execute("DROP TRIGGER trg_global_critical_no_update; UPDATE news_ai_global_critical_v1 SET record_hash='0000000000000000000000000000000000000000000000000000000000000000'").unwrap();
         assert!(has_base(&mut cold, &race).is_err());
+    }
+    #[test]
+    fn startup_validation_holds_when_an_append_lands_between_chain_and_index_reads() {
+        // 2026-12-18 import_user_account_summary 三次误报 "global base index count mismatch"
+        // （rows=104141 index=104146）：校验先读全链（validate 耗时），再单独数 base 索引，
+        // 期间 monitor 的 append 提交了新行。两个数必须在同一个读事务里取。
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap().to_owned();
+        let mut reader = SqliteConnection::establish(&path).unwrap();
+        reader.batch_execute("PRAGMA journal_mode=WAL;").unwrap();
+        super::super::create_schema(&mut reader).unwrap();
+        for i in 0..150 {
+            fixture(&mut reader, &format!("TEST_CODE_RACE_SEED_{i}"));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = Arc::clone(&stop);
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut conn = SqliteConnection::establish(&writer_path).unwrap();
+            let mut i = 0;
+            while !stop_writer.load(Ordering::Relaxed) {
+                let fact = crate::monitor::news_ai::global_test_fact(
+                    &format!("TEST_CODE_RACE_APPEND_{i}"),
+                    "TEST_CODE race append",
+                );
+                if let Ok(result) = crate::monitor::news_ai::global_test_result(fact, GOOD) {
+                    let _ = append(&mut conn, result);
+                }
+                i += 1;
+            }
+        });
+        let mut mismatches = 0;
+        for _ in 0..60 {
+            if let Err(error) = validate_global_chain_on_startup(&mut reader) {
+                if error.to_string().contains("count mismatch") {
+                    mismatches += 1;
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert_eq!(
+            mismatches, 0,
+            "concurrent append 期间启动校验误报 count mismatch {mismatches} 次"
+        );
     }
 }
