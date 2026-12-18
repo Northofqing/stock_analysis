@@ -1058,16 +1058,24 @@ fn record_trigger_on(
 /// - Pullback：区间上沿 price_high（回踩区间内都允许成交；缺区间退回触发价）
 /// - Breakout / AuctionReference：触发价上浮 0.5% 容忍
 /// - Unknown：原样，不猜
+///
+/// 结果一律向下压到 0.01 元 tick 网格（账本价格权威：`micros % 10000 == 0`）。
+/// 2026-12-18：breakout 27.35×1.005=27.48675 被拒 "not on tick grid 10000"，intent 卡 submitted。
 const ENTRY_LIMIT_TOLERANCE: f64 = 0.005;
 
 fn paper_limit_price(hit: &TriggerHit, context: &DecisionContext) -> f64 {
-    match context.entry_mode {
+    let raw = match context.entry_mode {
         EntryMode::Pullback => context.price_high.unwrap_or(hit.price),
         EntryMode::Breakout | EntryMode::AuctionReference => {
             hit.price * (1.0 + ENTRY_LIMIT_TOLERANCE)
         }
         EntryMode::Unknown => hit.price,
-    }
+    };
+    floor_to_cent_tick(raw)
+}
+
+fn floor_to_cent_tick(price: f64) -> f64 {
+    ((price * 100.0) + 1e-6).floor() / 100.0
 }
 
 /// 把一次命中写进库。同日同票同动作只记一次。
@@ -1511,16 +1519,50 @@ mod tests {
         };
         // pullback：走区间上沿，不是触发价
         assert_eq!(paper_limit_price(&hit, &ctx), 17.79);
-        // breakout / auction：触发价上浮 0.5%
+        // breakout / auction：触发价上浮 0.5%，再向下压到 0.01 tick（30.32×1.005=30.4716 → 30.47）
         ctx.entry_mode = EntryMode::Breakout;
         hit.price = 30.32;
-        let want = 30.32 * (1.0 + ENTRY_LIMIT_TOLERANCE);
-        assert!((paper_limit_price(&hit, &ctx) - want).abs() < 1e-9);
+        assert_eq!(paper_limit_price(&hit, &ctx), 30.47);
         ctx.entry_mode = EntryMode::AuctionReference;
-        assert!((paper_limit_price(&hit, &ctx) - want).abs() < 1e-9);
+        assert_eq!(paper_limit_price(&hit, &ctx), 30.47);
         // unknown：原样
         ctx.entry_mode = EntryMode::Unknown;
         assert_eq!(paper_limit_price(&hit, &ctx), hit.price);
+    }
+
+    #[test]
+    fn paper_limit_price_lands_on_cent_tick_grid() {
+        // 2026-12-18 事故：605589 breakout 触发价 27.35 → 27.35×1.005=27.48675，
+        // 账本价格权威拒收 "price 27486750 is not on tick grid 10000"，intent 卡 submitted。
+        let mut ctx = DecisionContext::new(
+            1,
+            "605589",
+            "2026-12-18",
+            "board_rotation",
+            "trend",
+            EntryMode::Breakout,
+        );
+        ctx.seal();
+        let hit = TriggerHit {
+            ticket_id: 1,
+            code: "605589".to_string(),
+            name: "圣泉集团".to_string(),
+            price: 27.35,
+            change_pct: 3.0,
+            prev_high: 27.0,
+            entry_low: 27.0,
+            entry_high: 27.35,
+            abandon: Some(25.0),
+            regime: Regime::Emotion,
+            action: HitAction::Triggered,
+            decision_id: None,
+            entry_mode: EntryMode::Breakout,
+            trigger_level: Some(27.0),
+        };
+        let limit = paper_limit_price(&hit, &ctx);
+        assert_eq!(limit, 27.48, "必须向下压到 0.01 元 tick 网格");
+        assert!((limit * 100.0 - (limit * 100.0).round()).abs() < 1e-9);
+        assert!(limit <= 27.35 * (1.0 + ENTRY_LIMIT_TOLERANCE) + 1e-12);
     }
 
     #[test]
