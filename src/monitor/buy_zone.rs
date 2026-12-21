@@ -104,9 +104,7 @@ pub fn limit_up_streak_before(
     let threshold = limit_up_threshold(code);
     let streak = bars
         .iter()
-        .take_while(|row| {
-            bar_is_limit_up(row.close, row.pct_chg, row.limit_up_price, threshold)
-        })
+        .take_while(|row| bar_is_limit_up(row.close, row.pct_chg, row.limit_up_price, threshold))
         .count();
     Ok(Some(streak as u32))
 }
@@ -178,11 +176,6 @@ fn round2(value: f64) -> f64 {
 /// 2026-12-08：增 stock_name 缓存表（竞价采集写入的权威 code→name），
 /// 覆盖板块轮动新票——它们不在持仓/推送/F10 里，此前突破/观察池只能显代码。
 pub fn resolve_name(conn: &mut SqliteConnection, code: &str) -> Option<String> {
-    #[derive(QueryableByName)]
-    struct NameRow {
-        #[diesel(sql_type = Text)]
-        name: String,
-    }
     const SOURCES: [&str; 5] = [
         "stock_position",
         "user_position_snapshot_item",
@@ -190,7 +183,21 @@ pub fn resolve_name(conn: &mut SqliteConnection, code: &str) -> Option<String> {
         "stock_name",
         "catalyst_watchlist_daily",
     ];
-    for table in SOURCES {
+    latest_stored_name(conn, code, &SOURCES).or_else(|| name_from_f10(conn, code))
+}
+
+/// 仅传入代码中固定的来源表，按调用方指定的优先级取最近的非空名称。
+pub(super) fn latest_stored_name(
+    conn: &mut SqliteConnection,
+    code: &str,
+    sources: &[&'static str],
+) -> Option<String> {
+    #[derive(QueryableByName)]
+    struct NameRow {
+        #[diesel(sql_type = Text)]
+        name: String,
+    }
+    for table in sources {
         let sql = format!(
             "SELECT name FROM {table} \
              WHERE code = ? AND name IS NOT NULL AND name <> '' \
@@ -203,10 +210,7 @@ pub fn resolve_name(conn: &mut SqliteConnection, code: &str) -> Option<String> {
             return Some(row.name);
         }
     }
-    // 观察池的新票不在上述四张表里（没持仓过、没推送过），但 F10 建档
-    // 正文头部固定带名称：`☆经营分析☆ ◇000701 厦门信达 更新日期：…◇`。
-    // 这是权威数据源自带的字段，不是推导值（BR-222 允许）。
-    name_from_f10(conn, code)
+    None
 }
 
 /// 缓存竞价采集的股票名称（权威 code→name），供 resolve_name 覆盖板块轮动新票。
@@ -650,11 +654,29 @@ mod tests {
     }
 
     #[test]
+    fn name_priority_keeps_newest_nonempty_value_from_first_available_table() {
+        use diesel::connection::SimpleConnection;
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute(
+            "CREATE TABLE pushed_stocks(code,name);
+             INSERT INTO pushed_stocks VALUES ('A','old'),('A','latest'),('A',''),('A',NULL);
+             CREATE TABLE catalyst_watchlist_daily(code,name);
+             INSERT INTO catalyst_watchlist_daily VALUES ('A','fallback'),('B','second');",
+        )
+        .unwrap();
+        assert_eq!(resolve_name(&mut conn, "A").as_deref(), Some("latest"));
+        assert_eq!(resolve_name(&mut conn, "B").as_deref(), Some("second"));
+        assert!(resolve_name(&mut conn, "C").is_none());
+    }
+    #[test]
     fn cache_stock_name_then_resolve_covers_rotation_stock() {
         // 2026-12-08 审计回归：板块轮动新票（000729）此前 5 源全空只能显代码。
         let mut conn = SqliteConnection::establish(":memory:").expect("memory db");
         cache_stock_name(&mut conn, "000729", "燕京啤酒");
-        assert_eq!(resolve_name(&mut conn, "000729").as_deref(), Some("燕京啤酒"));
+        assert_eq!(
+            resolve_name(&mut conn, "000729").as_deref(),
+            Some("燕京啤酒")
+        );
         // 空名 / 名==代码 不写（不编造，BR-222）。
         cache_stock_name(&mut conn, "000001", "");
         cache_stock_name(&mut conn, "000002", "000002");
@@ -662,7 +684,10 @@ mod tests {
         assert_eq!(resolve_name(&mut conn, "000002"), None);
         // 更新覆盖（INSERT OR REPLACE）。
         cache_stock_name(&mut conn, "000729", "燕京啤酒A");
-        assert_eq!(resolve_name(&mut conn, "000729").as_deref(), Some("燕京啤酒A"));
+        assert_eq!(
+            resolve_name(&mut conn, "000729").as_deref(),
+            Some("燕京啤酒A")
+        );
     }
 
     #[test]

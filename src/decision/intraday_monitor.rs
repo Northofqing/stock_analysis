@@ -206,26 +206,20 @@ fn reconcile_persisted_candidate_buys(
     binding: &AccountBinding,
 ) -> Result<usize, String> {
     let prefix = format!("paper:{}:{PUSHED_STOCK_BUY_PLAN_PREFIX}", binding.epoch_id);
+    // 从账户终态事件按主键回查，不再为每条历史推送做两次关联查询。
+    // CAST 只用于定位，必须逐字核对 plan_id，排除前导零、尾缀或其他 epoch。
     let recovered = diesel::sql_query(
-        "UPDATE pushed_stocks
-         SET consumed_at = ?, consumed_by = 'paper_trade_recovery',
-             outcome = (SELECT paper_trades.virtual_reason FROM paper_trades
-                        JOIN paper_ledger_event e ON e.paper_trade_id = paper_trades.id
-                        WHERE paper_trades.plan_id = ? || pushed_stocks.id
-                          AND e.account_id = ? AND e.is_terminal = 1
-                          AND paper_trades.code = pushed_stocks.code
-                          AND paper_trades.direction = 'buy' LIMIT 1)
-         WHERE consumed_at IS NULL
-           AND EXISTS (SELECT 1 FROM paper_trades
-                       JOIN paper_ledger_event e ON e.paper_trade_id = paper_trades.id
-                       WHERE paper_trades.plan_id = ? || pushed_stocks.id
-                         AND e.account_id = ? AND e.is_terminal = 1
-                         AND paper_trades.code = pushed_stocks.code
-                         AND paper_trades.direction = 'buy')",
+        "UPDATE pushed_stocks AS p
+         SET consumed_at = ?1, consumed_by = 'paper_trade_recovery',
+             outcome = t.virtual_reason
+         FROM paper_ledger_event AS e
+         JOIN paper_trades AS t ON t.id = e.paper_trade_id
+         WHERE e.account_id = ?3 AND e.is_terminal = 1 AND t.direction = 'buy'
+           AND p.id = CAST(substr(t.plan_id, length(?2) + 1) AS INTEGER)
+           AND t.plan_id = ?2 || p.id AND t.code = p.code
+           AND p.consumed_at IS NULL",
     )
     .bind::<diesel::sql_types::Text, _>(now.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
-    .bind::<diesel::sql_types::Text, _>(&prefix)
-    .bind::<diesel::sql_types::Text, _>(&binding.account_id)
     .bind::<diesel::sql_types::Text, _>(&prefix)
     .bind::<diesel::sql_types::Text, _>(&binding.account_id)
     .execute(conn)
@@ -987,6 +981,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn recovery_requires_an_exact_terminal_buy_and_is_idempotent() {
+        use diesel::connection::SimpleConnection;
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute(
+            "CREATE TABLE pushed_stocks(id INTEGER PRIMARY KEY, code TEXT, consumed_at, consumed_by, outcome);
+             CREATE TABLE paper_trades(id INTEGER PRIMARY KEY, plan_id TEXT UNIQUE, code TEXT, direction, virtual_reason);
+             CREATE TABLE paper_ledger_event(account_id, paper_trade_id INTEGER UNIQUE, is_terminal);
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<9)
+             INSERT INTO pushed_stocks(id,code) SELECT i,'ABC' FROM ids;
+             UPDATE pushed_stocks SET consumed_at='prior', outcome='keep' WHERE id=9;
+             INSERT INTO paper_trades SELECT id,
+                 'paper:' || CASE id WHEN 2 THEN 'old' ELSE 'epoch' END || ':pushed-stock-buy-v1:' ||
+                 CASE id WHEN 3 THEN '03' WHEN 4 THEN '4extra' ELSE id END,
+                 CASE id WHEN 5 THEN 'XYZ' ELSE code END,
+                 CASE id WHEN 6 THEN 'sell' ELSE 'buy' END, 'reason-' || id
+                 FROM pushed_stocks;
+             INSERT INTO paper_ledger_event SELECT CASE id WHEN 7 THEN 'other' ELSE 'acct' END,
+                 id, id<>8 FROM paper_trades;",
+        ).unwrap();
+        let binding = AccountBinding {
+            account_id: "acct".into(),
+            epoch_id: "epoch".into(),
+            manifest_hash: "test".into(),
+        };
+        let now = Local::now();
+        assert_eq!(
+            reconcile_persisted_candidate_buys(&mut conn, &now, &binding).unwrap(),
+            1
+        );
+        assert_eq!(
+            reconcile_persisted_candidate_buys(&mut conn, &now, &binding).unwrap(),
+            0
+        );
+        let rows: Vec<ConsumptionRow> = diesel::sql_query(
+            "SELECT consumed_at, consumed_by, outcome FROM pushed_stocks
+             WHERE consumed_at IS NOT NULL ORDER BY id",
+        )
+        .load(&mut conn)
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].consumed_by.as_deref(), Some("paper_trade_recovery"));
+        assert_eq!(rows[0].outcome.as_deref(), Some("reason-1"));
+        assert_eq!(rows[1].consumed_at.as_deref(), Some("prior"));
+        assert_eq!(rows[1].outcome.as_deref(), Some("keep"));
+    }
     #[test]
     fn ticket_lane_keeps_reference_independent_and_blocks_unresolved_orders() {
         use diesel::connection::SimpleConnection;

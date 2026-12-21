@@ -90,34 +90,6 @@ struct ConceptRow {
     concepts: String,
 }
 
-fn resolve_name(conn: &mut SqliteConnection, code: &str) -> Option<String> {
-    #[derive(QueryableByName)]
-    struct NameRow {
-        #[diesel(sql_type = Text)]
-        name: String,
-    }
-    const SOURCES: [&str; 4] = [
-        "stock_position",
-        "user_position_snapshot_item",
-        "pushed_stocks",
-        "catalyst_watchlist_daily",
-    ];
-    for table in SOURCES {
-        let sql = format!(
-            "SELECT name FROM {table} \
-             WHERE code = ? AND name IS NOT NULL AND name <> '' \
-             ORDER BY rowid DESC LIMIT 1"
-        );
-        if let Ok(row) = diesel::sql_query(sql)
-            .bind::<Text, _>(code)
-            .get_result::<NameRow>(conn)
-        {
-            return Some(row.name);
-        }
-    }
-    None
-}
-
 /// 一次装载 `stock_concepts`（全表一次查询）。
 ///
 /// 2026-10-24：原 `peers_of` 每调用一次就全表扫描一次。P3.3 每 30 秒一轮、
@@ -208,8 +180,14 @@ pub fn peers_of(db: &DatabaseManager, code: &str, min_shared: usize) -> Result<V
     }
     let mut peers = index.peers_in(code, min_shared);
     let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+    const SOURCES: [&str; 4] = [
+        "stock_position",
+        "user_position_snapshot_item",
+        "pushed_stocks",
+        "catalyst_watchlist_daily",
+    ];
     for peer in &mut peers {
-        peer.name = resolve_name(&mut conn, &peer.code);
+        peer.name = super::buy_zone::latest_stored_name(&mut conn, &peer.code, &SOURCES);
     }
     Ok(peers)
 }
