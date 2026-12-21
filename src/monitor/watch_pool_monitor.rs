@@ -14,7 +14,7 @@
 //!
 //! ## 边界
 //!
-//! - **只扫描**，不做决策、不改 `stage`、不写库
+//! - **只扫描**，不做决策、不改 `stage`，仅记录新闻去重键
 //! - 去重由调用方负责（同一只票反复触发同一条规则时不该反复推送）
 //! - 行情批次不完整（`Partial`）时照常返回能拿到的部分，但调用方应记录缺口
 //! - 停牌票拿不到行情，自动不出现在结果里，这是正确行为不是 bug
@@ -22,13 +22,13 @@
 use std::collections::{HashMap, HashSet};
 
 use diesel::prelude::*;
-use diesel::sql_types::{BigInt, Integer, Text};
+use diesel::sql_types::{BigInt, Text};
 
 use crate::data_gateway::GatewayBatch;
+use crate::database::ticket_lifecycle;
 use crate::database::DatabaseManager;
 use crate::monitor::quote_coverage::QuoteCoverage;
 use crate::monitor::{ticket_card, ticket_decision};
-use crate::database::ticket_lifecycle;
 
 /// 日内涨跌幅阈值（%）
 pub const DAY_CHANGE_THRESHOLD: f64 = 3.0;
@@ -156,19 +156,19 @@ pub async fn scan(
     db: &DatabaseManager,
     last_prices: &HashMap<String, f64>,
 ) -> Result<Vec<WatchAlert>, String> {
-    let codes = {
+    let (codes, news) = {
         let mut conn = db.get_conn().map_err(|e| e.to_string())?;
-        watch_codes(&mut conn)?
+        let codes = normalized_unique_codes(watch_codes(&mut conn)?);
+        if codes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cutoff = chrono::Utc::now().timestamp() - NEWS_LOOKBACK_SECS;
+        let news = load_fresh_news(&mut conn, &codes, cutoff);
+        (codes, news)
     };
-    let codes = normalized_unique_codes(codes);
-    if codes.is_empty() {
-        return Ok(Vec::new());
-    }
 
-    // P3.1: 新闻催化。观察池的票如果 10 分钟内出现了新新闻/公告，
-    // 即使价格没动也要报——这正是「新闻驱动」和「纯价格异动」的区别。
-    // 已通知过的新闻用 news_dedup 记住，避免 30 秒一轮反复刷屏。
-    let news_hits = match load_fresh_news(db, &codes) {
+    // 新闻查询失败时仍运行价格和关联票规则。
+    let news_hits = match news {
         Ok(hits) => {
             log::info!(
                 "[观察池][P3.1] health=available rows={} watch_codes={}",
@@ -289,8 +289,8 @@ pub async fn scan(
         if reasons.is_empty() {
             continue;
         }
-        let limit_up = quote.change_percent + 0.05
-            >= crate::monitor::ticket_regime::limit_up_pct(&quote.code);
+        let limit_up =
+            quote.change_percent + 0.05 >= crate::monitor::ticket_regime::limit_up_pct(&quote.code);
         alerts.push(WatchAlert {
             code: quote.code,
             name: quote.name,
@@ -307,8 +307,12 @@ pub async fn scan(
     enrich_alerts(db, &mut alerts);
 
     if !notified_news.is_empty() {
-        if let Ok(mut conn) = db.get_conn() {
-            mark_news_notified(&mut conn, &notified_news);
+        if let Err(error) = db
+            .get_conn()
+            .map_err(|e| e.to_string())
+            .and_then(|mut conn| mark_news_notified(&mut conn, &notified_news))
+        {
+            log::warn!("[观察池] 新闻去重写入失败，可能重复提醒: {error}");
         }
     }
 
@@ -342,11 +346,7 @@ fn enrich_alerts(db: &DatabaseManager, alerts: &mut [WatchAlert]) {
     }
 }
 
-fn plan_state_for(
-    conn: &mut SqliteConnection,
-    code: &str,
-    price: f64,
-) -> (Option<String>, String) {
+fn plan_state_for(conn: &mut SqliteConnection, code: &str, price: f64) -> (Option<String>, String) {
     let Ok(Some(ticket)) = ticket_lifecycle::find_active_ticket(conn, code) else {
         return (None, "no_plan".to_string());
     };
@@ -425,7 +425,7 @@ struct PeerHit {
 ///
 /// 为什么是「同板块」而不是「关联公司」：`chain_relation_candidate` 存的
 /// 是产业环节（钢材/原料药），`object_code` 全部是 NULL，盯不了股价。
-/// 目前唯一带可交易代码的关联关系是「同板块」——`board_member` 有八百多条成分。
+/// 目前唯一带可交易代码的关联关系是「同板块」，取自 `board_member`。
 ///
 /// 每个板块只保留涨幅最高的一只，避免同一板块刷出十几条。
 async fn load_peer_alerts(
@@ -443,7 +443,7 @@ async fn load_peer_alerts(
     }
 
     let mut conn = db.get_conn().map_err(|e| e.to_string())?;
-    // board_member 只有千级行，全量取回在 Rust 侧过滤，避免动态 IN 绑定。
+    // 同时需要观察股所属板块及板块内其他成员。
     let members: Vec<MemberRow> =
         diesel::sql_query("SELECT board_code, board_name, instrument_code FROM board_member")
             .load(&mut conn)
@@ -519,10 +519,6 @@ async fn load_peer_alerts(
         }
     }
 
-    if candidates.is_empty() {
-        QuoteCoverage::default().log("watch_peer");
-        return Ok(HashMap::new());
-    }
     let candidates = normalized_unique_codes(candidates);
     if candidates.is_empty() {
         QuoteCoverage::default().log("watch_peer");
@@ -656,75 +652,49 @@ async fn load_peer_alerts(
         .collect())
 }
 
-/// 一条待报的新闻。
+#[derive(QueryableByName)]
 struct FreshNews {
+    #[diesel(sql_type = BigInt)]
     id: i64,
+    #[diesel(sql_type = Text)]
     code: String,
+    #[diesel(sql_type = Text)]
     title: String,
 }
 
-/// 最近 10 分钟、还没通知过的、属于观察池的新闻。
-///
-/// 先按时间窗口取一批（单次 bind，避免动态 IN 的类型问题），
-/// 再在 Rust 里按观察池过滤——观察池通常只有几只到几十只票，
-/// 这批上限 200 条足够，不会漏。
-fn load_fresh_news(db: &DatabaseManager, codes: &[String]) -> Result<Vec<FreshNews>, String> {
-    if codes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let cutoff = chrono::Utc::now().timestamp() - NEWS_LOOKBACK_SECS;
-    let mut conn = db.get_conn().map_err(|e| e.to_string())?;
-
-    #[derive(QueryableByName)]
-    struct Row {
-        #[diesel(sql_type = BigInt)]
-        id: i64,
-        #[diesel(sql_type = diesel::sql_types::Nullable<Text>)]
-        code: Option<String>,
-        #[diesel(sql_type = Text)]
-        title: String,
-    }
-
-    // code 为空的宏观新闻交给 NewsFlash 链路，不在这里报。
-    let rows: Vec<Row> = diesel::sql_query(
-        "SELECT n.id AS id, n.code AS code, n.title AS title
+/// 先限定观察池再取最新 200 条，避免突发的池外新闻占满名额。
+fn load_fresh_news(
+    conn: &mut SqliteConnection,
+    codes: &[String],
+    cutoff: i64,
+) -> Result<Vec<FreshNews>, String> {
+    diesel::sql_query(
+        "SELECT n.id, n.code, n.title
            FROM news_items n
-          WHERE n.code IS NOT NULL
-            AND n.fetched_at > ?
+          WHERE n.fetched_at > ?
+            AND n.code IN (SELECT value FROM json_each(?))
             AND NOT EXISTS (
                   SELECT 1 FROM news_dedup d WHERE d.key = 'watch_news:' || n.id
                 )
-          ORDER BY n.published_at DESC
+          ORDER BY n.published_at DESC, n.id DESC
           LIMIT 200",
     )
     .bind::<BigInt, _>(cutoff)
-    .load::<Row>(&mut conn)
-    .map_err(|error| format!("新闻查询失败: {error}"))?;
-
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| {
-            let code = row.code?;
-            if !codes.iter().any(|known| known == &code) {
-                return None;
-            }
-            Some(FreshNews {
-                id: row.id,
-                code,
-                title: row.title,
-            })
-        })
-        .collect())
+    .bind::<Text, _>(serde_json::to_string(codes).map_err(|e| e.to_string())?)
+    .load(conn)
+    .map_err(|error| format!("新闻查询失败: {error}"))
 }
 
 /// 记下已通知的新闻，避免下一轮重复。
-fn mark_news_notified(conn: &mut SqliteConnection, ids: &[i64]) {
-    for id in ids {
-        let key = format!("watch_news:{id}");
-        let _ = diesel::sql_query("INSERT OR IGNORE INTO news_dedup (key) VALUES (?)")
-            .bind::<Text, _>(key)
-            .execute(conn);
-    }
+fn mark_news_notified(conn: &mut SqliteConnection, ids: &[i64]) -> Result<usize, String> {
+    diesel::sql_query(
+        "INSERT INTO news_dedup (key)
+         SELECT 'watch_news:' || value FROM json_each(?) WHERE true
+         ON CONFLICT(key) DO NOTHING",
+    )
+    .bind::<Text, _>(serde_json::to_string(ids).map_err(|e| e.to_string())?)
+    .execute(conn)
+    .map_err(|error| error.to_string())
 }
 
 /// 定向监控内容感知去重判定（供 main 调用方）。
@@ -750,6 +720,39 @@ pub fn directional_suppress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_news_filters_before_the_limit_and_respects_cutoff_and_dedup() {
+        use diesel::connection::SimpleConnection;
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute(
+            "CREATE TABLE news_items(id INTEGER PRIMARY KEY, code TEXT, title TEXT, published_at, fetched_at);
+             CREATE TABLE news_dedup(key TEXT PRIMARY KEY);
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<201)
+             INSERT INTO news_items SELECT i,'outside','irrelevant',1000+i,101 FROM ids;
+             INSERT INTO news_items VALUES (202,'watch','older',3,101),(203,'watch','newer',3,101),
+                (204,'watch','expired',10,100),(205,'watch','sent',11,102),(206,NULL,'macro',12,101);
+             INSERT INTO news_dedup VALUES ('watch_news:205');",
+        ).unwrap();
+        let hits = load_fresh_news(&mut conn, &["watch".into(), "watch".into()], 100).unwrap();
+        assert_eq!(
+            hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+            [203, 202]
+        );
+        assert_eq!(hits[0].title, "newer");
+        assert_eq!(
+            mark_news_notified(&mut conn, &[202, 203, 203, 205]).unwrap(),
+            2
+        );
+        assert_eq!(mark_news_notified(&mut conn, &[202, 203]).unwrap(), 0);
+        assert!(load_fresh_news(&mut conn, &["watch".into()], 100)
+            .unwrap()
+            .is_empty());
+        let capped = load_fresh_news(&mut conn, &["outside".into()], 100).unwrap();
+        assert_eq!(capped.len(), 200);
+        assert_eq!(capped[0].id, 201);
+        assert!(load_fresh_news(&mut conn, &[], 100).unwrap().is_empty());
+    }
 
     #[test]
     fn directional_dedup_suppresses_identical_static_state() {
@@ -845,10 +848,22 @@ mod tests {
 
     #[test]
     fn classify_plan_state_covers_zone_and_abandon() {
-        assert_eq!(classify_plan_state(10.50, 10.25, 10.85, Some(9.21)).0, "in_zone");
-        assert_eq!(classify_plan_state(10.90, 10.25, 10.85, Some(9.21)).0, "above");
-        assert_eq!(classify_plan_state(10.10, 10.25, 10.85, Some(9.21)).0, "below");
-        assert_eq!(classify_plan_state(9.10, 10.25, 10.85, Some(9.21)).0, "abandon");
+        assert_eq!(
+            classify_plan_state(10.50, 10.25, 10.85, Some(9.21)).0,
+            "in_zone"
+        );
+        assert_eq!(
+            classify_plan_state(10.90, 10.25, 10.85, Some(9.21)).0,
+            "above"
+        );
+        assert_eq!(
+            classify_plan_state(10.10, 10.25, 10.85, Some(9.21)).0,
+            "below"
+        );
+        assert_eq!(
+            classify_plan_state(9.10, 10.25, 10.85, Some(9.21)).0,
+            "abandon"
+        );
         let (state, note) = classify_plan_state(10.50, 10.50, 10.50, Some(9.21));
         assert_eq!(state, "in_zone");
         assert_eq!(note, "参考价 10.50｜等于参考价");

@@ -198,6 +198,7 @@ pub(super) fn pool_peer_counts(
     }
     Ok(pool.into_iter().map(|(code, _)| code).zip(counts).collect())
 }
+
 /// 给定一只票，返回共享概念数 >= `min_shared` 的其他票，按共享数降序。
 pub fn peers_of(db: &DatabaseManager, code: &str, min_shared: usize) -> Result<Vec<Peer>, String> {
     let index = ConceptIndex::load(db)?;
@@ -249,6 +250,21 @@ mod tests {
         assert!(!counts.contains_key("bad"));
         assert!(!counts.contains_key("missing"));
         assert!(!counts.contains_key("outside"));
+    }
+
+    #[test]
+    fn common_tags_are_filtered_for_both_ranking_and_alerts() {
+        let index = ConceptIndex::from_rows(
+            ["A", "B"]
+                .map(|code| ConceptRow {
+                    code: code.into(),
+                    concepts: r#"["光伏","融资融券","风电","光伏","养老金"]"#.into(),
+                })
+                .into(),
+        );
+        let peers = index.peers_in("A", 2);
+        assert_eq!(peers[0].shared, ["光伏", "风电"]);
+        assert!(index.peers_in("A", 3).is_empty());
     }
 
     #[test]
