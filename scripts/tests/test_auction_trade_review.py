@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.auction_trade_review import review_trades
+from scripts.auction_trade_review import paired, review_trades, summary
 
 
 class TradeReview(unittest.TestCase):
@@ -78,7 +78,57 @@ class TradeReview(unittest.TestCase):
         self.assertEqual(report["groups"]["blocked"]["net_yuan"], 90)
         self.assertEqual(report["groups"]["top2"]["stress_net_yuan"], 85.8)
         self.assertEqual(report["groups"]["all"]["wins"], 1)
-        self.assertEqual(self.run_report(self.day)["groups"]["all"]["open"], 1)
+        waiting = self.run_report(self.day)["groups"]["all"]
+        self.assertEqual(waiting["open"], 1)
+        self.assertEqual(waiting["possible_win_pct"], [0, 100])
+
+    def test_one_day_concentration_and_pending_lots_stay_visible(self):
+        lots = [dict(day=day, net=net, turnover=5_000_000_000, remaining=remaining)
+                for day, net, remaining in [(self.day,-10_000_000,0), (self.day,-5_000_000,0),
+                                             (self.exit,12_000_000,0),(self.exit,-1_000_000_000,100)]]
+        g = summary(lots)
+        self.assertEqual(g["entry_days"], 2)
+        self.assertEqual(g["net_without_best_day_yuan"], -15)
+        self.assertEqual(g["net_without_worst_day_yuan"], 12)
+        self.assertEqual(g["possible_win_pct"], [25, 50])
+        self.assertIsNone(summary(lots[:2])["net_without_worst_day_yuan"])
+
+    def test_paired_returns_weight_days_not_trade_counts_or_budget(self):
+        def lot(day, cost, net, open_qty=0):
+            return dict(day=day, debit=cost, net=net, remaining=open_qty)
+        left = [lot(self.day, 200, 10), lot(self.exit, 100, -10), lot(self.exit, 200, -20)]
+        right = [lot(self.day, 100, 1), lot(self.exit, 200, 0)]
+        result = paired(left, right)
+        self.assertEqual(result["days"], 2)
+        self.assertEqual(result["mean_difference_pp"], -3.0)
+        self.assertEqual(result["without_best_day_pp"], -10.0)
+        right.append(lot(self.day, 100, 0, 100))
+        self.assertEqual(paired(left, right)["mean_difference_pp"], -10)
+        self.assertIsNone(paired(left, [])["mean_difference_pp"])
+
+    def test_stale_quote_or_late_frozen_list_cannot_join_B(self):
+        self.add(1)
+        self.db.execute("""UPDATE paper_ledger_event SET payload=json_set(payload,
+                        '$.Order.quote_observed_at','2026-12-11T01:30:50Z')""")
+        self.assertEqual(self.run_report()["excluded"], {"quote_unavailable": 1})
+        self.snap["frozen_at"] = "2026-12-11T01:30:00Z"
+        with self.assertRaises(ValueError):
+            self.run_report()
+
+    def test_unrelated_lot_in_same_sale_does_not_join_the_strategy(self):
+        self.add(1)
+        other = dict(self.lot, lot_id="other")
+        self.add(2, buy=False, quantity=200, price=11, changes=[
+            dict(before=other, after=None),dict(before=self.lot, after=None)])
+        g = self.run_report()["groups"]["top2_pass"]
+        self.assertEqual((g["bought"], g["net_yuan"]), (1, 92.5))
+
+    def test_repeated_plan_cannot_use_other_code_to_pass(self):
+        self.add(1, "Rejected", price=11)
+        self.db.execute("""UPDATE paper_ledger_event SET payload=json_set(payload,'$.Order.code','X')""")
+        self.add(2)
+        with self.assertRaises(ValueError):
+            self.run_report()
 
     def test_partial_sale_is_open_and_fees_can_turn_flat_into_loss(self):
         self.add(1)

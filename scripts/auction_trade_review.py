@@ -7,6 +7,7 @@ import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
+from statistics import mean
 
 if __package__:
     from .auction_selection_review import DATA, load_snapshot
@@ -43,8 +44,7 @@ def classify(db, root, snapshots, prefix, order, day):
         return "signal_mismatch", ()
     quote = clock(order["quote_observed_at"])
     placed = clock(order["occurred_at"])
-    frozen = clock(snap["frozen_at"])
-    if (quote.date() != day or frozen.date() != day or not dt.time(9, 25) <= frozen.time() < dt.time(9, 30)
+    if (quote.date() != day
             or not dt.time(9, 30) <= quote.time() < dt.time(11, 30)
             or not 0 <= (placed - quote).total_seconds() <= 5 or order["quote_price"] <= 0):
         return "quote_unavailable", ()
@@ -56,6 +56,8 @@ def classify(db, root, snapshots, prefix, order, day):
         groups.append("blocked")
     else:
         groups.append("B")
+        if row["rank"] <= 2:
+            groups.append("top2_pass")
     return None, groups
 
 
@@ -65,12 +67,38 @@ def summary(lots):
     # 额外双边 0.2% 假设。整数放大 500 倍判正，避免舍入改变胜负。
     stress = [lot["net"] * 500 - lot["turnover"] for lot in closed]
     wins = sum(x > 0 for x in net)
-    return dict(bought=len(lots), open=len(lots)-len(net),
+    by_day = Counter()
+    for lot in closed:
+        by_day[lot["day"]] += lot["net"]
+    pending = len(lots) - len(net)
+    # 固定已买批次，分别假设余下全部未胜或全部获胜。不是未来概率区间。
+    bounds = [round(100*n/len(lots), 2) for n in (wins, wins + pending)] if lots else None
+    return dict(bought=len(lots), open=pending, entry_days=len({lot["day"] for lot in lots}),
+                possible_win_pct=bounds,
+                net_without_best_day_yuan=(sum(net)-max(by_day.values()))/MICRO if len(by_day)>1 else None,
+                net_without_worst_day_yuan=(sum(net)-min(by_day.values()))/MICRO if len(by_day)>1 else None,
                 open_shares=sum(lot["remaining"] for lot in lots), closed=len(net), wins=wins,
                 flat=net.count(0), net_win_pct=round(100*wins/len(net), 2) if net else None,
                 net_yuan=sum(net)/MICRO if net else None,
                 stress_net_yuan=sum(stress)/(500*MICRO) if net else None,
                 stress_win_pct=round(100*sum(x > 0 for x in stress)/len(net), 2) if net else None)
+
+
+def paired(left, right):
+    """仅比较当日两边均有成交且全部平仓的批次，先逐笔扣费收益率，再按日等权。"""
+    days = defaultdict(lambda: [[], []])
+    for side, lots in enumerate((left, right)):
+        for lot in lots:
+            days[lot["day"]][side].append(lot)
+    differences = []
+    for a, b in days.values():
+        if not a or not b or any(lot["remaining"] for lot in a + b):
+            continue
+        x, y = (mean(100 * lot["net"] / lot["debit"] for lot in side) for side in (a, b))
+        differences.append(x - y)
+    return dict(days=len(differences),
+                mean_difference_pp=round(mean(differences), 4) if differences else None,
+                without_best_day_pp=round(mean(sorted(differences)[:-1]), 4) if len(differences)>1 else None)
 
 
 def review_trades(db, root, start, end, through, account=None):
@@ -101,7 +129,9 @@ def review_trades(db, root, start, end, through, account=None):
                 continue
             attempts[o["status"]] += 1
             if plan not in first:
-                first[plan] = classify(db, root, snapshots, prefix, o, day)
+                first[plan] = (o["code"], day, classify(db, root, snapshots, prefix, o, day))
+            elif first[plan][:2] != (o["code"], day):
+                raise ValueError(f"模拟事件 {seq} 重试时证券或交易日改变")
         elif o["direction"] != "sell" or o["status"] != "Filled":
             continue
         if plan != o["plan_id"] or bool(terminal) != (o["status"] != "Rejected"):
@@ -126,11 +156,11 @@ def review_trades(db, root, start, end, through, account=None):
                     or lot["basis_price"] != price or lot["code"] != o["code"]
                     or lot["quantity"] != qty or lot["acquired_on"] != str(day)):
                 raise ValueError(f"模拟事件 {seq} 买入批次不一致")
-            reason, groups = first[plan]
+            reason, groups = first[plan][2]
             if reason:
                 excluded[reason] += 1
             lots[key] = dict(seq=seq, groups=groups, remaining=qty, state=lot, day=day,
-                             net=o["cash_delta"], turnover=qty*price)
+                             net=o["cash_delta"], debit=-o["cash_delta"], turnover=qty*price)
             continue
         # 按实际批次变化分配卖费。累计分摊让微元尾差留在最后一段。
         sold = basis = allocated = 0
@@ -158,7 +188,7 @@ def review_trades(db, root, start, end, through, account=None):
                 entry["exit"] = reason.split("（")[0].split("(")[0]
         if sold != qty or o["realized_delta"] != o["cash_delta"] - basis:
             raise ValueError(f"模拟事件 {seq} 已实现损益不一致")
-    groups = {k: [] for k in ("all", "A", "B", "blocked", "history_missing", "top2", "rest")}
+    groups = {k: [] for k in ("all", "A", "B", "blocked", "history_missing", "top2", "rest", "top2_pass")}
     exits = defaultdict(list)
     for lot in lots.values():
         groups["all"].append(lot)
@@ -169,6 +199,8 @@ def review_trades(db, root, start, end, through, account=None):
     return dict(start=str(start), end=str(end), through=str(through),
                 metric="模拟买入批次，全部卖出后按实际现金净额判胜。A/B 为原成交子集。",
                 attempts=dict(attempts), plans=len(first), excluded=dict(excluded),
+                paired_top2_vs_rest=paired(groups["top2"], groups["rest"]),
+                paired_pass_vs_blocked=paired(groups["B"], groups["blocked"]),
                 groups={k: summary(values) for k, values in groups.items()},
                 exits={k: summary(values) for k, values in exits.items()})
 

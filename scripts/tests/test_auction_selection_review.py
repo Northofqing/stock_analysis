@@ -111,9 +111,16 @@ class SelectionReview(unittest.TestCase):
             dict(batch_id="one", requested=["A", "B"], verified_empty=False),
             dict(batch_id="two", requested=["C"], verified_empty=False),
         ])
+        self.snap.update(received_at="2026-12-11T01:26:01Z", frozen_at="2026-12-11T01:26:02Z")
+        for part in self.snap["parts"]:
+            part["received_at"] = self.snap["received_at"]
         for row, batch in zip(self.snap["rows"], ("one", "one", "two")):
             row["batch_id"] = batch
         self.assertEqual(self.run_review(self.day)["D+1"]["qualified"]["pending"], 3)
+        self.snap["parts"][0]["received_at"] = "2026-12-10T01:26:01Z"
+        with self.assertRaises(ValueError):
+            self.run_review(self.day)
+        self.snap["parts"][0]["received_at"] = self.snap["received_at"]
         self.snap["rows"][2]["batch_id"] = "one"
         with self.assertRaises(ValueError):
             self.run_review(self.day)

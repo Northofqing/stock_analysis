@@ -8946,7 +8946,7 @@ pub async fn load_auction_volume_tick_from_auction_observations(
         .map_err(|error| format!("op 61 请求构造失败: {error}"))?;
 
     let gateway = CurrentAuctionObservationsGateway::new();
-    let batch = crate::auction_selection::fetch_round(&request, |part| async move {
+    let batch = crate::auction_selection::fetch_round(trading_date, &request, |part| async move {
         let data = gateway
             .fetch(&part)
             .await
@@ -8959,6 +8959,7 @@ pub async fn load_auction_volume_tick_from_auction_observations(
     // auction_pct→高开幅度、auction_price→竞价价、auction_volume_ratio→竞价量比。
     let limit_stocks: Vec<stock_analysis::market_data::TopStock> = batch
         .records()
+        .filter(|obs| obs.data_status != "suspended")
         .map(|obs| stock_analysis::market_data::TopStock {
             code: obs.instrument.code().to_string(),
             name: obs.name.clone().unwrap_or_default(),

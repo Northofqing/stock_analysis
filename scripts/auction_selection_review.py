@@ -10,9 +10,9 @@ from pathlib import Path
 from statistics import mean
 
 if __package__:
-    from .reliability_common import Calendar, SHANGHAI, date, read_path
+    from .reliability_common import Calendar, SHANGHAI, clock, date, read_path
 else:
-    from reliability_common import Calendar, SHANGHAI, date, read_path
+    from reliability_common import Calendar, SHANGHAI, clock, date, read_path
 
 CALENDAR = Calendar(Path(__file__).resolve().parents[1] / "config/a_share_market_holidays.csv")
 DATA = Path.home() / ".local/share/stock-analysis-runtime/data"
@@ -34,6 +34,13 @@ def load_snapshot(path, day):
     if snap["version"] == 2:
         parts = snap["parts"]
         batches = {code: p["batch_id"] for p in parts for code in p["requested"]}
+        start = dt.datetime.combine(day, dt.time(9, 25), SHANGHAI)
+        end = start + dt.timedelta(minutes=5)
+        arrivals = [clock(p["received_at"]) for p in parts]
+        frozen = clock(snap["frozen_at"])
+        if (not arrivals or arrivals != sorted(arrivals) or clock(snap["received_at"]) != arrivals[-1]
+                or not start <= arrivals[0] <= arrivals[-1] <= frozen < end):
+            raise ValueError(f"{day} 分片收齐或冻结时间异常")
         if (not snap["round_id"]
                 or [code for p in parts for code in p["requested"]] != snap["requested"]
                 or any(not p["batch_id"] or not 1 <= len(p["requested"]) <= 50

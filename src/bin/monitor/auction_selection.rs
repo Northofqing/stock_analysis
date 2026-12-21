@@ -45,6 +45,7 @@ fn final_record(obs: &CurrentAuctionObservation) -> bool {
 
 /// 全量请求已验证证券唯一，网关按片校验响应覆盖。每次调用只用本轮的原生批次。
 pub(super) async fn fetch_round<F, Fut>(
+    day: NaiveDate,
     request: &CurrentAuctionRequest,
     mut fetch: F,
 ) -> Result<Round, String>
@@ -64,17 +65,9 @@ where
         let (batch, received) = fetch(part)
             .await
             .map_err(|e| format!("op 61 片 {}: {e}", index + 1))?;
-        if request.instruments().len() > size {
-            let start = received
-                .date_naive()
-                .and_hms_opt(1, 25, 0)
-                .unwrap()
-                .and_utc();
-            let end = received
-                .date_naive()
-                .and_hms_opt(1, 30, 0)
-                .unwrap()
-                .and_utc();
+        if request.stage() == AuctionStage::Final {
+            let start = day.and_hms_opt(1, 25, 0).unwrap().and_utc();
+            let end = day.and_hms_opt(1, 30, 0).unwrap().and_utc();
             let parse = |s: &str| EvidenceTimestamp::parse_instant(s).map_err(|e| e.to_string());
             let earliest = parse(&start.to_rfc3339())?;
             let observed = parse(&batch.evidence().observed_at)?;
@@ -90,6 +83,17 @@ where
                 {
                     return Err(format!("op 61 片 {} 终态未齐", index + 1));
                 }
+            }
+            // 上游曾在 09:25:28 才补齐量比。初段缺值等下一轮，不能用高开榜锁死全天。
+            // 40 秒后仍缺值则按原合同展示，选股仍剔除，保留停牌和缺值证据。
+            if received < start + chrono::Duration::seconds(40)
+                && (batch.is_verified_empty()
+                    || batch.records().iter().any(|obs| {
+                        obs.data_status != "suspended"
+                            && !obs.auction_volume_ratio.is_some_and(|r| r > 0.0)
+                    }))
+            {
+                return Err(format!("op 61 片 {} 量比未就绪，等待下轮", index + 1));
             }
         }
         parts.push((batch, received));
@@ -135,18 +139,11 @@ fn select<'a>(
     }
     let parse = |value: &str| EvidenceTimestamp::parse_instant(value).map_err(|e| e.to_string());
     let earliest = parse(&start.to_rfc3339())?;
-    for (part, arrived) in &batch.parts {
-        let batch_time = parse(&part.evidence().observed_at)?;
-        if batch_time < earliest
-            || batch_time > parse(&arrived.to_rfc3339())?
-            || *arrived > received
-        {
-            return Err("竞价批次观测时间不在本次窗口".into());
-        }
-    }
     let mut rows = Vec::new();
     for obs in batch.records() {
-        let reason = if !final_record(obs) {
+        let reason = if obs.data_status == "suspended" {
+            "suspended"
+        } else if !final_record(obs) {
             "not_final"
         } else if parse(obs.evidence.observed_at())? < earliest {
             "stale_observation"
@@ -469,7 +466,7 @@ mod tests {
             let request = pool(n);
             let now = WHEN.parse().unwrap();
             let mut sizes = Vec::new();
-            let round = fetch_round(&request, |req| {
+            let round = fetch_round(day(), &request, |req| {
                 sizes.push(req.instruments().len());
                 let id = format!("chunk-{}", sizes.len());
                 let rows = req
@@ -513,10 +510,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_final_waits_for_volume_then_keeps_missing_data_explicit() {
+        for (at, status, ratio, accepted) in [
+            ("2026-12-21T01:25:02Z", "final", None, false),
+            ("2026-12-21T01:25:39Z", "final", Some(0.0), false),
+            ("2026-12-21T01:25:39Z", "final", Some(9.0), true),
+            ("2026-12-21T01:25:40Z", "final", None, true),
+            ("2026-12-21T01:26:00Z", "live", Some(12.0), false),
+            ("2026-12-21T01:30:00Z", "final", Some(9.0), false),
+        ] {
+            let result = fetch_round(day(), &pool(1), |_| async move {
+                let mut row = obs("600000", ratio);
+                row.data_status = status.to_owned();
+                row.evidence =
+                    SourceEvidence::new(ProviderId::Tonghuashun, at, "TEST_CODE_batch").unwrap();
+                let mut chunk = raw_batch(vec![row]);
+                if let GatewayBatch::Available { evidence, .. } = &mut chunk {
+                    evidence.observed_at = at.to_owned();
+                }
+                Ok((chunk, at.parse().unwrap()))
+            })
+            .await;
+            assert_eq!(result.is_ok(), accepted, "{at}");
+        }
+    }
+
+    #[tokio::test]
     async fn incomplete_final_round_never_returns_a_partial_ranking() {
         for mode in ["failed", "empty", "unready", "stale"] {
             let mut count = 0;
-            let result = fetch_round(&pool(145), |req| {
+            let result = fetch_round(day(), &pool(145), |req| {
                 count += 1;
                 let step = count;
                 async move {
