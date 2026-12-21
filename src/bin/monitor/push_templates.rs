@@ -8966,6 +8966,8 @@ pub async fn load_auction_volume_tick_from_auction_observations(
         notified,
         stage == stock_analysis::data_gateway::current_auction_observations::AuctionStage::Final,
     );
+    // 独立观察完整批次，不使用推送的 Top10 或高开兜底作为选股依据。
+    crate::auction_selection::observe(trading_date, request, batch);
     Ok(AuctionVolumeTickData {
         limit_stocks,
         snapshot,

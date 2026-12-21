@@ -577,6 +577,7 @@ fn audit_full_market_rankings_unavailable(owner: &str) {
 }
 
 mod auction_input_alerts;
+mod auction_selection;
 mod intraday_market;
 mod retained_market_observation;
 
@@ -12410,16 +12411,17 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                 // —— final 批次已实测稳定可得（probe: ADMITTED/records=1）。
                 // 按 business date 去重：live 已成功推送则不补，避免重复。
                 if session == MarketSession::Closed {
-                    let fallback_date = chrono::Local::now().date_naive();
-                    let now_time = chrono::Local::now().time();
-                    if calendar::is_trading_day(fallback_date)
-                        && now_time >= chrono::NaiveTime::from_hms_opt(9, 25, 0).unwrap()
-                        && now_time < chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap()
-                        && auction_vol_pushed_date != Some(fallback_date)
-                    {
-                        let fallback_hhmm = chrono::Local::now().format("%H:%M:%S").to_string();
+                    let now = chrono::Local::now().naive_local();
+                    let fallback_date = now.date();
+                    if let Some(action) = auction_selection::final_action(
+                        now,
+                        auction_vol_pushed_date,
+                        &auction_selection::snapshot_path(fallback_date),
+                    ) {
+                        let observe_only = action == auction_selection::FinalAction::ObserveOnly;
+                        let fallback_hhmm = now.format("%H:%M:%S").to_string();
                         log::info!(
-                            "[竞价][P-02] 9:25-9:30 兜底: live 未成功推送, 改用 op 61 stage=Final 补推 date={fallback_date}"
+                            "[竞价][P-02] 9:25-9:30 终态 date={fallback_date} observe_only={observe_only}"
                         );
                         match push_templates::load_auction_volume_tick_from_auction_observations(
                             &fallback_hhmm,
@@ -12429,6 +12431,8 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                         )
                         .await
                         {
+                            // Live 已经投递时，终态只用于选股观察，不触发消息或入池。
+                            Ok(_) if observe_only => {}
                             Ok(tick) => match tick.snapshot.as_ref() {
                                 Ok(snapshot) => {
                                     let banner =
