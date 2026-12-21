@@ -19,7 +19,7 @@
 //!   （"融资融券""MSCI成份""陆股通重"这类标签几乎人人都有）
 //! - 名称查不到就留 None，显示时只有代码，不编造
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use diesel::prelude::*;
 use diesel::sql_types::Text;
@@ -105,18 +105,25 @@ impl ConceptIndex {
         let rows: Vec<ConceptRow> = diesel::sql_query("SELECT code, concepts FROM stock_concepts")
             .load(&mut conn)
             .map_err(|e| e.to_string())?;
-        let mut parsed: Vec<(String, HashSet<String>)> = Vec::new();
+        Ok(Self::from_rows(rows))
+    }
+
+    fn from_rows(rows: Vec<ConceptRow>) -> Self {
+        let mut parsed = Vec::with_capacity(rows.len());
         let mut malformed = 0usize;
         for row in rows {
             match serde_json::from_str::<Vec<String>>(&row.concepts) {
-                Ok(list) => parsed.push((row.code, list.into_iter().collect())),
+                Ok(list) => parsed.push((
+                    row.code,
+                    list.into_iter().filter(|tag| !is_generic(tag)).collect(),
+                )),
                 Err(_) => malformed += 1,
             }
         }
         if malformed > 0 {
             log::warn!("[概念共现] {malformed} 行 concepts 不是合法 JSON 数组，已跳过");
         }
-        Ok(Self { parsed, malformed })
+        Self { parsed, malformed }
     }
 
     pub fn malformed(&self) -> usize {
@@ -133,11 +140,7 @@ impl ConceptIndex {
             .iter()
             .filter(|(candidate, _)| candidate != code)
             .filter_map(|(candidate, set)| {
-                let mut shared: Vec<String> = target
-                    .intersection(set)
-                    .filter(|tag| !is_generic(tag))
-                    .cloned()
-                    .collect();
+                let mut shared: Vec<String> = target.intersection(set).cloned().collect();
                 if shared.len() < min_shared {
                     return None;
                 }
@@ -159,11 +162,7 @@ impl ConceptIndex {
     }
 
     /// 一批票的同概念票：`subject -> peers`。全表只装载一次。
-    pub fn peers_many(
-        &self,
-        codes: &[String],
-        min_shared: usize,
-    ) -> std::collections::HashMap<String, Vec<Peer>> {
+    pub fn peers_many(&self, codes: &[String], min_shared: usize) -> HashMap<String, Vec<Peer>> {
         codes
             .iter()
             .map(|code| (code.clone(), self.peers_in(code, min_shared)))
@@ -172,6 +171,33 @@ impl ConceptIndex {
     }
 }
 
+/// 排序只需要池内关联数量。一次读取同一批代码，避免逐票加载全表和查询名称。
+/// 有效空数组记作 0，缺失或无法解析的代码不进结果，保留缺失维度语义。
+pub(super) fn pool_peer_counts(
+    conn: &mut SqliteConnection,
+    codes: &[String],
+) -> Result<HashMap<String, usize>, String> {
+    let rows = diesel::sql_query(
+        "SELECT code, concepts FROM stock_concepts WHERE code IN (SELECT value FROM json_each(?))",
+    )
+    .bind::<Text, _>(serde_json::to_string(codes).map_err(|e| e.to_string())?)
+    .load::<ConceptRow>(conn)
+    .map_err(|e| e.to_string())?;
+    let pool = ConceptIndex::from_rows(rows).parsed;
+    let mut counts = vec![0; pool.len()];
+    for (i, (_, tags)) in pool.iter().enumerate() {
+        if tags.len() < DEFAULT_MIN_SHARED {
+            continue;
+        }
+        for (j, (_, other)) in pool.iter().enumerate().skip(i + 1) {
+            if tags.intersection(other).take(DEFAULT_MIN_SHARED).count() == DEFAULT_MIN_SHARED {
+                counts[i] += 1;
+                counts[j] += 1;
+            }
+        }
+    }
+    Ok(pool.into_iter().map(|(code, _)| code).zip(counts).collect())
+}
 /// 给定一只票，返回共享概念数 >= `min_shared` 的其他票，按共享数降序。
 pub fn peers_of(db: &DatabaseManager, code: &str, min_shared: usize) -> Result<Vec<Peer>, String> {
     let index = ConceptIndex::load(db)?;
@@ -198,6 +224,31 @@ mod tests {
 
     fn set(items: &[&str]) -> HashSet<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn pool_counts_match_peer_membership_without_names_and_preserve_missing_scores() {
+        use diesel::connection::SimpleConnection;
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute(
+            r#"CREATE TABLE stock_concepts(code TEXT PRIMARY KEY, concepts TEXT NOT NULL);
+               INSERT INTO stock_concepts VALUES
+                 ('A','["光伏","风电","风电","融资融券"]'),
+                 ('B','["风电","光伏","储能"]'),
+                 ('C','["光伏","融资融券"]'),
+                 ('D','[]'), ('bad','{'), ('outside','["光伏","风电"]');"#,
+        )
+        .unwrap();
+        let codes = ["A", "B", "B", "C", "D", "bad", "missing"].map(String::from);
+        let counts = pool_peer_counts(&mut conn, &codes).unwrap();
+        assert_eq!(counts.len(), 4);
+        assert_eq!(counts["A"], 1);
+        assert_eq!(counts["B"], 1);
+        assert_eq!(counts["C"], 0);
+        assert_eq!(counts["D"], 0);
+        assert!(!counts.contains_key("bad"));
+        assert!(!counts.contains_key("missing"));
+        assert!(!counts.contains_key("outside"));
     }
 
     #[test]

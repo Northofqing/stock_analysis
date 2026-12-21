@@ -11,7 +11,7 @@
 //! 2. **板块强度** `board_ranking_daily` 当日前 30 板块里该票所属概念的涨幅
 //! 3. **可买价质量** `buy_zone`：给买点 / 贴支撑 / 超买
 //! 4. **仓位建议** `position_sizing`：建议仓位越高越优先
-//! 5. **概念共振** 与池内其他票的共享概念数（板块联动强度）
+//! 5. **概念共振** 与本票共享至少两个业务概念的池内股票数
 //!
 //! 每项归一到 0-100，权重之和为 1。
 //!
@@ -48,7 +48,7 @@ const NEWS_HITS_FULL: f64 = 5.0;
 const NEWS_LOOKBACK_TRADING_DAYS: usize = 10;
 /// 板块强度满分对应的涨幅（%）
 const BOARD_PCT_FULL: f64 = 8.0;
-/// 概念共振满分对应的共享概念数
+/// 概念共振满分对应的池内关联票数
 const RESONANCE_FULL: f64 = 5.0;
 
 #[derive(Debug, Clone)]
@@ -208,6 +208,11 @@ pub fn rank_watch_pool(db: &DatabaseManager, as_of: &str) -> Result<Vec<Priority
         return Ok(Vec::new());
     }
 
+    let peer_counts =
+        super::concept_peers::pool_peer_counts(&mut conn, &codes).unwrap_or_else(|error| {
+            log::warn!("[优先级] 概念共振不可用，本轮按其余维度排序: {error}");
+            Default::default()
+        });
     let mut rows: Vec<PriorityRow> = Vec::with_capacity(codes.len());
     for code in &codes {
         let mut reasons: Vec<String> = Vec::new();
@@ -265,20 +270,9 @@ pub fn rank_watch_pool(db: &DatabaseManager, as_of: &str) -> Result<Vec<Priority
             reasons.push(reason);
         }
 
-        // 概念共振：与池内其他票的共享概念数
-        let resonance = crate::monitor::concept_peers::peers_of(
-            db,
-            code,
-            crate::monitor::concept_peers::DEFAULT_MIN_SHARED,
-        )
-        .ok()
-        .map(|peers| {
-            let in_pool = peers
-                .iter()
-                .filter(|peer| codes.iter().any(|other| other == &peer.code))
-                .count();
-            (in_pool as f64 / RESONANCE_FULL).min(1.0) * 100.0
-        });
+        let resonance = peer_counts
+            .get(code)
+            .map(|&count| (count as f64 / RESONANCE_FULL).min(1.0) * 100.0);
 
         let name = crate::monitor::buy_zone::resolve_name(&mut conn, code);
 

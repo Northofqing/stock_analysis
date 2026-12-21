@@ -60,9 +60,9 @@ fn archive_email(subject: &str, markdown: &str, html: &str, image_path: Option<&
 }
 
 fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    let mut out = String::with_capacity(s.len());
+    super::email_html::text(&mut out, s);
+    out
 }
 
 impl NotificationService {

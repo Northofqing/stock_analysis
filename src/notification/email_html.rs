@@ -1,7 +1,7 @@
 //! 日报使用的 Markdown 子集。正文只写入文本节点，标签和样式由模板提供。
 use std::fmt::Write;
 
-fn text(out: &mut String, value: &str) {
+pub(super) fn text(out: &mut String, value: &str) {
     let mut start = 0;
     for (i, byte) in value.bytes().enumerate() {
         let escaped = match byte {
@@ -40,14 +40,23 @@ fn cells(line: &str) -> impl Iterator<Item = &str> {
 }
 
 fn cell(out: &mut String, value: &str) {
-    let color = if ["合理", "正常", "低估"].iter().any(|v| value.contains(v)) {
-        Some(("#12603b", "#27ae60"))
-    } else if ["偏高", "较高", "亏损"].iter().any(|v| value.contains(v)) {
-        Some(("#9f2920", "#e74c3c"))
-    } else if ["适中", "中性"].iter().any(|v| value.contains(v)) {
-        Some(("#814800", "#d68b20"))
-    } else {
-        None
+    // 只给完整评估标签着色，防止“不合理”或混合描述被正向子串标绿。
+    let label = value.trim_matches('*').trim();
+    let color = match label {
+        "合理" | "正常" | "低估" | "可能低估" | "波动正常" | "✅ 合理" | "✅ 可能低估" => {
+            Some(("#12603b", "#27ae60"))
+        }
+        "适中" | "中性" | "风险适中" | "⚠️ 适中" => Some(("#814800", "#d68b20")),
+        _ if label.split(['，', ',', '、', '；', '但']).any(|part| {
+            matches!(
+                part.trim(),
+                "不合理" | "不正常" | "偏高" | "较高" | "亏损" | "🔴 亏损" | "🔴 偏高"
+            )
+        }) =>
+        {
+            Some(("#9f2920", "#e74c3c"))
+        }
+        _ => None,
     };
     if let Some((ink, accent)) = color {
         write!(
@@ -81,6 +90,13 @@ th,td{border-bottom:1px solid #dce5eb}
 th{white-space:nowrap}
 td{min-width:3em}
 tr:nth-child(even){background:#f2f7fa}
+@media(max-width:640px){
+td{min-width:4.5em}
+th:first-child,td:first-child{position:sticky;left:0;z-index:1;box-shadow:1px 0 #dce5eb;max-width:35vw;white-space:normal}
+th:first-child{background:#185268}
+td:first-child{background:#fff;font-weight:600}
+tr:nth-child(even) td:first-child{background:#f2f7fa}
+}
 [role=region]:focus-visible{outline:2px solid #11746d;outline-offset:2px}
 ul{padding-left:1.4em}
 </style></head>
@@ -170,6 +186,28 @@ ul{padding-left:1.4em}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_and_mixed_assessments_cannot_inherit_a_positive_color() {
+        for label in ["不合理", "不正常", "亏损，估值合理", "偏高但合理"] {
+            let mut html = String::new();
+            cell(&mut html, label);
+            assert!(html.contains("#9f2920"), "{label}: {html}");
+        }
+        for label in ["未见亏损", "价格不低估", "非正常", "合理性待核查"] {
+            let mut html = String::new();
+            cell(&mut html, label);
+            assert_eq!(html, format!("<td>{label}</td>"));
+        }
+        for label in ["✅ 合理", "✅ 可能低估", "波动正常"] {
+            let mut html = String::new();
+            cell(&mut html, label);
+            assert!(html.contains("#12603b"), "{label}: {html}");
+        }
+        let mut bold = String::new();
+        cell(&mut bold, "**正常**");
+        assert!(bold.contains("#12603b") && bold.contains("<strong>正常</strong>"));
+    }
 
     #[test]
     fn daily_markdown_keeps_headings_quotes_lists_and_colored_tables() {
