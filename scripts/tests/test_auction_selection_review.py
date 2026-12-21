@@ -105,6 +105,22 @@ class SelectionReview(unittest.TestCase):
         self.assertEqual(report["verified_empty_days"], ["2026-12-11"])
         self.assertIsNone(report["D+1"]["qualified"]["mean_pct"])
 
+    def test_native_batches_must_cover_exactly_one_round(self):
+        self.snap.pop("batch_id")
+        self.snap.update(version=2, round_id="round", parts=[
+            dict(batch_id="one", requested=["A", "B"], verified_empty=False),
+            dict(batch_id="two", requested=["C"], verified_empty=False),
+        ])
+        for row, batch in zip(self.snap["rows"], ("one", "one", "two")):
+            row["batch_id"] = batch
+        self.assertEqual(self.run_review(self.day)["D+1"]["qualified"]["pending"], 3)
+        self.snap["rows"][2]["batch_id"] = "one"
+        with self.assertRaises(ValueError):
+            self.run_review(self.day)
+        self.snap["parts"].pop()
+        with self.assertRaises(ValueError):
+            self.run_review(self.day)
+
     def test_wrong_day_or_inconsistent_selection_rejected(self):
         self.snap["date"] = "2026-12-10"
         with self.assertRaises(ValueError):

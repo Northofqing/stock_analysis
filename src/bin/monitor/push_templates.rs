@@ -8921,8 +8921,10 @@ pub async fn load_auction_volume_tick_from_auction_observations(
     }
 
     // op 61 需给定票列表：昨日涨停票（仅沪深 A 股, 6→沪 0/3→深）。
+    let mut seen = std::collections::HashSet::new();
     let instruments: Vec<InstrumentId> = prev_stocks
         .iter()
+        .filter(|stock| seen.insert(stock.code.as_str()))
         .filter_map(|stock| {
             let exchange = match stock.code.as_bytes().first() {
                 Some(b'6') => Exchange::Shanghai,
@@ -8940,16 +8942,20 @@ pub async fn load_auction_volume_tick_from_auction_observations(
     let request = CurrentAuctionRequest::new(instruments, stage)
         .map_err(|error| format!("op 61 请求构造失败: {error}"))?;
 
-    let batch = CurrentAuctionObservationsGateway::new()
-        .fetch(&request)
-        .await
-        .map_err(|error| format!("op 61 竞价观测获取失败: {error}"))?;
+    let gateway = CurrentAuctionObservationsGateway::new();
+    let batch = crate::auction_selection::fetch_round(&request, |part| async move {
+        let data = gateway
+            .fetch(&part)
+            .await
+            .map_err(|error| format!("op 61 竞价观测获取失败: {error}"))?;
+        Ok((data, chrono::Utc::now()))
+    })
+    .await?;
 
     // op 61 → TopStock 字段映射（P-02 快照消费 code/name/change_pct/price/volume_ratio）：
     // auction_pct→高开幅度、auction_price→竞价价、auction_volume_ratio→竞价量比。
     let limit_stocks: Vec<stock_analysis::market_data::TopStock> = batch
         .records()
-        .iter()
         .map(|obs| stock_analysis::market_data::TopStock {
             code: obs.instrument.code().to_string(),
             name: obs.name.clone().unwrap_or_default(),

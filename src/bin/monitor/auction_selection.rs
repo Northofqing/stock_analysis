@@ -19,9 +19,89 @@ use stock_analysis::{
     risk::env_guard::{current_env, TradingEnv},
 };
 
+// 与观察池 op 61 的已验证请求规模相同。Live 仍保留原单次请求。
+const FINAL_CHUNK: usize = 50;
+type Part = (GatewayBatch<CurrentAuctionObservation>, DateTime<Utc>);
+
+pub(super) struct Round {
+    parts: Vec<Part>,
+}
+
+impl Round {
+    pub(super) fn records(&self) -> impl Iterator<Item = &CurrentAuctionObservation> {
+        self.parts.iter().flat_map(|(batch, _)| batch.records())
+    }
+}
+
+fn final_record(obs: &CurrentAuctionObservation) -> bool {
+    obs.requested_stage == AuctionStage::Final
+        && obs.data_status == "final"
+        && matches!(obs.auction_phase.as_str(), "matched" | "closed")
+}
+
+/// 全量请求已验证证券唯一，网关按片校验响应覆盖。每次调用只用本轮的原生批次。
+pub(super) async fn fetch_round<F, Fut>(
+    request: &CurrentAuctionRequest,
+    mut fetch: F,
+) -> Result<Round, String>
+where
+    F: FnMut(CurrentAuctionRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<Part, String>>,
+{
+    let size = if request.stage() == AuctionStage::Final {
+        FINAL_CHUNK
+    } else {
+        request.instruments().len()
+    };
+    let mut parts = Vec::new();
+    for (index, chunk) in request.instruments().chunks(size).enumerate() {
+        let part = CurrentAuctionRequest::new(chunk.to_vec(), request.stage())
+            .map_err(|e| e.to_string())?;
+        let (batch, received) = fetch(part)
+            .await
+            .map_err(|e| format!("op 61 片 {}: {e}", index + 1))?;
+        if request.instruments().len() > size {
+            let start = received
+                .date_naive()
+                .and_hms_opt(1, 25, 0)
+                .unwrap()
+                .and_utc();
+            let end = received
+                .date_naive()
+                .and_hms_opt(1, 30, 0)
+                .unwrap()
+                .and_utc();
+            let parse = |s: &str| EvidenceTimestamp::parse_instant(s).map_err(|e| e.to_string());
+            let earliest = parse(&start.to_rfc3339())?;
+            let observed = parse(&batch.evidence().observed_at)?;
+            if !(start..end).contains(&received)
+                || observed < earliest
+                || observed > parse(&received.to_rfc3339())?
+            {
+                return Err(format!("op 61 片 {} 超出终态窗口", index + 1));
+            }
+            for obs in batch.records() {
+                if (!final_record(obs) && obs.data_status != "suspended")
+                    || parse(obs.evidence.observed_at())? < earliest
+                {
+                    return Err(format!("op 61 片 {} 终态未齐", index + 1));
+                }
+            }
+        }
+        parts.push((batch, received));
+    }
+    if parts.iter().any(|(b, _)| b.is_verified_empty())
+        && parts.iter().any(|(b, _)| !b.is_verified_empty())
+    {
+        return Err("op 61 终态部分分片为空，整轮不发布".into());
+    }
+    Ok(Round { parts })
+}
+
 #[derive(serde::Serialize)]
 struct Candidate<'a> {
     code: &'a str,
+    batch_id: &'a str,
     name: Option<&'a str>,
     observed_at: &'a str,
     phase: &'a str,
@@ -40,7 +120,7 @@ struct Candidate<'a> {
 fn select<'a>(
     day: NaiveDate,
     received: DateTime<Utc>,
-    batch: &'a GatewayBatch<CurrentAuctionObservation>,
+    batch: &'a Round,
     conn: Option<&mut SqliteConnection>,
 ) -> Result<Vec<Candidate<'a>>, String> {
     // 北京时间 09:25 至 09:30 前。op61 不提供源时刻，观测时刻不可冒充源时刻。
@@ -51,16 +131,18 @@ fn select<'a>(
     }
     let parse = |value: &str| EvidenceTimestamp::parse_instant(value).map_err(|e| e.to_string());
     let earliest = parse(&start.to_rfc3339())?;
-    let batch_time = parse(&batch.evidence().observed_at)?;
-    if batch_time < earliest || batch_time > parse(&received.to_rfc3339())? {
-        return Err("竞价批次观测时间不在本次窗口".into());
-    }
-    let mut rows = Vec::with_capacity(batch.records().len());
-    for obs in batch.records() {
-        let reason = if obs.requested_stage != AuctionStage::Final
-            || obs.data_status != "final"
-            || !matches!(obs.auction_phase.as_str(), "matched" | "closed")
+    for (part, arrived) in &batch.parts {
+        let batch_time = parse(&part.evidence().observed_at)?;
+        if batch_time < earliest
+            || batch_time > parse(&arrived.to_rfc3339())?
+            || *arrived > received
         {
+            return Err("竞价批次观测时间不在本次窗口".into());
+        }
+    }
+    let mut rows = Vec::new();
+    for obs in batch.records() {
+        let reason = if !final_record(obs) {
             "not_final"
         } else if parse(obs.evidence.observed_at())? < earliest {
             "stale_observation"
@@ -78,6 +160,7 @@ fn select<'a>(
         };
         rows.push(Candidate {
             code: obs.instrument.code(),
+            batch_id: obs.evidence.batch_id(),
             name: obs.name.as_deref(),
             observed_at: obs.evidence.observed_at(),
             phase: &obs.auction_phase,
@@ -221,12 +304,8 @@ pub(super) fn final_action(
     }
 }
 
-pub(super) fn observe(
-    day: NaiveDate,
-    request: CurrentAuctionRequest,
-    batch: GatewayBatch<CurrentAuctionObservation>,
-) {
-    let received = Utc::now();
+pub(super) fn observe(day: NaiveDate, request: CurrentAuctionRequest, batch: Round) {
+    let received = batch.parts.last().unwrap().1;
     if request.stage() != AuctionStage::Final || snapshot_path(day).exists() {
         return;
     }
@@ -242,7 +321,7 @@ fn freeze(
     day: NaiveDate,
     received: DateTime<Utc>,
     request: &CurrentAuctionRequest,
-    batch: &GatewayBatch<CurrentAuctionObservation>,
+    batch: &Round,
 ) -> Result<(), String> {
     let path = snapshot_path(day);
     let mut connection = DatabaseManager::try_get().and_then(|db| match db.get_conn() {
@@ -260,7 +339,7 @@ fn freeze(
 fn write_snapshot(
     path: &Path,
     request: &CurrentAuctionRequest,
-    batch: &GatewayBatch<CurrentAuctionObservation>,
+    batch: &Round,
     rows: &[Candidate<'_>],
     received: DateTime<Utc>,
     frozen: DateTime<Utc>,
@@ -278,10 +357,21 @@ fn write_snapshot(
         .collect();
     let trend_top2: Vec<_> = rows.iter().filter(|r| r.selected).map(|r| r.code).collect();
     let requested: Vec<_> = request.instruments().iter().map(|i| i.code()).collect();
+    let parts: Vec<_> = batch
+        .parts
+        .iter()
+        .zip(requested.chunks(FINAL_CHUNK))
+        .map(|((part, arrival), codes)| {
+            serde_json::json!({
+                "batch_id":part.evidence().batch_id,"observed_at":part.evidence().observed_at,
+                "received_at":arrival,"requested":codes,"verified_empty":part.is_verified_empty()
+            })
+        })
+        .collect();
     let payload = serde_json::json!({
-        "version":1,"date":day,"batch_id":batch.evidence().batch_id,
-        "observed_at":batch.evidence().observed_at,"received_at":received,
-        "verified_empty":batch.is_verified_empty(),"requested":requested,
+        "version":2,"date":day,"round_id":format!("{day}-{}",received.timestamp_micros()),
+        "parts":parts,"received_at":received,
+        "verified_empty":rows.is_empty(),"requested":requested,
         "frozen_at":frozen,"top2":top2,"trend_top2":trend_top2,"rows":rows,
     });
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -332,7 +422,15 @@ mod tests {
         }
     }
 
-    fn batch(records: Vec<CurrentAuctionObservation>) -> GatewayBatch<CurrentAuctionObservation> {
+    fn batch(records: Vec<CurrentAuctionObservation>) -> Round {
+        Round {
+            parts: vec![(raw_batch(records), WHEN.parse().unwrap())],
+        }
+    }
+
+    fn raw_batch(
+        records: Vec<CurrentAuctionObservation>,
+    ) -> GatewayBatch<CurrentAuctionObservation> {
         let evidence = BatchEvidence {
             provider: ProviderId::HithinkFinance,
             source: "TEST_CODE".into(),
@@ -349,6 +447,101 @@ mod tests {
 
     fn day() -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 12, 21).unwrap()
+    }
+
+    fn pool(n: usize) -> CurrentAuctionRequest {
+        CurrentAuctionRequest::new(
+            (0..n)
+                .map(|i| obs(&(600000 + i).to_string(), None).instrument)
+                .collect(),
+            AuctionStage::Final,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn final_round_ranks_across_chunks_once_and_preserves_batch_ids() {
+        for n in [50, 51, 108, 145, 200] {
+            let request = pool(n);
+            let now = WHEN.parse().unwrap();
+            let mut sizes = Vec::new();
+            let round = fetch_round(&request, |req| {
+                sizes.push(req.instruments().len());
+                let id = format!("chunk-{}", sizes.len());
+                let rows = req
+                    .instruments()
+                    .iter()
+                    .map(|i| {
+                        let mut row =
+                            obs(i.code(), Some(i.code().parse::<f64>().unwrap() - 599990.0));
+                        row.evidence =
+                            SourceEvidence::new(ProviderId::Tonghuashun, WHEN, &id).unwrap();
+                        row
+                    })
+                    .collect();
+                let mut chunk = raw_batch(rows);
+                if let GatewayBatch::Available { evidence, .. } = &mut chunk {
+                    evidence.batch_id = id;
+                }
+                async move { Ok((chunk, now)) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(sizes.len(), n.div_ceil(50));
+            assert!(sizes.iter().all(|v| *v <= 50));
+            let rows = select(day(), now, &round, None).unwrap();
+            assert_eq!(rows.len(), n);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("day.json");
+            write_snapshot(&path, &request, &round, &rows, now, now).unwrap();
+            let json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                json["top2"],
+                serde_json::json!([(599999 + n).to_string(), (599998 + n).to_string()])
+            );
+            assert_eq!(json["parts"].as_array().unwrap().len(), sizes.len());
+            assert_eq!(
+                json["rows"][0]["batch_id"],
+                format!("chunk-{}", sizes.len())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_final_round_never_returns_a_partial_ranking() {
+        for mode in ["failed", "empty", "unready", "stale"] {
+            let mut count = 0;
+            let result = fetch_round(&pool(145), |req| {
+                count += 1;
+                let step = count;
+                async move {
+                    let mut rows: Vec<_> = req
+                        .instruments()
+                        .iter()
+                        .map(|i| obs(i.code(), Some(10.0)))
+                        .collect();
+                    if step == 2 {
+                        match mode {
+                            "failed" => return Err("transport".into()),
+                            "empty" => rows.clear(),
+                            "unready" => rows[0].data_status = "live".into(),
+                            _ => {
+                                rows[0].evidence = SourceEvidence::new(
+                                    ProviderId::Tonghuashun,
+                                    "2026-12-18T01:26:00Z",
+                                    "TEST_CODE_batch",
+                                )
+                                .unwrap()
+                            }
+                        }
+                    }
+                    Ok((raw_batch(rows), WHEN.parse().unwrap()))
+                }
+            })
+            .await;
+            assert!(result.is_err(), "{mode}");
+        }
     }
 
     #[test]
@@ -466,7 +659,7 @@ mod tests {
         assert_eq!(rows[0].trend, "pass");
         assert!(rows[0].selected);
         let request = CurrentAuctionRequest::new(
-            vec![b.records()[0].instrument.clone()],
+            vec![b.records().next().unwrap().instrument.clone()],
             AuctionStage::Final,
         )
         .unwrap();

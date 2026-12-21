@@ -25,11 +25,21 @@ def load_snapshot(path, day):
     snap = json.loads(read_path(path.parent.resolve() / path.name))
     rows = snap["rows"]
     codes = {r["code"] for r in rows}
-    if (snap["version"] != 1 or snap["date"] != day.isoformat() or not snap["batch_id"]
+    if (snap["version"] not in (1, 2) or snap["date"] != day.isoformat()
+            or (snap["version"] == 1 and not snap["batch_id"])
             or len(codes) != len(rows) or snap["verified_empty"] != (not rows)
             or not snap["requested"] or len(set(snap["requested"])) != len(snap["requested"])
             or (rows and codes != set(snap["requested"]))):
         raise ValueError(f"{day} 批次日期、版本或覆盖不一致")
+    if snap["version"] == 2:
+        parts = snap["parts"]
+        batches = {code: p["batch_id"] for p in parts for code in p["requested"]}
+        if (not snap["round_id"]
+                or [code for p in parts for code in p["requested"]] != snap["requested"]
+                or any(not p["batch_id"] or not 1 <= len(p["requested"]) <= 50
+                       or p["verified_empty"] != snap["verified_empty"] for p in parts)
+                or any(r["batch_id"] != batches[r["code"]] for r in rows)):
+            raise ValueError(f"{day} 分片与原生批次不一致")
     ranked = [r for r in rows if r["rank"] is not None]
     if ([r["rank"] for r in ranked] != list(range(1, len(ranked) + 1))
             or any(not math.isfinite(r["ratio"]) or r["ratio"] < 5 for r in ranked)
