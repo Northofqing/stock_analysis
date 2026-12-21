@@ -8,10 +8,8 @@
 //!
 //! ## 时间选择 16:00
 //!
-//! 收盘 15:00 后生成。当日日线实际落库更晚（2026-11-17 实测 ~21:30），
-//! 16:00 算出的价位以最近一根已入库日线为准：不是计划日收盘时，计划级
-//! 明示截至日期、持仓行内标注日线日期，不用旧值冒充当日（BR-222）。
-//! 算出来的东西是"明日计划"——按最近收盘定的价位，明天开盘照着执行。
+//! 16:00 起等生成日的收盘数据。全量导入后仍缺日线的个股不出价位，
+//! 新候选只展示通过风险、趋势、预算和板块筛选的前三只。
 //!
 //! ## 2026-10-19 重写：从"清单"改成"决策"
 //!
@@ -30,9 +28,11 @@
 //!
 //! 不给"买/不买"的绝对结论。规则只回答"什么价位算合理"，判断仍由人做。
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::NaiveDate;
 use diesel::prelude::*;
-use diesel::sql_types::{BigInt, Double, Integer, Nullable, Text};
+use diesel::sql_types::{BigInt, Double, Nullable, Text};
 
 use crate::database::DatabaseManager;
 use crate::monitor::buy_zone;
@@ -97,8 +97,8 @@ fn budget_cost(suggested_pct: f64, total_assets: f64) -> f64 {
     suggested_pct * total_assets
 }
 
-/// 截至 `as_of` 的最后一根日线最高价；下一交易日触发时它就是「昨高」。
-fn prev_high_on_or_before(conn: &mut SqliteConnection, code: &str, as_of: &str) -> Option<f64> {
+/// 突破参考只取生成日最高价。缺失时不能把更早的高点当成昨高。
+fn high_on(conn: &mut SqliteConnection, code: &str, as_of: &str) -> Option<f64> {
     #[derive(QueryableByName)]
     struct HighRow {
         #[diesel(sql_type = Nullable<Double>)]
@@ -106,8 +106,7 @@ fn prev_high_on_or_before(conn: &mut SqliteConnection, code: &str, as_of: &str) 
     }
     diesel::sql_query(
         "SELECT high FROM stock_daily \
-          WHERE code = ?1 AND date <= ?2 AND high IS NOT NULL \
-          ORDER BY date DESC LIMIT 1",
+          WHERE code = ?1 AND date = ?2 AND high > 0",
     )
     .bind::<Text, _>(code)
     .bind::<Text, _>(as_of)
@@ -147,17 +146,27 @@ impl PlanRow {
         }
 
         if !self.zone.trigger.is_empty() {
-            lines.push(format!("  条件：{}", self.zone.trigger));
+            let trigger = if reference {
+                self.zone.trigger.replace("附近可买", "附近复核")
+            } else {
+                self.zone.trigger.clone()
+            };
+            lines.push(format!("  条件：{trigger}"));
         }
         if let Some(abandon) = self.zone.abandon {
             lines.push(format!("  放弃：跌破 {abandon}"));
         }
 
         if self.advice.suggested_pct > 0.0 {
+            let label = if reference {
+                "仓位参考"
+            } else {
+                "建议仓位"
+            };
             lines.push(format!(
-                "  仓位：建议 {:.0}%（上限 {:.0}%），止损距离 {}",
-                self.advice.suggested_pct * 100.0,
-                self.advice.max_pct * 100.0,
+                "  {label} {:.2}%（上限 {:.2}%），止损距离 {}",
+                (self.advice.suggested_pct * 10_000.0).floor() / 100.0,
+                (self.advice.max_pct * 10_000.0).floor() / 100.0,
                 self.advice
                     .stop_distance_pct
                     .map(|value| format!("{:.1}%", value * 100.0))
@@ -214,8 +223,8 @@ struct SectorRow {
 struct RiskRow {
     #[diesel(sql_type = Text)]
     code: String,
-    #[diesel(sql_type = Nullable<Text>)]
-    summary: Option<String>,
+    #[diesel(sql_type = Text)]
+    summary: String,
 }
 
 /// 只取板块名（退潮板块集合用；`SectorRow` 两列都有，不能混用）。
@@ -223,13 +232,6 @@ struct RiskRow {
 struct BoardNameRow {
     #[diesel(sql_type = Text)]
     board_name: String,
-}
-
-/// 全市场最近一根已入库日线日期（空表为 NULL）。
-#[derive(QueryableByName)]
-struct LatestDateRow {
-    #[diesel(sql_type = Nullable<Text>)]
-    date: Option<String>,
 }
 
 /// 最近 `bars` 根日线的最低价（移动止盈线用）。数据不足返回 None（不补值）。
@@ -349,13 +351,13 @@ fn render_board_header(conn: &mut SqliteConnection, as_of: &str) -> String {
 ///
 /// 不再按 `kind='concept'` 过滤——`board_ranking_daily` 的榜单里概念与行业
 /// 混排，只查 concept 会让行业票永远匹配不到 top10。
-fn load_sectors(conn: &mut SqliteConnection) -> std::collections::HashMap<String, Vec<String>> {
+fn load_sectors(conn: &mut SqliteConnection) -> HashMap<String, Vec<String>> {
     let rows: Vec<SectorRow> =
         diesel::sql_query("SELECT instrument_code, board_name FROM board_member")
             .load(conn)
             .unwrap_or_default();
 
-    let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
     for row in rows {
         map.entry(row.instrument_code)
             .or_default()
@@ -435,8 +437,92 @@ fn plan_date_label(as_of: &str) -> String {
         .unwrap_or_else(|_| as_of.to_string())
 }
 
+/// 先按已有五维分数排序，再按板块和预算逐一核对。只调整本计划显示的
+/// 上限，不修改共用评分、交易权限或账户预算。缺少预算时不出新增候选。
+fn focus_candidates(
+    mut rows: Vec<PlanRow>,
+    priority: &HashMap<String, super::ticket_priority::PriorityRow>,
+    sectors: &HashMap<String, Vec<String>>,
+    active: &HashSet<String>,
+    budget: Option<&super::weekly_budget::WeeklyBudget>,
+) -> Vec<(PlanRow, Option<String>)> {
+    let Some(state) = budget else {
+        return Vec::new();
+    };
+    rows.retain(|r| priority.contains_key(&r.code));
+    rows.sort_by(|a, b| {
+        priority[&b.code]
+            .total
+            .total_cmp(&priority[&a.code].total)
+            .then_with(|| a.code.cmp(&b.code))
+    });
+
+    let mut remaining = state.remaining();
+    let mut seen = HashSet::new();
+    let mut unknown_sector = false;
+    let mut selected = Vec::new();
+    for mut row in rows {
+        let score = &priority[&row.code];
+        let boards = sectors
+            .get(&row.code)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let leading = boards.iter().filter(|b| active.contains(*b)).min();
+        if leading.is_none()
+            && score.board_score.unwrap_or_default() <= 0.0
+            && score.news_score.unwrap_or_default() <= 0.0
+        {
+            continue;
+        }
+        if boards.iter().any(|b| seen.contains(b)) || (boards.is_empty() && unknown_sector) {
+            continue;
+        }
+        // 同时满足周预算、单板块剩余额度和原仓位上限。按区间上沿验证一手。
+        let allowance = boards
+            .iter()
+            .map(|b| state.board_cap() - state.board_used(b))
+            .fold(remaining.min(state.board_cap()), f64::min);
+        let Some(high) = row.zone.entry_high else {
+            continue;
+        };
+        let plan = position_sizing::plan_shares(
+            state.total_assets,
+            high,
+            row.advice.suggested_pct,
+            allowance / state.total_assets,
+        );
+        if plan.shares == 0 {
+            continue;
+        }
+        row.advice.suggested_pct = plan.effective_pct;
+        row.advice.max_pct = row.advice.max_pct.min(allowance / state.total_assets);
+        remaining -= budget_cost(plan.effective_pct, state.total_assets);
+        if boards.is_empty() {
+            unknown_sector = true;
+        } else {
+            seen.extend(boards.iter().cloned());
+        }
+        selected.push((row, leading.or_else(|| boards.iter().min()).cloned()));
+        if selected.len() == 3 {
+            break;
+        }
+    }
+    selected
+}
+
 /// 生成明日计划文本。空池返回提示文本（不是错误）。
 pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> {
+    render_plan_if_ready(db, as_of, true)?
+        .ok_or_else(|| format!("{as_of} 目标日线未就绪，暂不生成明日计划"))
+}
+
+/// 调度器在全量导入前等所有目标的日线，避免分批写入期间提前发出残缺计划。
+/// 全量导入完成后允许停牌等个股缺数，但绝不回退到前一交易日。
+pub fn render_plan_if_ready(
+    db: &DatabaseManager,
+    as_of: &str,
+    full_import_complete: bool,
+) -> Result<Option<String>, String> {
     let mut conn = db.get_conn().map_err(|error| error.to_string())?;
     let reference = crate::monitor::output_contract::reference_language_enabled();
     let entry_label = if reference { "参考区间" } else { "买点" };
@@ -448,10 +534,8 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
 
     // 持仓：只读 open。`load_positions` 已按 status 过滤，这里不再重复判断
     // （`PositionStatus` 只有 Holding/Watching，没有 Open 变体）。
-    let holdings: Vec<crate::portfolio::Position> =
-        crate::portfolio::load_positions().unwrap_or_default();
-    let holding_codes: std::collections::HashSet<String> =
-        holdings.iter().map(|p| p.code.clone()).collect();
+    let holdings = crate::portfolio::load_positions().unwrap_or_default();
+    let holding_codes: HashSet<String> = holdings.iter().map(|p| p.code.clone()).collect();
 
     // 观察池：active ticket 里排除已持仓的（持仓走另一段）。
     // 2026-10-22: 按 code 去重——同票跨日重复入选时（历史遗留的多活跃票）
@@ -465,13 +549,36 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
         .map(|row| (row.code, row.source, row.open_date))
         .collect();
 
-    // T+1 锁定：今日买入股数。
+    // 与日线全量任务的覆盖门槛一致。仅有其它股票更新，不代表目标票可用。
+    const MIN_FULL_COVERAGE: usize = 800;
+    let closes: HashSet<String> = diesel::sql_query(
+        "SELECT code FROM stock_daily WHERE date = ? AND close > 0 AND volume > 0
+         AND COALESCE(is_suspended, 0) = 0 AND ma5 > 0 AND ma10 > 0 AND ma20 > 0",
+    )
+    .bind::<Text, _>(as_of)
+    .load::<CodeRow>(&mut conn)
+    .map_err(|error| format!("读取 {as_of} 日线失败: {error}"))?
+    .into_iter()
+    .map(|row| row.code)
+    .collect();
+    let targets = holding_codes
+        .iter()
+        .chain(watching.iter().map(|(code, _, _)| code));
+    let missing = targets.filter(|code| !closes.contains(*code)).count();
+    if missing > 0
+        && (missing == holding_codes.len() + watching.len()
+            || !full_import_complete
+            || closes.len() < MIN_FULL_COVERAGE)
+    {
+        return Ok(None);
+    }
+
     let t1_locked = crate::monitor::trade_ledger::today_bought_quantities(db).unwrap_or_default();
 
     let sectors = load_sectors(&mut conn);
     // 批 2.8（拓 4.1）：当日退潮板块名。持仓/观察票若属于这些板块，正文逐票标注
     // 「所属板块退潮」——这是「板块还在不在」的直接证据，不额外算分。
-    let fading_boards: std::collections::HashSet<String> = diesel::sql_query(
+    let fading_boards: HashSet<String> = diesel::sql_query(
         "SELECT board_name FROM board_rotation_signal \
           WHERE trade_date = ? AND status = 'fading'",
     )
@@ -479,30 +586,27 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
     .load::<BoardNameRow>(&mut conn)
     .map(|rows| rows.into_iter().map(|row| row.board_name).collect())
     .unwrap_or_default();
-    // 批 2.7：最近 5 天的排雷标注（15:52 写入）。只标注，不参与买点与仓位计算。
-    let risk_flags: std::collections::HashMap<String, String> = diesel::sql_query(
-        "SELECT t.code AS code, e.summary AS summary \
+    // 批 2.7：最近 5 天的排雷标注（15:52 写入）。持仓显示风险，新增候选排除有风险记录的票。
+    let risk_flags: HashMap<String, String> = diesel::sql_query(
+        "SELECT t.code AS code, COALESCE(e.summary, '风险事件') AS summary \
            FROM ticket_event e JOIN ticket_lifecycle t ON t.id = e.ticket_id \
-          WHERE e.event_kind = 'risk_flag' AND date(e.event_at) >= date(?1, '-5 day') \
+          WHERE e.event_kind = 'risk_flag' AND date(e.event_at) BETWEEN date(?1, '-5 day') AND date(?1) \
           ORDER BY e.event_at ASC, e.id ASC",
     )
     .bind::<Text, _>(as_of)
     .load::<RiskRow>(&mut conn)
-    .map(|rows| {
-        rows.into_iter()
-            .filter_map(|row| row.summary.map(|summary| (row.code, summary)))
-            .collect()
-    })
-    .unwrap_or_default();
+    .map_err(|error| format!("无法核验风险标记: {error}"))?
+    .into_iter()
+    .map(|row| (row.code, row.summary))
+    .collect();
     // C 规则：今日榜单 top10 的板块名，票所属板块全不在其中 → 退出候选。
-    let active_set: std::collections::HashSet<String> =
-        active_boards(&mut conn, as_of, ACTIVE_BOARD_TOP_N)
-            .into_iter()
-            .collect();
+    let active_set: HashSet<String> = active_boards(&mut conn, as_of, ACTIVE_BOARD_TOP_N)
+        .into_iter()
+        .collect();
     let mut parts: Vec<String> = Vec::new();
 
     // 新买入的最终数量要等 C/B 过滤后才确定——标题只报持仓与观察池规模，
-    // 真实候选数在下面的「🎯 新买入候选」行。
+    // 筛选结果在下方单独列出。
     // 标题日期是「计划执行日」，不是生成日：16:00 生成的是下一交易日计划。
     // 周五生成应显示下周一；解析失败时退回 as_of，避免凭空改日期。
     let plan_date = plan_date_label(as_of);
@@ -511,32 +615,19 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
         holdings.len(),
         watching.len()
     ));
-    // 2026-11-17 缺陷 1：当日日线实测 ~21:30 才入库，16:00 生成时全文价位
-    // 只能按最近一根已入库日线计算。计划级明示截至日期，不用旧值冒充当日
-    // （BR-222）；持仓段另按各票自己的日线日期行内标注。
-    let latest_daily: Option<String> =
-        diesel::sql_query("SELECT MAX(date) AS date FROM stock_daily WHERE date <= ?1")
-            .bind::<Text, _>(as_of)
-            .get_result::<LatestDateRow>(&mut conn)
-            .optional()
-            .ok()
-            .flatten()
-            .and_then(|row| row.date);
-    if let Some(date) = latest_daily {
-        if date != as_of {
-            parts.push(format!("⚠ 当日日线未入库，全文价位按 {date} 收盘计算"));
-        }
+    parts.push(format!("依据 {as_of} 收盘 · 执行日 {plan_date}"));
+    if missing != 0 {
+        parts.push(format!("缺少当日有效日线或均线 {missing} 只，未给出价位。"));
     }
     parts.push(String::new());
     parts.push(render_board_header(&mut conn, as_of));
 
     // 批 3.1（2026-10-24）：本周预算。口径 C：快照差分 / 台账买入取较大者。
-    // 拿不到总资产时只报「不可用」，不按预算排序、不猜数（BR-222）。
+    // 无法核对预算时继续显示持仓，暂不列新候选。
     let budget = crate::monitor::weekly_budget::load(db, as_of).ok();
     match &budget {
         Some(state) => parts.push(state.summary_line()),
-        None => parts
-            .push("💰 本周预算：不可用（缺少账户总资产或持仓快照），本轮不按预算排队".to_string()),
+        None => parts.push("💰 本周预算：不可用，本轮只展示持仓".to_string()),
     }
 
     // ---- 持仓段 ----
@@ -555,9 +646,12 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
         ordered.sort_by(|a, b| a.code.cmp(&b.code));
         for position in &ordered {
             let locked = t1_locked.get(&position.code).copied().unwrap_or(0);
-            let zone = buy_zone::compute(&mut conn, &position.code, as_of)
-                .ok()
-                .flatten();
+            let zone = if closes.contains(&position.code) {
+                buy_zone::compute(&mut conn, &position.code, as_of)?
+                    .filter(|zone| zone.as_of == as_of)
+            } else {
+                None
+            };
 
             parts.push(String::new());
             let (close_text, price_suffix) = zone
@@ -574,7 +668,7 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
                 .map(|_| "N/A（摊薄成本，仅展示，不计算浮盈亏）".to_string())
                 .unwrap_or_else(|| "—".to_string());
             parts.push(format!(
-                "{} {}  {} 股  成本 {:.3}（摊薄，仅展示）  现价 {}{}  浮盈亏 {}",
+                "{} {}  {} 股  成本 {:.3}（摊薄，仅展示）  收盘 {}{}  浮盈亏 {}",
                 position.code,
                 position.name,
                 position.shares,
@@ -585,7 +679,7 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
             ));
 
             if locked > 0 {
-                parts.push(format!("  ⚠ 今日买入 {locked} 股，T+1 锁定，今日不可卖"));
+                parts.push(format!("  ⚠ {as_of} 买入 {locked} 股，T+1 锁定仅指买入日"));
             }
             if let Some(flag) = risk_flags.get(&position.code) {
                 parts.push(format!("  ⚠ 有雷：{flag}（标注，不挡操作）"));
@@ -637,19 +731,14 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
         parts.push("🎯 新买入：观察池为空".to_string());
     } else {
         let mut rows: Vec<PlanRow> = Vec::new();
-        let mut rejected: Vec<String> = Vec::new();
-        let mut no_entry: Vec<String> = Vec::new();
-        let mut no_sector: Vec<String> = Vec::new();
-        let mut dropped: Vec<String> = Vec::new();
-        let mut expired: Vec<String> = Vec::new();
-
+        let mut excluded = 0;
+        let mut risk = 0;
+        let mut weak = 0;
         for (code, source, open_date) in &watching {
             // B 规则 TTL：开票后超过 N 个交易日仍未触发买点 → 退出候选。
             let used_days = trading_days_since(&mut conn, open_date, as_of);
             if used_days > WATCH_TTL_TRADING_DAYS {
-                expired.push(format!(
-                    "{code}（观察 {used_days} 个交易日未触发{entry_label}，超过 {WATCH_TTL_TRADING_DAYS} 日上限）"
-                ));
+                excluded += 1;
                 continue;
             }
             // C 规则：所属板块全部退出当日 top N → 退出候选。
@@ -670,239 +759,93 @@ pub fn render_plan(db: &DatabaseManager, as_of: &str) -> Result<String, String> 
                             &mut conn, code, as_of, boards,
                         );
                     }
-                    dropped.push(code.clone());
+                    excluded += 1;
                     continue;
                 }
             }
-            match buy_zone::compute(&mut conn, code, as_of) {
-                Ok(Some(zone)) => {
-                    // 正常关系：**放弃价 < 买点下限**——跌到放弃价以下就不买了，
-                    // 在买点区间里买。矛盾只有一种：放弃价 >= 买点下限，
-                    // 意思是还没到买点就已经该放弃（601811 那种）。
-                    if let (Some(low), Some(_high), Some(abandon)) =
-                        (zone.entry_low, zone.entry_high, zone.abandon)
-                    {
-                        if abandon >= low {
-                            rejected.push(format!(
-                                "{code}（放弃价 {abandon} 不低于{entry_label}下限 {low}，口径矛盾）"
-                            ));
-                            continue;
-                        }
-                    }
-                    if let Some(boards) = sectors.get(code) {
-                        if let Some(board) = boards.first() {
-                            no_sector.push(format!("{code}〔{board}〕"));
-                        }
-                    }
-                    // 没有买点的票不进正文：它们不可能被买入，逐只展开是噪音。
-                    // 归进"不建议买入"汇总，写清原因。
-                    if zone.entry_low.is_none() {
-                        let why = if zone.overheated {
-                            "超买/异动".to_string()
-                        } else if zone.at_support {
-                            "已在 20 日低点".to_string()
-                        } else {
-                            "均线数据不足".to_string()
-                        };
-                        no_entry.push(format!("{code}（{why}）"));
-                        continue;
-                    }
-                    let advice = position_sizing::advise(&zone.display_name(), &zone);
-                    let label = zone.display_name();
-                    let prev_high = prev_high_on_or_before(&mut conn, code, as_of);
-                    rows.push(PlanRow {
-                        code: code.clone(),
-                        label,
-                        zone,
-                        advice,
-                        prev_high,
-                    });
-                    let _ = source;
-                }
-                Ok(None) => rejected.push(format!("{code}（无日线数据）")),
-                Err(error) => rejected.push(format!("{code}（{error}）")),
+            if risk_flags.contains_key(code) {
+                risk += 1;
+                continue;
             }
-        }
-
-        // 批 2.11（拓 8）：按 `ticket_priority` 五维加权分数排序，而不是按建议仓位。
-        // 仓位是「该放多少钱」，排序该回答「先买谁」。取不到分数（例如当日 15:44
-        // 的优先级还没跑）时退回建议仓位排序，并在正文写明。
-        let priority: std::collections::HashMap<String, f64> =
-            match crate::monitor::ticket_priority::rank_watch_pool(db, as_of) {
-                Ok(rows) => rows.into_iter().map(|row| (row.code, row.total)).collect(),
-                Err(_) => std::collections::HashMap::new(),
+            if !closes.contains(code) {
+                excluded += 1;
+                continue;
+            }
+            let Some(zone) = buy_zone::compute(&mut conn, code, as_of)? else {
+                excluded += 1;
+                continue;
             };
-        let priority_used = rows.iter().any(|row| priority.contains_key(&row.code));
-        rows.sort_by(|left, right| {
-            let left_score = priority.get(&left.code).copied();
-            let right_score = priority.get(&right.code).copied();
-            right_score
-                .partial_cmp(&left_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    right
-                        .advice
-                        .suggested_pct
-                        .partial_cmp(&left.advice.suggested_pct)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| left.code.cmp(&right.code))
-        });
-
-        parts.push(format!("🎯 新买入候选 {} 只", rows.len()));
-        if priority_used {
-            parts.push("按优先级分数排序（①最强），仓位另列。".to_string());
-        }
-
-        // 批 3.2/3.3（2026-10-24）：预算与板块集中度。
-        // 逐票算占用 = 建议仓位 × 总资产；超「本周剩余」或「板块上限（总资产 15%）」
-        // 的票标排队并挪到后面 —— 只标注与排序，不挡买入。
-        let mut budget_state: std::collections::HashMap<String, (f64, bool, f64)> =
-            std::collections::HashMap::new();
-        if let Some(state) = &budget {
-            let mut remaining = state.remaining();
-            let mut board_extra: std::collections::HashMap<String, f64> =
-                std::collections::HashMap::new();
-            for row in &rows {
-                let cost = budget_cost(row.advice.suggested_pct, state.total_assets);
-                let board = sectors.get(&row.code).and_then(|boards| boards.first());
-                let board_used = board
-                    .map(|name| {
-                        state.board_used(name) + board_extra.get(name).copied().unwrap_or(0.0)
-                    })
-                    .unwrap_or(0.0);
-                let over_budget = cost > remaining;
-                let over_board = board
-                    .map(|_| board_used + cost > state.board_cap())
-                    .unwrap_or(false);
-                let queued = over_budget || over_board;
-                if !queued {
-                    remaining -= cost;
-                    if let Some(name) = board {
-                        *board_extra.entry(name.clone()).or_insert(0.0) += cost;
-                    }
-                }
-                budget_state.insert(row.code.clone(), (cost, queued, remaining));
+            let advice = position_sizing::advise(code, &zone);
+            if zone.as_of != as_of
+                || zone.adjustment_gap
+                || zone.trend != buy_zone::Trend::Bullish
+                || !matches!((zone.entry_low, zone.entry_high, zone.abandon),
+                    (Some(low), Some(high), Some(stop)) if high >= low && low > stop && stop > 0.0)
+                || advice.suggested_pct <= 0.0
+            {
+                weak += 1;
+                continue;
             }
+            let prev_high = high_on(&mut conn, code, as_of);
+            if prev_high.is_none() {
+                excluded += 1;
+                continue;
+            }
+            rows.push(PlanRow {
+                code: code.clone(),
+                label: zone.display_name(),
+                zone,
+                advice,
+                prev_high,
+            });
         }
-        let ordered: Vec<&PlanRow> = rows
-            .iter()
-            .filter(|row| {
-                !budget_state
-                    .get(&row.code)
-                    .map(|state| state.1)
-                    .unwrap_or(false)
-            })
-            .chain(rows.iter().filter(|row| {
-                budget_state
-                    .get(&row.code)
-                    .map(|state| state.1)
-                    .unwrap_or(false)
-            }))
+
+        let priority: HashMap<_, _> = crate::monitor::ticket_priority::rank_watch_pool(db, as_of)?
+            .into_iter()
+            .map(|row| (row.code.clone(), row))
             .collect();
-        for (index, row) in ordered.into_iter().enumerate() {
-            parts.push(String::new());
-            let board = sectors
-                .get(&row.code)
-                .and_then(|boards| boards.first())
-                .map(|b| format!("  〔{b}〕"))
-                .unwrap_or_default();
-            // ①②③ 标建议顺序；第四名之后用数字（圆圈字符只到 ③ 好读）。
-            let marker = match index {
-                0 => "①".to_string(),
-                1 => "②".to_string(),
-                2 => "③".to_string(),
-                other => format!("{}.", other + 1),
+        let eligible = rows.len();
+        let selected = focus_candidates(rows, &priority, &sectors, &active_set, budget.as_ref());
+        parts.push(format!(
+            "🎯 精选候选 {} 只（最多 3 只，同板块不重复）",
+            selected.len()
+        ));
+        if selected.is_empty() {
+            parts.push("本轮无符合全部条件的新增标的。".to_owned());
+        }
+        for (index, (row, board)) in selected.iter().enumerate() {
+            let score = &priority[&row.code];
+            let reason = match board {
+                Some(name) => format!("〔{name}〕"),
+                None if score.board_score.unwrap_or_default() > 0.0 => "〔当日强势概念〕".into(),
+                None => "〔近期有新闻记录〕".into(),
             };
-            let score_text = priority
-                .get(&row.code)
-                .map(|score| format!("  优先级 {score:.1}"))
-                .unwrap_or_default();
-            parts.push(format!("{marker} {}{}{score_text}", row.label, board));
-            if let Some(flag) = risk_flags.get(&row.code) {
-                parts.push(format!("  ⚠ 有雷：{flag}（标注，不挡买入）"));
-            }
-            if let Some((cost, queued, remaining)) = budget_state.get(&row.code) {
-                if *queued {
-                    parts.push(format!(
-                        "  ⏸ 板块集中度高/超预算·排队（本票占用 {cost:.0}，本周剩余 {remaining:.0}）"
-                    ));
-                } else {
-                    parts.push(format!("  占用预算 {cost:.0}（本周剩余 {remaining:.0}）"));
-                }
-            }
-            // 去掉第一行（重复的 label + 收盘），其余照旧。
-            let body = row.render();
-            let mut lines = body.lines();
-            lines.next();
-            for line in lines {
-                parts.push(line.to_string());
-            }
-        }
-
-        if !no_entry.is_empty() {
             parts.push(String::new());
+            let marker = ["①", "②", "③"][index];
             parts.push(format!(
-                "不建议买入 {} 只：{}",
-                no_entry.len(),
-                no_entry.join("、")
+                "{marker} {} {reason} · 收盘 {:.2} · 优先级 {:.1}",
+                row.label, row.zone.close, score.total
             ));
+            parts.extend(row.render().lines().skip(1).map(str::to_owned));
         }
-
-        if !dropped.is_empty() {
-            parts.push(String::new());
-            let preview = if dropped.len() > 6 {
-                format!(
-                    "{} 等",
-                    dropped
-                        .iter()
-                        .take(6)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("、")
-                )
-            } else {
-                dropped.join("、")
-            };
-            parts.push(format!(
-                "板块退出 top{ACTIVE_BOARD_TOP_N} 移出 {} 只：{preview}",
-                dropped.len()
-            ));
-        }
-
-        if !expired.is_empty() {
-            parts.push(String::new());
-            parts.push(format!(
-                "观察超期 {} 只：{}",
-                expired.len(),
-                expired.join("、")
-            ));
-        }
-
-        if !rejected.is_empty() {
-            parts.push(String::new());
-            parts.push(format!(
-                "剔除 {} 只：{}",
-                rejected.len(),
-                rejected.join("；")
-            ));
-        }
-        let _ = no_sector;
+        parts.push(String::new());
+        parts.push(format!("未入选 · 到期、离榜或缺数据 {excluded} · 风险标记 {risk} · 趋势或价位不符 {weak} · 证据、预算或择优过滤 {}",
+            eligible - selected.len()));
     }
 
     parts.push(String::new());
     parts.push(if reference {
         "口径：参考区间/放弃价来自收盘后均线与 20 日区间；仓位按 2% 风险预算算，\
-         受 30% 单票上限约束。参考价，未核验成交；持仓段只给加仓参考/止损，\
+         受单票、周预算和板块上限约束。参考价，未核验成交；持仓段只给加仓参考/止损，\
          参考区间仅对新买入候选给出；辅助建议, 非下单指令。"
             .to_string()
     } else {
         "口径：买点/放弃价来自收盘后均线与 20 日区间；仓位按 2% 风险预算算，\
-         受 30% 单票上限约束。持仓段只给加仓/止损，买点仅对新买入候选给出。"
+         受单票、周预算和板块上限约束。持仓段只给加仓/止损，买点仅对新买入候选给出。"
             .to_string()
     });
 
-    Ok(parts.join("\n"))
+    Ok(Some(parts.join("\n")))
 }
 
 #[cfg(test)]
@@ -914,6 +857,165 @@ mod tests {
         assert_eq!(plan_date_label("2026-12-10"), "2026-12-11");
         assert_eq!(plan_date_label("2026-12-11"), "2026-12-14");
         assert_eq!(plan_date_label("not-a-date"), "not-a-date");
+    }
+
+    #[test]
+    fn monday_plan_waits_for_monday_prices_even_when_other_codes_arrive() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            DatabaseManager::open_isolated_for_test(dir.path().join("TEST_CODE_plan.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        crate::monitor::trading_fact_snapshot::create_schema(&mut conn).unwrap();
+        diesel::sql_query(
+            "INSERT INTO ticket_lifecycle (code,source,open_date,stage)
+            VALUES ('TEST_CODE_A','news_catalyst','2026-12-21','observing')",
+        )
+        .execute(&mut conn)
+        .unwrap();
+        diesel::sql_query(
+            "INSERT INTO stock_daily(code,date,close,high,low,ma5,ma10,ma20,volume)
+            VALUES ('TEST_CODE_A','2026-12-18',10,11,9,10,9.9,9.8,100),
+                   ('TEST_CODE_B','2026-12-21',20,22,19,20,19.9,19.8,100)",
+        )
+        .execute(&mut conn)
+        .unwrap();
+        drop(conn);
+        assert!(render_plan_if_ready(&db, "2026-12-21", false)
+            .unwrap()
+            .is_none());
+        assert!(
+            render_plan(&db, "2026-12-21").is_err(),
+            "不能把周五价位发成周二计划"
+        );
+        let mut conn = db.get_conn().unwrap();
+        diesel::sql_query(
+            "INSERT INTO stock_daily(code,date,close,high,low,ma5,ma10,ma20,volume)
+            VALUES ('TEST_CODE_A','2026-12-21',11,12,10,11,10.9,10.8,100)",
+        )
+        .execute(&mut conn)
+        .unwrap();
+        drop(conn);
+        let plan = render_plan_if_ready(&db, "2026-12-21", false)
+            .unwrap()
+            .unwrap();
+        assert!(plan.contains("依据 2026-12-21 收盘 · 执行日 2026-12-22"));
+        assert!(!plan.contains("12-18"));
+    }
+
+    #[test]
+    fn breakout_does_not_substitute_friday_high_for_missing_monday_high() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        diesel::sql_query("CREATE TABLE stock_daily(code TEXT,date TEXT,high REAL)")
+            .execute(&mut conn)
+            .unwrap();
+        diesel::sql_query(
+            "INSERT INTO stock_daily VALUES ('A','2026-12-18',99), ('A','2026-12-21',NULL)",
+        )
+        .execute(&mut conn)
+        .unwrap();
+        assert_eq!(high_on(&mut conn, "A", "2026-12-21"), None);
+        assert_eq!(high_on(&mut conn, "A", "2026-12-18"), Some(99.0));
+    }
+
+    #[test]
+    fn focus_uses_evidence_and_budget_before_the_three_name_limit() {
+        use super::super::{ticket_priority::PriorityRow, weekly_budget::WeeklyBudget};
+        let mut priority = HashMap::new();
+        let mut sectors = HashMap::new();
+        let mut pool = Vec::new();
+        for (code, sector, score) in [
+            ("E", "e", 50.),
+            ("D", "d", 60.),
+            ("C", "c", 70.),
+            ("B", "a", 80.),
+            ("A", "a", 90.),
+            ("NO_EVIDENCE", "n", 99.),
+            ("FULL", "f", 100.),
+        ] {
+            let zone = buy_zone::BuyZone {
+                code: code.into(),
+                name: None,
+                as_of: "2026-12-21".into(),
+                close: 10.,
+                ma5: Some(10.1),
+                ma10: Some(10.),
+                ma20: Some(9.6),
+                volume_ratio: None,
+                low_20d: Some(9.),
+                high_20d: Some(11.),
+                limit_up: None,
+                limit_down: None,
+                trend: buy_zone::Trend::Bullish,
+                entry_low: Some(9.9),
+                entry_high: Some(10.1),
+                abandon: Some(9.5),
+                trigger: String::new(),
+                at_support: false,
+                overheated: false,
+                adjustment_gap: false,
+            };
+            let mut advice = position_sizing::advise(code, &zone);
+            advice.suggested_pct = 0.08;
+            pool.push(PlanRow {
+                code: code.into(),
+                label: code.into(),
+                zone,
+                advice,
+                prev_high: Some(11.),
+            });
+            priority.insert(
+                code.into(),
+                PriorityRow {
+                    code: code.into(),
+                    name: None,
+                    total: score,
+                    news_score: None,
+                    board_score: None,
+                    buy_score: Some(100.),
+                    size_score: None,
+                    resonance_score: None,
+                    reasons: vec![],
+                },
+            );
+            sectors.insert(code.into(), vec![sector.into()]);
+        }
+        let active = ["a", "c", "d", "e", "f"]
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        let budget = WeeklyBudget {
+            as_of: "2026-12-21".into(),
+            week_start: "2026-12-21".into(),
+            total_assets: 100_000.,
+            budget: 30_000.,
+            used: 0.,
+            used_source: String::new(),
+            snapshot_used: 0.,
+            ledger_used: 0.,
+            per_board: HashMap::from([("f".into(), 15_000.)]),
+        };
+        let select = |state| focus_candidates(pool.clone(), &priority, &sectors, &active, state);
+        let picks = select(Some(&budget));
+        assert_eq!(
+            picks
+                .iter()
+                .map(|(r, _)| r.code.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "C", "D"]
+        );
+        assert!(select(None).is_empty());
+        let tight = WeeklyBudget {
+            used: 27_000.,
+            ..budget.clone()
+        };
+        let limited = select(Some(&tight));
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].0.advice.suggested_pct, 0.03);
+        let empty = WeeklyBudget {
+            used: 30_000.,
+            ..budget.clone()
+        };
+        assert!(select(Some(&empty)).is_empty());
     }
 
     #[test]

@@ -13680,64 +13680,8 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                         }
                     }
 
-                    // 输出"明日计划"：每只票 买点区间 / 放弃价 / 建议仓位 / 条件，推飞书。
-                    //
-                    // 幂等用**文件 marker**，不能用进程内 static：2026-10-20 实测，
-                    // static 状态在每次重启后清零，重跑本块就再推一次——那天部署重启
-                    // 8 次，用户收到 9 条同样的明日计划。marker 落在 data/ 下，
-                    // 重启、崩溃、KeepAlive 拉起都认。
-                    // 路径相对 cwd，plist 的 WorkingDirectory 已固定在运行根。
-                    if calendar::is_trading_day(advice_report_date)
-                        && now_time >= chrono::NaiveTime::from_hms_opt(16, 0, 0).unwrap()
-                    {
-                        let marker = std::path::Path::new("data/buy_zone_pushed")
-                            .join(advice_report_date.format("%Y-%m-%d").to_string());
-                        if !marker.exists() {
-                            if let Some(db) = stock_analysis::database::DatabaseManager::try_get() {
-                                let date_text = advice_report_date.format("%Y-%m-%d").to_string();
-                                match stock_analysis::monitor::buy_zone_dispatch::render_plan(
-                                    &db, &date_text,
-                                ) {
-                                    Ok(text) => {
-                                        let chars = text.chars().count();
-                                        log::info!("[可买价] 明日计划生成 {chars} 字");
-                                        // 2026-10-22: 正文归档。明日计划不走投递库（无审计归档），
-                                        // 本地留全文是事后复查的唯一途径。
-                                        let archive = std::path::Path::new("data/buy_zone_archive")
-                                            .join(format!("{date_text}.txt"));
-                                        if let Some(parent) = archive.parent() {
-                                            let _ = std::fs::create_dir_all(parent);
-                                        }
-                                        if let Err(error) = std::fs::write(&archive, &text) {
-                                            log::warn!(
-                                                "[可买价] 正文归档失败 date={date_text}: {error}"
-                                            );
-                                        }
-                                        if crate::notify::push_wechat(&text).await {
-                                            log::info!("[可买价] 明日计划已推送");
-                                            if let Some(parent) = marker.parent() {
-                                                let _ = std::fs::create_dir_all(parent);
-                                            }
-                                            // 写失败要吼出来：推送已经发生，marker 丢了
-                                            // 就意味着下一次重启会重推。
-                                            if let Err(error) =
-                                                std::fs::write(&marker, chars.to_string())
-                                            {
-                                                log::warn!(
-                                                    "[可买价] 幂等标记写入失败（已推送，下次重启可能重推）{date_text}: {error}"
-                                                );
-                                            }
-                                        } else {
-                                            log::warn!("[可买价] 推送失败, 保留重试");
-                                        }
-                                    }
-                                    Err(error) => log::warn!(
-                                        "[可买价] 生成失败, 保留重试 date={date_text}: {error}"
-                                    ),
-                                }
-                            }
-                        }
-                    }
+                    // 明日计划统一由 post_close_plan_scheduler 等收盘数据、归档并推送。
+                    // 两个循环分别检查同一 marker 时，可能在任一方写入前重复投递。
 
                     // 观察池选股表现存档（2026-10-20）：16:05，在明日计划之后跑。
                     //
@@ -16434,6 +16378,7 @@ async fn post_close_plan_scheduler() {
         threshold.format("%H:%M")
     );
 
+    let mut waiting_day = None;
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let now = chrono::Local::now();
@@ -16450,13 +16395,30 @@ async fn post_close_plan_scheduler() {
         let Some(db) = stock_analysis::database::DatabaseManager::try_get() else {
             continue;
         };
-        let text = match stock_analysis::monitor::buy_zone_dispatch::render_plan(&db, &date_text) {
-            Ok(text) => text,
+        let complete = std::path::Path::new("data/daily_bars_full")
+            .join(&date_text)
+            .is_file();
+        let text = match stock_analysis::monitor::buy_zone_dispatch::render_plan_if_ready(
+            &db, &date_text, complete,
+        ) {
+            Ok(Some(text)) => text,
+            Ok(None) => {
+                if waiting_day != Some(now.date_naive()) {
+                    log::info!(
+                        "[可买价] 等待 {date_text} 收盘日线与均线，不使用历史价位，待就绪再推送"
+                    );
+                    waiting_day = Some(now.date_naive());
+                }
+                continue;
+            }
             Err(error) => {
                 log::warn!("[可买价] 明日计划生成失败 date={date_text}: {error}");
                 continue;
             }
         };
+        if chrono::Local::now().date_naive() != now.date_naive() {
+            continue;
+        }
         let chars = text.chars().count();
         let archive = std::path::Path::new("data/buy_zone_archive")
             .join(format!("{date_text}.txt"));
