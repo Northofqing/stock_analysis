@@ -8589,6 +8589,7 @@ pub struct AuctionVolumeSnapshot {
     pub items: Vec<(String, String, f64, f64, f64)>, // (name, code, gap_pct, vol_ratio, price) — review fix Issue #6: 加 price 供 push_recorder 入池
     pub sentiment: String,                           // "强承接" | "一般" | "弱承接"
     pub watch_status: String,                        // 观察状态描述
+    pub round_id: Option<String>,                    // 只关联本轮 Final 采集
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8757,6 +8758,7 @@ pub fn prepare_auction_volume_snapshot(
         items,
         sentiment: sentiment.to_string(),
         watch_status: "9:25 集合竞价结果, 关注开盘承接".to_string(),
+        round_id: None,
     })
 }
 
@@ -8827,6 +8829,7 @@ pub fn prepare_auction_volume_snapshot_with_gap_fallback(
                 items,
                 sentiment,
                 watch_status,
+                round_id: None,
             })
         }
         Err(other) => Err(other),
@@ -8966,12 +8969,17 @@ pub async fn load_auction_volume_tick_from_auction_observations(
         })
         .collect();
 
-    let snapshot = prepare_auction_volume_snapshot_with_gap_fallback(
+    let mut snapshot = prepare_auction_volume_snapshot_with_gap_fallback(
         hhmm,
         &limit_stocks,
         notified,
         stage == stock_analysis::data_gateway::current_auction_observations::AuctionStage::Final,
     );
+    if stage == stock_analysis::data_gateway::current_auction_observations::AuctionStage::Final {
+        if let Ok(selected) = &mut snapshot {
+            selected.round_id = Some(batch.id(trading_date));
+        }
+    }
     // 独立观察完整批次，不使用推送的 Top10 或高开兜底作为选股依据。
     crate::auction_selection::observe(trading_date, request, batch);
     Ok(AuctionVolumeTickData {
@@ -9082,14 +9090,15 @@ fn prepare_auction_volume_dispatch(
         .items
         .iter()
         .map(|(name, code, gap_pct, volume_ratio, price)| {
-            let metric_json = truncate_metric_json(
-                serde_json::json!({
-                    "vol_ratio": volume_ratio,
-                    "price_chg_pct": gap_pct,
-                    "push_subkind": "AuctionVolume",
-                })
-                .to_string(),
-            );
+            let mut metrics = serde_json::json!({
+                "vol_ratio": volume_ratio,
+                "price_chg_pct": gap_pct,
+                "push_subkind": "AuctionVolume",
+            });
+            if let Some(id) = &snapshot.round_id {
+                metrics["auction_round_id"] = serde_json::json!(id);
+            }
+            let metric_json = truncate_metric_json(metrics.to_string());
             stock_analysis::signal::push_recorder::PushRecordMeta {
                 code: code.clone(),
                 name: name.clone(),
@@ -22902,6 +22911,28 @@ mod tests {
             .collect();
 
         assert_eq!(selected_codes, vec!["VALID"]);
+    }
+
+    #[test]
+    fn auction_volume_round_id_matches_all_records_without_altering_the_card() {
+        let mut snapshot = prepare_auction_volume_snapshot(
+            "09:26:00",
+            &[
+                p02_stock("A", 1.5, 20.5, Some(12.0)),
+                p02_stock("B", 2.0, 10.0, Some(5.0)),
+            ],
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
+        let before = prepare_auction_volume_dispatch(&snapshot, &captured_banner_normal());
+        snapshot.round_id = Some("TEST_CODE_final".to_owned());
+        let after = prepare_auction_volume_dispatch(&snapshot, &captured_banner_normal());
+        assert_eq!(before.message(), after.message());
+        assert_eq!(after.records().len(), 2);
+        for row in after.records() {
+            let json: serde_json::Value = serde_json::from_str(&row.metric_json).unwrap();
+            assert_eq!(json["auction_round_id"], "TEST_CODE_final");
+        }
     }
 
     #[test]

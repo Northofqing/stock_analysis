@@ -110,6 +110,41 @@ pub struct PaperBuyNotice {
 
 static PAPER_BUY_NOTICES: std::sync::Mutex<Vec<PaperBuyNotice>> = std::sync::Mutex::new(Vec::new());
 
+// inserted 也可能表示新写入的未成交、失效记录。重复执行仍消费候选，但不得重发成交。
+fn new_fill_price(outcome: &paper_trade::PaperOutcome) -> Option<f64> {
+    if !outcome.inserted || outcome.result.status != paper_trade::PaperTradeStatus::Filled {
+        return None;
+    }
+    let price = outcome
+        .result
+        .fill_price
+        .filter(|p| p.is_finite() && *p > 0.0);
+    if price.is_none() {
+        log::error!("[paper] 已成交回执缺少有效成交价，暂停该条提醒");
+    }
+    price
+}
+
+fn report_new_fill(signal: &PaperSignal, outcome: &paper_trade::PaperOutcome) -> bool {
+    let Some(price) = new_fill_price(outcome) else {
+        log::info!(
+            "[paper] 无新增买入成交 code={} status={:?} inserted={}",
+            signal.code,
+            outcome.result.status,
+            outcome.inserted
+        );
+        return false;
+    };
+    record_buy_notice(PaperBuyNotice {
+        name: signal.name.clone(),
+        code: signal.code.clone(),
+        quantity: i64::from(signal.quantity),
+        price,
+        reason: signal.virtual_reason.clone(),
+    });
+    true
+}
+
 fn record_buy_notice(notice: PaperBuyNotice) {
     PAPER_BUY_NOTICES
         .lock()
@@ -420,24 +455,11 @@ impl IntradayMonitor {
                         .bind::<diesel::sql_types::Integer, _>(cand.id)
                         .execute(&mut conn)
                         .map_err(|e| format!("update consumed_at: {}", e))?;
-                        if outcome.inserted {
+                        if report_new_fill(&paper_signal, &outcome) {
                             emitted += 1;
-                            record_buy_notice(PaperBuyNotice {
-                                name: cand.name.clone(),
-                                code: cand.code.clone(),
-                                quantity: i64::from(paper_signal.quantity),
-                                price: paper_signal.price,
-                                reason: signal.source.to_string(),
-                            });
                             log::info!(
                                 "[intraday_monitor] 入候选 {}({}) source={} score={:.1} → 推 paper_trade",
                                 cand.name, cand.code, signal.source, signal.score
-                            );
-                        } else {
-                            log::info!(
-                                "[intraday_monitor] {}({}) 已有模拟买入，仅补候选消费标记",
-                                cand.name,
-                                cand.code
                             );
                         }
                     }
@@ -506,7 +528,7 @@ impl IntradayMonitor {
             &cand.code,
             cand.push_price,
         )?;
-        if metrics.push_subkind.as_deref() == Some("AuctionVolume")
+        if (label == "VolumeSurge" || metrics.push_subkind.as_deref() == Some("AuctionVolume"))
             && metrics
                 .vol_ratio
                 .is_some_and(|value| value < VOLUME_SURGE_THRESHOLD)
@@ -734,23 +756,10 @@ where
                 .bind::<diesel::sql_types::Integer, _>(cand.id)
                 .execute(&mut conn)
                 .map_err(|e| format!("evening update: {}", e))?;
-                if outcome.inserted {
+                if report_new_fill(&paper_signal, &outcome) {
                     emitted += 1;
-                    record_buy_notice(PaperBuyNotice {
-                        name: cand.name.clone(),
-                        code: cand.code.clone(),
-                        quantity: i64::from(paper_signal.quantity),
-                        price: paper_signal.price,
-                        reason: "Momentum".to_string(),
-                    });
                     log::info!(
                         "[evening_review] Momentum 命中 {}({}) → 推 paper_trade",
-                        cand.name,
-                        cand.code
-                    );
-                } else {
-                    log::info!(
-                        "[evening_review] {}({}) 已有模拟买入，仅补候选消费标记",
                         cand.name,
                         cand.code
                     );
@@ -1150,6 +1159,43 @@ mod tests {
             name: "测试".to_string(),
             push_price: 10.0,
             metric_json: json,
+        }
+    }
+
+    #[test]
+    fn volume_gate_cannot_be_bypassed_by_alternate_subkind() {
+        for label in [Some("VolumeSurge"), Some("AuctionVolume"), None] {
+            let mut c = candidate("P-02", "VolumeSurge", 4.99);
+            c.metric_json =
+                serde_json::json!({"vol_ratio": 4.99, "push_subkind": label}).to_string();
+            assert!(IntradayMonitor::score_candidate(&c).unwrap().is_none());
+            c.metric_json =
+                serde_json::json!({"vol_ratio": 5.0, "push_subkind": label}).to_string();
+            assert!(IntradayMonitor::score_candidate(&c).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn notices_require_a_new_fill_and_use_the_executed_price() {
+        use paper_trade::PaperTradeStatus::*;
+        for (status, inserted, price, expected) in [
+            (Filled, true, Some(10.37), Some(10.37)),
+            (Filled, false, Some(10.37), None),
+            (NotFilled, true, None, None),
+            (Invalidated, true, None, None),
+            (SignalTriggered, true, Some(10.37), None),
+            (Filled, true, None, None),
+        ] {
+            let outcome = paper_trade::PaperOutcome {
+                inserted,
+                result: paper_trade::PaperResult {
+                    status,
+                    fill_price: price,
+                    not_fill_reason: None,
+                },
+                terminal_receipt: None,
+            };
+            assert_eq!(new_fill_price(&outcome), expected);
         }
     }
 

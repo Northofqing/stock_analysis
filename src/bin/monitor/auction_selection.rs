@@ -28,6 +28,10 @@ pub(super) struct Round {
 }
 
 impl Round {
+    pub(super) fn id(&self, day: NaiveDate) -> String {
+        format!("{day}-{}", self.parts.last().unwrap().1.timestamp_micros())
+    }
+
     pub(super) fn records(&self) -> impl Iterator<Item = &CurrentAuctionObservation> {
         self.parts.iter().flat_map(|(batch, _)| batch.records())
     }
@@ -369,7 +373,7 @@ fn write_snapshot(
         })
         .collect();
     let payload = serde_json::json!({
-        "version":2,"date":day,"round_id":format!("{day}-{}",received.timestamp_micros()),
+        "version":2,"date":day,"round_id":batch.id(day),
         "parts":parts,"received_at":received,
         "verified_empty":rows.is_empty(),"requested":requested,
         "frozen_at":frozen,"top2":top2,"trend_top2":trend_top2,"rows":rows,
