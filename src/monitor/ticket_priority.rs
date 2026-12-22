@@ -180,7 +180,9 @@ fn board_score(conn: &mut SqliteConnection, code: &str, as_of: &str) -> Option<f
         "SELECT MAX(b.change_pct) AS change_pct \
          FROM board_ranking_daily b \
          JOIN stock_concepts s ON 1=1 \
-         WHERE b.trade_date = ? AND b.rank_fid = 'f3' \
+         WHERE b.trade_date = ?1 AND b.rank_fid = 'f3'
+           AND datetime(b.fetched_at,'+8 hours') >= ?1 || ' 15:00:00'
+           AND datetime(b.fetched_at,'+8 hours') < datetime(?1,'+1 day') \
            AND s.code = ? \
            AND instr(s.concepts, b.board_name) > 0",
     )

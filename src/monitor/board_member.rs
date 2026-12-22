@@ -262,6 +262,7 @@ pub fn members_of(
 /// 当日板块榜的板块条目。
 #[derive(Debug, Clone)]
 pub struct RankingBoard {
+    pub board_code: String,
     pub rank_position: i32,
     pub board_name: String,
     pub change_pct: Option<f64>,
@@ -309,6 +310,8 @@ pub fn load_ranking_boards(
 
     #[derive(QueryableByName)]
     struct Row {
+        #[diesel(sql_type = Text)]
+        board_code: String,
         #[diesel(sql_type = diesel::sql_types::Integer)]
         rank_position: i32,
         #[diesel(sql_type = Text)]
@@ -318,7 +321,7 @@ pub fn load_ranking_boards(
     }
 
     let rows: Vec<Row> = diesel::sql_query(
-        "SELECT MIN(rank_position) AS rank_position, board_name, MAX(change_pct) AS change_pct \
+        "SELECT MIN(rank_position) AS rank_position, MAX(board_code) AS board_code, board_name, MAX(change_pct) AS change_pct \
            FROM board_ranking_daily \
           WHERE trade_date = ?1 AND rank_position < ?2 \
           GROUP BY board_name ORDER BY rank_position",
@@ -331,6 +334,7 @@ pub fn load_ranking_boards(
     Ok(rows
         .into_iter()
         .map(|row| RankingBoard {
+            board_code: row.board_code,
             rank_position: row.rank_position,
             board_name: row.board_name,
             change_pct: row.change_pct,
@@ -363,35 +367,58 @@ pub async fn build_from_ranking(
     create_schema(&mut conn).map_err(|e| e.to_string())?;
 
     for board in &boards {
-        let candidates = [
-            (format!("tdx:concept:{}", board.board_name), "concept"),
-            (format!("tdx:industry:{}", board.board_name), "industry"),
-        ];
+        let mut candidates = Vec::new();
+        if board.board_code.starts_with("BK") {
+            candidates.push((board.board_code.clone(), "industry"));
+        }
+        candidates.push((format!("tdx:concept:{}", board.board_name), "concept"));
+        candidates.push((format!("tdx:industry:{}", board.board_name), "industry"));
         let mut landed = None;
         let mut last_error = String::new();
 
         for (board_code, kind) in candidates {
-            match bridge.board_constituents_by_board_async(&board_code, limit).await {
+            let cap = if board_code.starts_with("BK") {
+                limit.min(4000)
+            } else {
+                limit
+            };
+            match bridge
+                .board_constituents_by_board_async(&board_code, cap)
+                .await
+            {
                 Ok(GatewayBatch::Available { records, .. }) if !records.is_empty() => {
-                    let mut written = 0usize;
-                    for record in &records {
-                        diesel::sql_query(
-                            "INSERT INTO board_member \
-                              (board_code, board_name, kind, instrument_code) \
-                             VALUES (?, ?, ?, ?) \
-                             ON CONFLICT(board_code, instrument_code) DO UPDATE SET \
-                               board_name = excluded.board_name, \
-                               kind = excluded.kind, \
-                               updated_at = CURRENT_TIMESTAMP",
-                        )
-                        .bind::<Text, _>(board_code.clone())
-                        .bind::<Text, _>(board.board_name.clone())
-                        .bind::<Text, _>(kind.to_owned())
-                        .bind::<Text, _>(record.instrument_code.clone())
-                        .execute(&mut conn)
-                        .map_err(|e| format!("写入 {board_code} 失败: {e}"))?;
-                        written += 1;
+                    if records.len() >= cap as usize {
+                        last_error = format!("{board_code} 达到请求上限 {cap}，无法确认完整性");
+                        continue;
                     }
+                    let codes: std::collections::BTreeSet<_> =
+                        records.iter().map(|r| &r.instrument_code).collect();
+                    if codes.len() != records.len()
+                        || codes
+                            .iter()
+                            .any(|c| c.len() != 6 || !c.bytes().all(|b| b.is_ascii_digit()))
+                    {
+                        last_error = format!("{board_code} 成分重复或代码无效");
+                        continue;
+                    }
+                    let codes = serde_json::to_string(&codes).map_err(|e| e.to_string())?;
+                    let written = conn
+                        .transaction::<_, diesel::result::Error, _>(|conn| {
+                            // 本次有完整新名单才替换，避免昨日退出成分参与今日排名。
+                            diesel::sql_query("DELETE FROM board_member WHERE board_code = ?")
+                                .bind::<Text, _>(&board_code)
+                                .execute(conn)?;
+                            diesel::sql_query(
+                            "INSERT INTO board_member (board_code,board_name,kind,instrument_code)
+                             SELECT ?1,?2,?3,value FROM json_each(?4)",
+                        )
+                        .bind::<Text, _>(&board_code)
+                        .bind::<Text, _>(&board.board_name)
+                        .bind::<Text, _>(kind)
+                        .bind::<Text, _>(codes)
+                        .execute(conn)
+                        })
+                        .map_err(|e| format!("写入 {board_code} 失败: {e}"))?;
                     landed = Some((board_code, written));
                     break;
                 }

@@ -351,11 +351,15 @@ fn render_board_header(conn: &mut SqliteConnection, as_of: &str) -> String {
 ///
 /// 不再按 `kind='concept'` 过滤——`board_ranking_daily` 的榜单里概念与行业
 /// 混排，只查 concept 会让行业票永远匹配不到 top10。
-fn load_sectors(conn: &mut SqliteConnection) -> HashMap<String, Vec<String>> {
-    let rows: Vec<SectorRow> =
-        diesel::sql_query("SELECT instrument_code, board_name FROM board_member")
-            .load(conn)
-            .unwrap_or_default();
+fn load_sectors(conn: &mut SqliteConnection, as_of: &str) -> HashMap<String, Vec<String>> {
+    let rows: Vec<SectorRow> = diesel::sql_query(
+        "SELECT DISTINCT instrument_code, board_name FROM board_member
+                   WHERE datetime(updated_at,'+8 hours') >= ?1 || ' 15:00:00'
+                     AND datetime(updated_at,'+8 hours') < datetime(?1,'+1 day')",
+    )
+    .bind::<Text, _>(as_of)
+    .load(conn)
+    .unwrap_or_default();
 
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     for row in rows {
@@ -375,7 +379,9 @@ fn active_boards(conn: &mut SqliteConnection, as_of: &str, top_n: i64) -> Vec<St
     }
     let rows: Vec<NameRow> = diesel::sql_query(
         "SELECT board_name FROM board_ranking_daily \
-          WHERE trade_date = ? ORDER BY rank_position LIMIT ?",
+          WHERE trade_date = ?1 AND rank_position < ?2 AND rank_fid IN ('f3','f62')
+            AND datetime(fetched_at,'+8 hours') >= ?1 || ' 15:00:00'
+            AND datetime(fetched_at,'+8 hours') < datetime(?1,'+1 day')",
     )
     .bind::<Text, _>(as_of.to_owned())
     .bind::<BigInt, _>(top_n)
@@ -534,7 +540,8 @@ pub fn render_plan_if_ready(
 
     // 持仓：只读 open。`load_positions` 已按 status 过滤，这里不再重复判断
     // （`PositionStatus` 只有 Holding/Watching，没有 Open 变体）。
-    let holdings = crate::portfolio::load_positions().unwrap_or_default();
+    let holdings = crate::portfolio::load_positions_from(db)
+        .map_err(|e| format!("持仓读取失败，暂停生成计划: {e}"))?;
     let holding_codes: HashSet<String> = holdings.iter().map(|p| p.code.clone()).collect();
 
     // 观察池：active ticket 里排除已持仓的（持仓走另一段）。
@@ -573,9 +580,9 @@ pub fn render_plan_if_ready(
         return Ok(None);
     }
 
-    let t1_locked = crate::monitor::trade_ledger::today_bought_quantities(db).unwrap_or_default();
+    let t1_locked = crate::monitor::trade_ledger::today_bought_quantities(db)?;
 
-    let sectors = load_sectors(&mut conn);
+    let sectors = load_sectors(&mut conn, as_of);
     // 批 2.8（拓 4.1）：当日退潮板块名。持仓/观察票若属于这些板块，正文逐票标注
     // 「所属板块退潮」——这是「板块还在不在」的直接证据，不额外算分。
     let fading_boards: HashSet<String> = diesel::sql_query(
@@ -744,9 +751,11 @@ pub fn render_plan_if_ready(
             // C 规则：所属板块全部退出当日 top N → 退出候选。
             // 新闻催化票不受板块约束（它的理由是新闻，不是板块轮动）。
             if source.as_str() != "news_catalyst" {
-                // 查不到板块记录时**保留**：`board_member` 只覆盖成分拉取成功的
-                // 板块（今天 top10 里水域改革/鸿蒙概念/基因测序/科创50 四个拉取
-                // 失败），把「查不到」当成「已退潮」会误杀这些板块的票。
+                // 当日名单或榜单未到齐时只暂停推荐，不据此判定板块退潮。
+                if active_set.is_empty() || !sectors.contains_key(code) {
+                    excluded += 1;
+                    continue;
+                }
                 let still_active = sectors
                     .get(code)
                     .map(|boards| boards.iter().any(|board| active_set.contains(board)))
@@ -851,6 +860,23 @@ pub fn render_plan_if_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_holdings_cannot_be_rendered_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DatabaseManager::open_isolated_for_test(dir.path().join("TEST_CODE_missing.db"))
+            .unwrap();
+        let mut conn = db.get_conn().unwrap();
+        diesel::sql_query("DROP TABLE stock_position")
+            .execute(&mut conn)
+            .unwrap();
+        drop(conn);
+        let result = render_plan_if_ready(&db, "2026-12-22", true);
+        assert!(
+            matches!(result, Err(ref message) if message.contains("持仓")),
+            "{result:?}"
+        );
+    }
 
     #[test]
     fn plan_date_uses_next_trading_day() {

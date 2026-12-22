@@ -124,8 +124,13 @@ pub fn load_positions_with_source_time(
 ) -> Result<(Vec<Position>, Option<chrono::DateTime<chrono::Local>>), String> {
     let db = crate::database::DatabaseManager::try_get()
         .ok_or_else(|| "DB 未初始化，无法加载持仓".to_string())?;
+    Ok((load_positions_from(db)?, local_projection_source_time()))
+}
+
+pub(crate) fn load_positions_from(
+    db: &crate::database::DatabaseManager,
+) -> Result<Vec<Position>, String> {
     let records = db.get_all_open_positions().map_err(|e| e.to_string())?;
-    let source_time = local_projection_source_time();
     let positions = records
         .into_iter()
         .map(|r| -> Result<Position, String> {
@@ -173,7 +178,7 @@ pub fn load_positions_with_source_time(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    Ok((positions, source_time))
+    Ok(positions)
 }
 
 /// 从环境变量加载自选（尝试解析真实名称）

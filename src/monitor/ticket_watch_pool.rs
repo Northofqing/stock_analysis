@@ -10,11 +10,6 @@
 //! 为什么能直接做：该表近 30 天 890 条记录 **全部带 target_code**（实测），
 //! 等于现成的"新闻→个股"映射，不需要另外做实体识别。
 //!
-//! "板块轮动"那一路暂未接：`board_rotation_daily` 表结构完整（板块 + 新闻标题 +
-//! 成分股 JSON），但 `save_board_rotations` **只有定义与测试、零生产调用**，
-//! 数据停在 2026-07-16。要接它需要组装三源（板块排名 + 板块成分 + 新闻），
-//! 属独立工作项，不在本模块内假装已支持。
-//!
 //! 幂等与写入安全：
 //! - 已活跃的票不重复开票，只追加一条 catalyst 事件；
 //! - `dry_run=true` 时只打印、不写库（首次运行先看它会开哪些票）。
@@ -331,7 +326,7 @@ pub fn collect_news_catalysts(
     Ok((scanned, ordered))
 }
 
-/// 板块轮动候选：当日板块榜 top N → 反查成分股 → 按上一完整交易日涨幅挑每板块前 M。
+/// 板块轮动候选：当日板块榜 top N → 反查成分股 → 按当日有效涨幅挑每板块前 M。
 ///
 /// 数据依赖 `board_member`（板块←成分股反查表，由 `board_member_build` 建）。
 /// 板块榜的 `board_name` 与 TDX 板块名同名（「大飞机」「半导体」…），按名 join。
@@ -352,6 +347,7 @@ pub fn collect_news_catalysts(
 /// 选出来的是「3 天前涨过一波」的票。这个结构用来把实时涨幅注入排序。
 #[derive(Debug, Clone)]
 pub struct LiveSnapshot {
+    pub partial: bool,
     /// code → 当日实时涨跌幅（%）
     pub pct_by_code: std::collections::HashMap<String, f64>,
     /// note 里的口径标签，例如「盘中14:50」
@@ -395,138 +391,75 @@ fn collect_board_picks(
 
     let mut conn = db.get_conn().map_err(|e| e.to_string())?;
 
+    // CURRENT_TIMESTAMP 存 UTC。盘中只读本轮窗口，盘后只读收盘后的快照。
+    let start = if live.is_some() {
+        "14:50:00"
+    } else {
+        "15:00:00"
+    };
+    let first = format!("{board_date} {start}");
     let boards: Vec<BoardRow> = diesel::sql_query(
-        "SELECT board_name, MIN(rank_position) AS rank_position, MAX(change_pct) AS change_pct \
-           FROM board_ranking_daily \
-          WHERE trade_date = ?1 AND rank_fid = ?2 AND rank_position < ?3 \
-          GROUP BY board_name \
-          ORDER BY rank_position",
+        "SELECT board_name, MIN(rank_position) AS rank_position, MAX(change_pct) AS change_pct
+           FROM board_ranking_daily
+          WHERE trade_date = ?1 AND rank_fid = ?2 AND rank_position < ?3
+            AND datetime(fetched_at,'+8 hours') >= ?4
+            AND datetime(fetched_at,'+8 hours') < datetime(?1,'+1 day')
+          GROUP BY board_name ORDER BY rank_position, board_name",
     )
-    .bind::<diesel::sql_types::Text, _>(board_date.to_owned())
-    .bind::<diesel::sql_types::Text, _>(rank_fid.to_owned())
+    .bind::<Text, _>(board_date)
+    .bind::<Text, _>(rank_fid)
     .bind::<diesel::sql_types::Integer, _>(top_boards as i32)
+    .bind::<Text, _>(&first)
     .load(&mut *conn)
     .map_err(|e| format!("{label}榜查询失败: {e}"))?;
-
     let scanned = boards.len();
-    if boards.is_empty() {
+    if scanned == 0 {
         return Ok((0, Vec::new()));
     }
 
     #[derive(QueryableByName)]
     struct MemberRow {
-        #[diesel(sql_type = diesel::sql_types::Text)]
+        #[diesel(sql_type = Text)]
         board_name: String,
-        #[diesel(sql_type = diesel::sql_types::Text)]
+        #[diesel(sql_type = Text)]
         instrument_code: String,
         #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Double>)]
         pct_chg: Option<f64>,
     }
 
-    // 两种取成员方式：
-    // - 盘后（live=None）：join 当日（或最近样本足够的）日线取涨幅；
-    // - 盘中（live=Some）：当日日线还没落库，join 会返回 0 行 —— 直接读 board_member，
-    //   涨幅用实时行情覆盖（缺失留 None，不补 0）。
-    let (rows, price_label): (Vec<MemberRow>, String) = match live {
-        Some(snapshot) => {
-            #[derive(QueryableByName)]
-            struct MemberCodeRow {
-                #[diesel(sql_type = diesel::sql_types::Text)]
-                board_name: String,
-                #[diesel(sql_type = diesel::sql_types::Text)]
-                instrument_code: String,
-            }
-            let base: Vec<MemberCodeRow> =
-                diesel::sql_query("SELECT board_name, instrument_code FROM board_member")
-                    .load(&mut *conn)
-                    .map_err(|e| format!("{label}板块成分查询失败: {e}"))?;
-            let rows = base
-                .into_iter()
-                .map(|row| MemberRow {
-                    pct_chg: effective_pct(Some(snapshot), &row.instrument_code, None),
-                    board_name: row.board_name,
-                    instrument_code: row.instrument_code,
-                })
-                .collect();
-            (rows, snapshot.label.clone())
-        }
-        None => {
-            #[derive(QueryableByName)]
-            struct DateRow {
-                #[diesel(sql_type = diesel::sql_types::Text)]
-                date: String,
-            }
-            let price_date: Option<String> = diesel::sql_query(
-                "SELECT date FROM stock_daily WHERE date <= ?1 \
-                  GROUP BY date HAVING COUNT(*) >= 50 ORDER BY date DESC LIMIT 1",
-            )
-            .bind::<diesel::sql_types::Text, _>(board_date.to_owned())
-            .load::<DateRow>(&mut *conn)
-            .map_err(|e| format!("日线日期查询失败: {e}"))?
-            .into_iter()
-            .next()
-            .map(|row| row.date);
-            let Some(price_date) = price_date else {
-                return Ok((scanned, Vec::new()));
-            };
-            let rows: Vec<MemberRow> = diesel::sql_query(
-                "SELECT m.board_name, m.instrument_code, d.pct_chg \
-                   FROM board_member m \
-                   JOIN stock_daily d ON d.code = m.instrument_code AND d.date = ?1",
-            )
-            .bind::<diesel::sql_types::Text, _>(price_date.clone())
-            .load(&mut *conn)
-            .map_err(|e| format!("板块成分查询失败: {e}"))?;
-            (rows, price_date)
-        }
-    };
-
-    // code → 当日涨跌幅，给东财成分股补 pct_chg 用（那些票不在 board_member 里）。
-    let pct_by_code: std::collections::HashMap<String, f64> = rows
-        .iter()
-        .filter_map(|row| row.pct_chg.map(|pct| (row.instrument_code.clone(), pct)))
-        .collect();
-
-    let wanted: std::collections::HashSet<&str> = boards
-        .iter()
-        .map(|board| board.board_name.as_str())
-        .collect();
-
-    let mut by_board: std::collections::HashMap<String, Vec<MemberRow>> =
-        std::collections::HashMap::new();
-    for row in rows {
-        if !wanted.contains(row.board_name.as_str()) {
-            continue;
-        }
+    // 先固定成分集合，缺价保留在分母内。实时与收盘取价互斥。
+    let names = serde_json::to_string(&boards.iter().map(|b| &b.board_name).collect::<Vec<_>>())
+        .map_err(|e| e.to_string())?;
+    let extra = serde_json::to_string(eastmoney_members).map_err(|e| e.to_string())?;
+    let rows: Vec<MemberRow> = diesel::sql_query(
+        "WITH members AS (
+           SELECT board_name,instrument_code FROM board_member
+            WHERE datetime(updated_at,'+8 hours') >= ?1
+              AND datetime(updated_at,'+8 hours') < datetime(?2,'+1 day')
+           UNION
+           SELECT b.key, c.value FROM json_each(?3) b, json_each(b.value) c
+         )
+         SELECT m.board_name,m.instrument_code,d.pct_chg
+           FROM members m LEFT JOIN stock_daily d
+             ON d.code=m.instrument_code AND d.date=?2 AND ?4=0
+            AND d.close>0 AND d.volume>0 AND COALESCE(d.is_suspended,0)=0
+          WHERE m.board_name IN (SELECT value FROM json_each(?5))",
+    )
+    .bind::<Text, _>(&first)
+    .bind::<Text, _>(board_date)
+    .bind::<Text, _>(extra)
+    .bind::<diesel::sql_types::Integer, _>(i32::from(live.is_some()))
+    .bind::<Text, _>(names)
+    .load(&mut *conn)
+    .map_err(|e| format!("{label}成分与行情查询失败: {e}"))?;
+    let price_label = live.map(|s| s.label.as_str()).unwrap_or(board_date);
+    let mut by_board = std::collections::HashMap::<String, Vec<MemberRow>>::new();
+    for mut row in rows {
+        row.pct_chg = effective_pct(live, &row.instrument_code, row.pct_chg);
         by_board
             .entry(row.board_name.clone())
             .or_default()
             .push(row);
-    }
-
-    // 东财板块成分（BK 码 → ExternalV1 Eastmoney 臂）：board_member 是 TDX 体系，
-    // 板块名和行业榜（生猪养殖/电视广播Ⅲ）对不上，实测交集为 0。这条来源由调用方
-    // 按当日榜单 top 板块实时拉取，pct_chg 从同一天日线补（缺失留 None，BR-222）。
-    for (board_name, codes) in eastmoney_members {
-        if !wanted.contains(board_name.as_str()) {
-            continue;
-        }
-        let entry = by_board.entry(board_name.clone()).or_default();
-        let existing: std::collections::HashSet<String> = entry
-            .iter()
-            .map(|row| row.instrument_code.clone())
-            .collect();
-        for code in codes {
-            if existing.contains(code) {
-                continue;
-            }
-            let pct_chg = pct_by_code.get(code).copied();
-            entry.push(MemberRow {
-                board_name: board_name.clone(),
-                instrument_code: code.clone(),
-                pct_chg,
-            });
-        }
     }
 
     let mut candidates: Vec<PoolCandidate> = Vec::new();
@@ -534,17 +467,25 @@ fn collect_board_picks(
         let Some(mut members) = by_board.remove(&board.board_name) else {
             continue;
         };
-        // 盘中排名只比较本轮拿到实时报价的成分股，缺价的龙头也不能占名额。
-        if live.is_some() {
-            members.retain(|member| member.pct_chg.is_some_and(f64::is_finite));
+        let total = members.len();
+        members.retain(|member| {
+            is_valid_code(&member.instrument_code) && member.pct_chg.is_some_and(f64::is_finite)
+        });
+        if members.len() * 100 < total * 85 {
+            log::warn!(
+                "[观察池] 跳过{} {} 行情覆盖 {}/{}",
+                label,
+                board.board_name,
+                members.len(),
+                total
+            );
+            continue;
         }
-        // 排序：今日涨停优先，其次按涨幅降序，涨幅缺失的排最后（BR-222：不补 0）。
-        //
-        // 2026-10-21 改动原因：原逻辑只看「上一交易日涨幅」。stock_daily 当天常常
-        // 只有几十只票（10-19 47 只 / 10-20 46 只），price_date 会退到 5 天前，
-        // 于是选出来的是「5 天前涨过一波」的票——10-21 选中 002976 瑞玛精密
-        //（10-16 +9.52%，之后两天跌 9%），而当天真正封板的 002929/002313/002792
-        // 一只都没进。涨停集合由调用方实时拉 LimitPools 传入，不依赖日线。
+        let limit = if live.is_some_and(|s| s.partial) || members.len() * 100 < total * 95 {
+            per_board.min(1)
+        } else {
+            per_board
+        };
         members.sort_by(|a, b| {
             let a_limit = a
                 .pct_chg
@@ -570,15 +511,13 @@ fn collect_board_picks(
                         .partial_cmp(&a.pct_chg)
                         .unwrap_or(std::cmp::Ordering::Equal),
                 )
+                .then_with(|| a.instrument_code.cmp(&b.instrument_code))
         });
         let pct_text = board
             .change_pct
             .map(|value| format!("{value:+.2}%"))
             .unwrap_or_else(|| "涨幅缺失".to_owned());
-        for member in members.into_iter().take(per_board) {
-            if !is_valid_code(&member.instrument_code) {
-                continue;
-            }
+        for member in members.into_iter().take(limit) {
             let leader_pct = member
                 .pct_chg
                 .map(|value| format!("{value:+.2}%"))
@@ -617,7 +556,7 @@ fn collect_board_picks(
     Ok((scanned, candidates))
 }
 
-/// 板块轮动路：当日涨幅榜（`f3`）top N → 成分股 → 按上一完整交易日涨幅挑每板块前 M。
+/// 板块轮动路：当日涨幅榜（`f3`）top N → 成分股 → 按当日有效涨幅挑每板块前 M。
 pub fn collect_board_rotation(
     db: &DatabaseManager,
     business_date: &str,
@@ -652,8 +591,7 @@ fn previous_trading_day_text(business_date: &str) -> Result<String, String> {
 
 /// 资金流路（批 2.3 / 拓 7）：`f62` 主力净流入榜 top N → 成分股 → 每板块前 M。
 ///
-/// 取**当日**榜（`board_ranking_daily` 15:30 已写）；若最新 f62 既不是当日、
-/// 也不是上一交易日，显式报 source unavailable，**不**拿旧榜当当日资金流。
+/// 取**当日**榜（`board_ranking_daily` 15:30 已写）；历史资金榜可供复盘，不参与当日选票。
 /// 10-21 之前 f62 无数据 → 返回 0，不补造。
 pub fn collect_money_flow_boards(
     db: &DatabaseManager,
@@ -673,23 +611,26 @@ pub fn collect_money_flow_boards(
     let prev: Option<String> = {
         let mut conn = db.get_conn().map_err(|e| e.to_string())?;
         diesel::sql_query(
-            "SELECT MAX(trade_date) AS trade_date FROM board_ranking_daily \
-              WHERE rank_fid = 'f62' AND trade_date <= ?1",
+            "SELECT trade_date FROM board_ranking_daily \
+              WHERE rank_fid = 'f62' AND trade_date <= ?1 ORDER BY trade_date DESC LIMIT 1",
         )
         .bind::<diesel::sql_types::Text, _>(business_date.to_owned())
         .get_result::<DateRow>(&mut *conn)
-        .ok()
+        .optional()
+        .map_err(|e| format!("资金榜日期查询失败: {e}"))?
         .map(|row| row.trade_date)
     };
     let Some(prev) = prev else {
         return Ok((0, Vec::new()));
     };
-    // 2026-11-23 用户拍板 A：收盘后（观察池 15:40）允许使用**当日** f62，
-    // 不再强制上一交易日；只拒绝更旧的榜，避免拿隔日资金流冒充当日。
-    let expected = previous_trading_day_text(business_date)?;
-    if prev != expected && prev != business_date {
+    if prev != business_date {
+        let usage = if prev == previous_trading_day_text(business_date)? {
+            "仅供昨日对照"
+        } else {
+            "已过期"
+        };
         return Err(format!(
-            "f62 榜最新 {prev}，需要当日 {business_date} 或上一交易日 {expected}（陈旧，不能当当日资金流）"
+            "f62 榜最新 {prev}，{usage}，跳过 {business_date} 资金选股"
         ));
     }
     collect_board_picks(
@@ -748,13 +689,22 @@ pub fn build_watch_pool(
 ) -> Result<WatchPoolReport, String> {
     let lookback = lookback_days.unwrap_or(DEFAULT_LOOKBACK_DAYS);
     let mut source_errors: Vec<String> = Vec::new();
-    let (scanned_rows, mut candidates, news_health) = match collect_news_catalysts(db, business_date, lookback) {
-        Ok((rows, candidates)) => (rows, candidates, SourceHealth::Available),
-        Err(error) => {
-            source_errors.push(format!("新闻来源不可用: {error}"));
-            (0, Vec::new(), SourceHealth::Unavailable)
-        }
-    };
+    let (scanned_rows, mut candidates, news_health) =
+        match collect_news_catalysts(db, business_date, lookback) {
+            Ok((rows, candidates)) => (rows, candidates, SourceHealth::Available),
+            Err(error) => {
+                source_errors.push(format!("新闻来源不可用: {error}"));
+                (0, Vec::new(), SourceHealth::Unavailable)
+            }
+        };
+    if let Some(snapshot) = live {
+        candidates.retain(|item| {
+            snapshot
+                .pct_by_code
+                .get(&item.code)
+                .is_some_and(|v| v.is_finite())
+        });
+    }
     let news_count = candidates.len();
 
     // 第二路：板块轮动（board_ranking_daily top N → board_member 成分股）。
@@ -794,7 +744,7 @@ pub fn build_watch_pool(
         }
     }
 
-    // 第三路：资金流（f62 前一交易日主力净流入榜）。与板块路同一套成分/排序口径，
+    // 第三路：资金流（f62 当日主力净流入榜）。与板块路同一套成分/排序口径，
     // 只是榜不同 —— 两条榜可能选到同一只票，合并进同一条 note（hits 累加）。
     let (mf_scanned, mf_candidates, mf_health) = match collect_money_flow_boards(
         db,
@@ -945,10 +895,67 @@ pub fn build_watch_pool(
 mod tests {
     use super::*;
 
+    #[test]
+    fn closing_board_requires_its_own_day_prices_fresh_members_and_adequate_coverage() {
+        use diesel::connection::SimpleConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            DatabaseManager::open_isolated_for_test(dir.path().join("TEST_CODE_pool.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        crate::monitor::board_member::create_schema(&mut conn).unwrap();
+        conn.batch_execute(
+            "CREATE TABLE IF NOT EXISTS board_ranking_daily(
+               trade_date TEXT,rank_fid TEXT,board_code TEXT,board_name TEXT,rank_position INTEGER,
+               change_pct REAL,main_inflow REAL,fetched_at TEXT);
+             INSERT INTO board_ranking_daily(trade_date,rank_fid,board_code,board_name,rank_position,change_pct,fetched_at)
+             VALUES('2026-12-22','f3','gn_1','甲',0,3,'2026-12-22 07:31:00');
+             INSERT INTO board_member VALUES
+               ('A','甲','concept','600001','2026-12-22 07:40:00'),
+               ('A','甲','concept','600002','2026-12-22 07:40:00'),
+               ('A','甲','concept','600003','2026-12-21 07:40:00');
+             WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<50)
+             INSERT INTO stock_daily(code,date,close,volume,pct_chg)
+               SELECT printf('%06d',600000+x),'2026-12-21',10,100,5 FROM n;",
+        ).unwrap();
+        let pick = || {
+            collect_board_rotation(
+                &db,
+                "2026-12-22",
+                10,
+                3,
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                None,
+            )
+            .unwrap()
+            .1
+        };
+        assert!(pick().is_empty(), "不能回退到昨日的全市场快照");
+        conn.batch_execute(
+            "INSERT INTO stock_daily(code,date,close,volume,pct_chg)
+            VALUES('600001','2026-12-22',10,100,2),('600003','2026-12-22',10,100,9);",
+        )
+        .unwrap();
+        assert!(pick().is_empty(), "当日成分只覆盖一半");
+        conn.batch_execute(
+            "INSERT INTO stock_daily(code,date,close,volume,pct_chg)
+            VALUES('600002','2026-12-22',10,100,4);",
+        )
+        .unwrap();
+        let rows = pick();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].code, "600002");
+        conn.batch_execute("UPDATE board_ranking_daily SET fetched_at='2026-12-22 03:00:00';")
+            .unwrap();
+        assert!(pick().is_empty(), "早盘榜不能冒充收盘榜");
+    }
+
     fn live_snapshot(value: f64) -> LiveSnapshot {
         let mut pct_by_code = std::collections::HashMap::new();
         pct_by_code.insert("000001".to_string(), value);
         LiveSnapshot {
+            partial: false,
             pct_by_code,
             label: "盘中14:50".to_string(),
             source: "board_rotation_pm",

@@ -58,12 +58,19 @@ pub fn selection_window(time: chrono::NaiveTime) -> bool {
         .contains(&time)
 }
 
-fn require_live_quotes(date: &str, now: chrono::NaiveDateTime, count: usize) -> Result<(), String> {
+fn require_live_quotes(
+    date: &str,
+    now: chrono::NaiveDateTime,
+    count: usize,
+    requested: usize,
+) -> Result<(), String> {
     if date != now.date().to_string() || !selection_window(now.time()) {
         return Err(format!("盘中选票已过采集窗口 date={date} now={now}"));
     }
-    if count == 0 {
-        return Err("成分股无有效实时报价，跳过盘中入池和推送".to_owned());
+    if requested == 0 || count * 100 < requested * 85 {
+        return Err(format!(
+            "盘中行情覆盖 {count}/{requested}，不足 85%，暂停新增和推送"
+        ));
     }
     Ok(())
 }
@@ -75,8 +82,10 @@ pub async fn run(db: &DatabaseManager, date: &str) -> Result<IntradayReport, Str
     board_report.log();
 
     // 2) 当日榜单 top 板块 → 成分股（TDX 目录）。
-    if let Err(error) = board_member::build_from_ranking(db, date, TOP_BOARDS, 10_000).await {
-        log::warn!("[盘中选票] 板块成分建表失败（继续用已有成分）: {error}");
+    let members = board_member::build_from_ranking(db, date, TOP_BOARDS, 10_000).await?;
+    members.log();
+    if members.boards_ok == 0 {
+        return Err("本轮无完整板块成分，暂停盘中选票".into());
     }
 
     // 3) 涨停池 + 板块龙头：与盘后 15:40 同一口径，失败不阻断。
@@ -87,13 +96,23 @@ pub async fn run(db: &DatabaseManager, date: &str) -> Result<IntradayReport, Str
     let codes = member_codes(db, date)?;
     let (pct_by_code, quote_coverage) = fetch_pct_map(&codes).await;
     let quoted = quote_coverage.accepted;
-    require_live_quotes(date, chrono::Local::now().naive_local(), quoted)?;
+    require_live_quotes(
+        date,
+        chrono::Local::now().naive_local(),
+        quoted,
+        quote_coverage.requested,
+    )?;
+    let partial = quoted * 100 < quote_coverage.requested * 95;
+    if partial {
+        log::warn!("[盘中选票] 报价覆盖不足 95%，每板块最多观察一只，不生成即时入场提醒");
+    }
 
     // 5) 用实时涨幅建池（source=board_rotation_pm）。
     let live = ticket_watch_pool::LiveSnapshot {
         pct_by_code,
         label: INTRADAY_LABEL.to_string(),
         source: INTRADAY_SOURCE,
+        partial,
     };
     let empty_members: HashMap<String, Vec<String>> = HashMap::new();
     let report = ticket_watch_pool::build_watch_pool(
@@ -107,6 +126,18 @@ pub async fn run(db: &DatabaseManager, date: &str) -> Result<IntradayReport, Str
         Some(&live),
     )?;
     report.log();
+
+    if partial {
+        return Ok(IntradayReport {
+            boards: board_report.f3_count,
+            member_codes: codes.len(),
+            quoted,
+            quote_coverage,
+            candidates: report.candidates,
+            opened: report.opened,
+            picks: Vec::new(),
+        });
+    }
 
     // 6) 有买点的票立刻给入场区间（observing → entry_proposed），当日可执行。
     match ticket_entry_proposal::propose_for_observing(db, date) {
@@ -186,7 +217,9 @@ fn member_codes(db: &DatabaseManager, date: &str) -> Result<Vec<String>, String>
            FROM board_member m \
            JOIN board_ranking_daily r \
              ON r.board_name = m.board_name AND r.trade_date = ?1 \
-          WHERE r.rank_position < ?2 AND r.rank_fid IN ('f3','f62')",
+          WHERE r.rank_position < ?2 AND r.rank_fid IN ('f3','f62')
+           AND datetime(r.fetched_at,'+8 hours') BETWEEN ?1 || ' 14:50:00' AND ?1 || ' 14:59:59'
+           AND datetime(m.updated_at,'+8 hours') BETWEEN ?1 || ' 14:50:00' AND ?1 || ' 14:59:59'",
     )
     .bind::<Text, _>(date.to_owned())
     .bind::<Integer, _>(TOP_BOARDS as i32)
@@ -302,12 +335,15 @@ mod tests {
     fn intraday_selection_needs_live_prices_before_close() {
         let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
         let check =
-            |h, m, n| require_live_quotes("2026-12-21", day.and_hms_opt(h, m, 0).unwrap(), n);
-        assert!(check(14, 49, 50).is_err());
-        assert!(check(14, 50, 1).is_ok());
+            |h, m, n| require_live_quotes("2026-12-21", day.and_hms_opt(h, m, 0).unwrap(), n, 100);
+        assert!(check(14, 49, 100).is_err());
+        assert!(check(14, 50, 1).is_err());
+        assert!(check(14, 50, 84).is_err());
+        assert!(check(14, 50, 85).is_ok());
+        assert!(check(14, 50, 100).is_ok());
         assert!(check(14, 55, 0).is_err());
-        assert!(check(15, 0, 50).is_err());
-        assert!(check(21, 8, 50).is_err());
+        assert!(check(15, 0, 100).is_err());
+        assert!(check(21, 8, 100).is_err());
     }
 
     #[test]
