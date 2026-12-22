@@ -102,10 +102,7 @@ pub fn render_selection_notice(
     if rows.is_empty() {
         return Ok(None);
     }
-    let mut text = format!(
-        "【观察池入选 {business_date}】15:40 新入选 {} 只\n",
-        rows.len()
-    );
+    let mut text = format!("【观察池入选 {business_date}】当日入池 {} 只\n", rows.len());
     // 票名不在 ticket_lifecycle 里：按持仓/快照/推送/stock_name/F10 的既有
     // `resolve_name` 顺序取，避免摘要只剩代码。名称确实缺失时不编造。
     let mut resolved = Vec::with_capacity(rows.len());

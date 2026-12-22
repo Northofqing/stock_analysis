@@ -179,110 +179,116 @@ pub async fn capture(db: &DatabaseManager, date: &str) -> Result<MarketSnapshot,
 
     let mut conn = db.get_conn().map_err(|error| error.to_string())?;
     ensure_schema(&mut conn)?;
-    conn.transaction::<(), diesel::result::Error, _>(|conn| {
+    // 清旧、写明细与阶段快照必须原子提交，避免重启时读到半个涨停池。
+    conn.transaction::<_, diesel::result::Error, _>(|conn| {
         diesel::sql_query("DELETE FROM limit_up_pool_daily WHERE trade_date = ?1")
-            .bind::<Text, _>(date.to_owned())
+            .bind::<Text, _>(date)
             .execute(conn)?;
-        Ok(())
-    })
-    .map_err(|error| format!("清旧快照失败: {error}"))?;
-
-    let mut max_streak = 0u32;
-    let mut broken = 0usize;
-    for entry in &entries {
-        let streak = entry.streak.map(|value| value.get()).unwrap_or(0);
-        max_streak = max_streak.max(streak);
-        if entry.break_count.unwrap_or(0) > 0 {
-            broken += 1;
-        }
-        diesel::sql_query(
-            "INSERT OR REPLACE INTO limit_up_pool_daily \
+        for entry in &entries {
+            diesel::sql_query(
+                "INSERT OR REPLACE INTO limit_up_pool_daily \
              (trade_date, code, streak, sealed_amount, break_count, first_seal_at, board_name) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )
-        .bind::<Text, _>(date.to_owned())
-        .bind::<Text, _>(entry.instrument.code().to_owned())
-        .bind::<Nullable<Integer>, _>(entry.streak.map(|value| value.get() as i32))
-        .bind::<Nullable<Double>, _>(entry.sealed_amount.map(|value| value.get()))
-        .bind::<Nullable<Integer>, _>(entry.break_count.map(|value| value as i32))
-        .bind::<Nullable<Text>, _>(
-            entry
-                .first_seal_at
-                .as_ref()
-                .map(|value| value.as_str().to_owned()),
-        )
-        .bind::<Nullable<Text>, _>(
-            entry
-                .board_name
-                .as_ref()
-                .map(|value| value.as_str().to_owned()),
-        )
-        .execute(&mut conn)
-        .map_err(|error| format!("{} 涨停快照写失败: {error}", entry.instrument.code()))?;
-    }
-
-    // 昨日池 → 今日溢价。
-    #[derive(diesel::QueryableByName)]
-    struct PrevRow {
-        #[diesel(sql_type = Text)]
-        trade_date: String,
-    }
-    let prev_date: Option<String> = diesel::sql_query(
-        "SELECT trade_date FROM limit_up_pool_daily WHERE trade_date < ?1 ORDER BY trade_date DESC LIMIT 1",
-    )
-    .bind::<Text, _>(date.to_owned())
-    .get_result::<PrevRow>(&mut conn)
-    .ok()
-    .map(|row| row.trade_date);
-
-    let (prev_pool_count, prev_premium) = match prev_date.as_deref() {
-        Some(prev) => {
-            #[derive(diesel::QueryableByName)]
-            struct CountRow {
-                #[diesel(sql_type = BigInt)]
-                n: i64,
-            }
-            let count: i64 = diesel::sql_query(
-                "SELECT COUNT(*) AS n FROM limit_up_pool_daily WHERE trade_date = ?1",
-            )
-            .bind::<Text, _>(prev.to_owned())
-            .get_result::<CountRow>(&mut conn)
-            .map(|row| row.n)
-            .unwrap_or(0);
-            #[derive(diesel::QueryableByName)]
-            struct AvgRow {
-                #[diesel(sql_type = Nullable<Double>)]
-                avg: Option<f64>,
-            }
-            let avg: Option<f64> = diesel::sql_query(
-                "SELECT AVG(d.pct_chg) AS avg FROM limit_up_pool_daily p \
-                  JOIN stock_daily d ON d.code = p.code AND d.date = ?1 \
-                 WHERE p.trade_date = ?2",
             )
             .bind::<Text, _>(date.to_owned())
-            .bind::<Text, _>(prev.to_owned())
-            .get_result::<AvgRow>(&mut conn)
-            .ok()
-            .and_then(|row| row.avg);
-            (count as usize, avg)
+            .bind::<Text, _>(entry.instrument.code().to_owned())
+            .bind::<Nullable<Integer>, _>(entry.streak.map(|value| value.get() as i32))
+            .bind::<Nullable<Double>, _>(entry.sealed_amount.map(|value| value.get()))
+            .bind::<Nullable<Integer>, _>(entry.break_count.map(|value| value as i32))
+            .bind::<Nullable<Text>, _>(
+                entry
+                    .first_seal_at
+                    .as_ref()
+                    .map(|value| value.as_str().to_owned()),
+            )
+            .bind::<Nullable<Text>, _>(
+                entry
+                    .board_name
+                    .as_ref()
+                    .map(|value| value.as_str().to_owned()),
+            )
+            .execute(conn)?;
         }
-        None => (0, None),
-    };
+        save_phase(conn, day)
+    })
+    .map_err(|error| format!("涨停池和情绪快照写入失败: {error}"))
+}
 
+/// 只复用当日收盘快照。日线晚到时用本地行情重判，避免再拉一次涨停池。
+pub fn refresh_after_close(
+    db: &DatabaseManager,
+    day: chrono::NaiveDate,
+) -> Result<Option<std::collections::HashSet<String>>, String> {
     #[derive(diesel::QueryableByName)]
-    struct CountRow {
-        #[diesel(sql_type = BigInt)]
-        n: i64,
+    struct Code {
+        #[diesel(sql_type=Text)]
+        code: String,
     }
-    let limit_down_count: i64 = diesel::sql_query(
-        "SELECT COUNT(*) AS n FROM stock_daily WHERE date = ?1 AND pct_chg <= -9.5",
-    )
-    .bind::<Text, _>(date.to_owned())
-    .get_result::<CountRow>(&mut conn)
-    .map(|row| row.n)
-    .unwrap_or(0);
+    let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+    ensure_schema(&mut conn)?;
+    let date = day.to_string();
+    conn.transaction::<_, diesel::result::Error, _>(|conn| {
+        let ready = diesel::sql_query(
+            "SELECT trade_date AS code FROM market_regime_daily
+            WHERE trade_date=?1 AND datetime(captured_at,'+8 hours')>=?1||' 15:00:00'
+              AND datetime(captured_at,'+8 hours')<datetime(?1,'+1 day')
+              AND limit_up_count=(SELECT COUNT(*) FROM limit_up_pool_daily WHERE trade_date=?1)",
+        )
+        .bind::<Text, _>(&date)
+        .load::<Code>(conn)?;
+        if ready.is_empty() {
+            return Ok(None);
+        }
+        let codes = diesel::sql_query("SELECT code FROM limit_up_pool_daily WHERE trade_date=?1")
+            .bind::<Text, _>(&date)
+            .load::<Code>(conn)?;
+        let snapshot = save_phase(conn, day)?;
+        log::info!("[收盘重判] {}", snapshot.summary_line());
+        Ok(Some(codes.into_iter().map(|c| c.code).collect()))
+    })
+    .map_err(|err| format!("收盘情绪重算失败: {err}"))
+}
 
-    let phase = classify(entries.len(), max_streak, prev_premium, prev_pool_count);
+fn save_phase(
+    conn: &mut diesel::SqliteConnection,
+    day: chrono::NaiveDate,
+) -> diesel::QueryResult<MarketSnapshot> {
+    #[derive(diesel::QueryableByName)]
+    struct Stats {
+        #[diesel(sql_type=BigInt)]
+        up: i64,
+        #[diesel(sql_type=BigInt)]
+        streak: i64,
+        #[diesel(sql_type=BigInt)]
+        broken: i64,
+        #[diesel(sql_type=BigInt)]
+        down: i64,
+        #[diesel(sql_type=BigInt)]
+        prev: i64,
+        #[diesel(sql_type=Nullable<Double>)]
+        premium: Option<f64>,
+    }
+    let date = day.to_string();
+    let stats = diesel::sql_query(
+        "SELECT
+         (SELECT COUNT(*) FROM limit_up_pool_daily WHERE trade_date=?1) AS up,
+         (SELECT COALESCE(MAX(streak),0) FROM limit_up_pool_daily WHERE trade_date=?1) AS streak,
+         (SELECT COUNT(*) FROM limit_up_pool_daily WHERE trade_date=?1 AND break_count>0) AS broken,
+         (SELECT COUNT(*) FROM stock_daily WHERE date=?1 AND pct_chg<=-9.5) AS down,
+         COUNT(*) AS prev,AVG(d.pct_chg) AS premium
+         FROM limit_up_pool_daily p LEFT JOIN stock_daily d ON d.code=p.code AND d.date=?1
+         WHERE p.trade_date=?2",
+    )
+    .bind::<Text, _>(&date)
+    .bind::<Text, _>(crate::calendar::prev_trading_day(day).to_string())
+    .get_result::<Stats>(conn)?;
+    let limit_up_count = stats.up as usize;
+    let max_streak = stats.streak as u32;
+    let broken = stats.broken as usize;
+    let limit_down_count = stats.down;
+    let prev_pool_count = stats.prev as usize;
+    let prev_premium = stats.premium;
+    let phase = classify(limit_up_count, max_streak, prev_premium, prev_pool_count);
     diesel::sql_query(
         "INSERT INTO market_regime_daily \
          (trade_date, limit_up_count, max_streak, broken_count, limit_down_count, prev_pool_count, prev_premium, phase) \
@@ -293,20 +299,19 @@ pub async fn capture(db: &DatabaseManager, date: &str) -> Result<MarketSnapshot,
            prev_pool_count=excluded.prev_pool_count, prev_premium=excluded.prev_premium, \
            phase=excluded.phase, captured_at=CURRENT_TIMESTAMP",
     )
-    .bind::<Text, _>(date.to_owned())
-    .bind::<Integer, _>(entries.len() as i32)
+    .bind::<Text, _>(&date)
+    .bind::<Integer, _>(limit_up_count as i32)
     .bind::<Integer, _>(max_streak as i32)
     .bind::<Integer, _>(broken as i32)
     .bind::<Integer, _>(limit_down_count as i32)
     .bind::<Integer, _>(prev_pool_count as i32)
     .bind::<Nullable<Double>, _>(prev_premium)
     .bind::<Text, _>(phase.code().to_owned())
-    .execute(&mut conn)
-    .map_err(|error| format!("情绪快照落库失败: {error}"))?;
+    .execute(conn)?;
 
     Ok(MarketSnapshot {
-        trade_date: date.to_string(),
-        limit_up_count: entries.len(),
+        trade_date: date,
+        limit_up_count,
         max_streak,
         broken_count: broken,
         limit_down_count: limit_down_count as usize,
@@ -391,6 +396,30 @@ pub fn streak_with_source_on(
 mod tests {
     use super::*;
     use diesel::SqliteConnection;
+
+    #[test]
+    fn late_daily_reclassifies_only_the_previous_trading_pool() {
+        use diesel::connection::SimpleConnection;
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        ensure_schema(&mut conn).unwrap();
+        conn.batch_execute("CREATE TABLE stock_daily(code TEXT,date TEXT,pct_chg REAL);
+            WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<70)
+            INSERT INTO limit_up_pool_daily (trade_date,code) SELECT '2026-12-18',n FROM seq;
+            INSERT INTO limit_up_pool_daily (trade_date,code) SELECT '2026-12-21',code FROM limit_up_pool_daily;
+            INSERT INTO stock_daily SELECT code,'2026-12-21',-2 FROM limit_up_pool_daily WHERE trade_date='2026-12-18';").unwrap();
+        let day = "2026-12-21".parse().unwrap();
+        let refreshed = save_phase(&mut conn, day).unwrap();
+        assert_eq!(refreshed.phase, MarketPhase::Ebb);
+        assert_eq!(refreshed.limit_up_count, 70);
+        conn.batch_execute("DELETE FROM limit_up_pool_daily WHERE trade_date='2026-12-21'")
+            .unwrap();
+        assert_eq!(
+            save_phase(&mut conn, "2026-12-22".parse().unwrap())
+                .unwrap()
+                .prev_pool_count,
+            0
+        );
+    }
 
     #[test]
     fn ice_when_limit_up_thin() {

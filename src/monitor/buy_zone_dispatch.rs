@@ -34,6 +34,7 @@ use chrono::NaiveDate;
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Double, Nullable, Text};
 
+use super::market_regime::MarketPhase;
 use crate::database::DatabaseManager;
 use crate::monitor::buy_zone;
 use crate::monitor::position_sizing;
@@ -390,25 +391,26 @@ fn active_boards(conn: &mut SqliteConnection, as_of: &str, top_n: i64) -> Vec<St
     rows.into_iter().map(|row| row.board_name).collect()
 }
 
-/// `open_date` 到 `as_of` 之间经过的交易日数（B 规则 TTL 用）。
-///
-/// 用 `board_ranking_daily` 的 distinct trade_date 当日历——榜单每天盘后
-/// 必写，比再建一张交易日表可靠；查不到时返回 0（不误杀）。
-fn trading_days_since(conn: &mut SqliteConnection, open_date: &str, as_of: &str) -> i64 {
-    #[derive(QueryableByName)]
-    struct CountRow {
-        #[diesel(sql_type = BigInt)]
-        n: i64,
+/// 榜单缺失不能延长存活期。只需回看窗口内的交易日。
+fn trading_days_since(open_date: &str, as_of: &str) -> i64 {
+    if let (Ok(open), Ok(day)) = (open_date.parse::<NaiveDate>(), as_of.parse::<NaiveDate>()) {
+        if open <= day {
+            return crate::calendar::recent_trading_days(day, WATCH_TTL_TRADING_DAYS as usize + 1)
+                .into_iter()
+                .take_while(|d| *d > open)
+                .count() as i64;
+        }
     }
-    let rows: Vec<CountRow> = diesel::sql_query(
-        "SELECT COUNT(*) AS n FROM (SELECT DISTINCT trade_date \
-           FROM board_ranking_daily WHERE trade_date > ? AND trade_date <= ?)",
-    )
-    .bind::<Text, _>(open_date.to_owned())
-    .bind::<Text, _>(as_of.to_owned())
-    .load(conn)
-    .unwrap_or_default();
-    rows.first().map(|row| row.n).unwrap_or(0)
+    WATCH_TTL_TRADING_DAYS + 1
+}
+
+fn candidate_limit(phase: Option<MarketPhase>) -> usize {
+    match phase {
+        Some(MarketPhase::Ferment) => 3,
+        Some(MarketPhase::Repair) => 2,
+        Some(MarketPhase::Climax) => 1,
+        Some(MarketPhase::Ice | MarketPhase::Ebb) | None => 0,
+    }
 }
 
 /// 观察池候选的最长存活交易日数（B 规则）。
@@ -451,8 +453,9 @@ fn focus_candidates(
     sectors: &HashMap<String, Vec<String>>,
     active: &HashSet<String>,
     budget: Option<&super::weekly_budget::WeeklyBudget>,
+    limit: usize,
 ) -> Vec<(PlanRow, Option<String>)> {
-    let Some(state) = budget else {
+    let Some(state) = budget.filter(|_| limit > 0) else {
         return Vec::new();
     };
     rows.retain(|r| priority.contains_key(&r.code));
@@ -488,7 +491,13 @@ fn focus_candidates(
             .iter()
             .map(|b| state.board_cap() - state.board_used(b))
             .fold(remaining.min(state.board_cap()), f64::min);
-        let Some(high) = row.zone.entry_high else {
+        // 历史区间仅作筛选参考，不把前高当成可实现收益。
+        let (Some(high), Some(stop), Some(peak)) =
+            (row.zone.entry_high, row.zone.abandon, row.zone.high_20d)
+        else {
+            continue;
+        };
+        if peak - high < high - stop {
             continue;
         };
         let plan = position_sizing::plan_shares(
@@ -509,11 +518,46 @@ fn focus_candidates(
             seen.extend(boards.iter().cloned());
         }
         selected.push((row, leading.or_else(|| boards.iter().min()).cloned()));
-        if selected.len() == 3 {
+        if selected.len() == limit {
             break;
         }
     }
     selected
+}
+
+const MIN_FULL_COVERAGE: usize = 800;
+
+/// 全市场收盘建池比手动查看单票更严格。日线分批入库时，按最近交易日的有效规模校验。
+pub fn daily_ready(conn: &mut SqliteConnection, day: NaiveDate) -> Result<bool, String> {
+    #[derive(QueryableByName)]
+    struct Coverage {
+        #[diesel(sql_type=BigInt)]
+        valid: i64,
+        #[diesel(sql_type=BigInt)]
+        universe: i64,
+    }
+    let row = diesel::sql_query("SELECT
+      COUNT(CASE WHEN date=?1 AND ma5>0 AND ma10>0 AND ma20>0 THEN 1 END) AS valid,
+      MAX(COUNT(CASE WHEN date=?1 THEN 1 END), COUNT(CASE WHEN date=?2 THEN 1 END)) AS universe
+      FROM stock_daily WHERE date IN (?1,?2) AND close>0 AND volume>0 AND COALESCE(is_suspended,0)=0")
+        .bind::<Text,_>(day.to_string())
+        .bind::<Text,_>(crate::calendar::prev_trading_day(day).to_string())
+        .get_result::<Coverage>(conn).map_err(|e|format!("收盘覆盖查询失败: {e}"))?;
+    Ok(row.valid >= MIN_FULL_COVERAGE as i64 && row.valid * 100 >= row.universe * 95)
+}
+
+pub fn has_close_ranking(db: &DatabaseManager, date: &str) -> Result<bool, String> {
+    let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+    diesel::sql_query(
+        "SELECT board_code AS code FROM board_ranking_daily
+        WHERE trade_date=?1 AND rank_fid='f3' AND rank_position<10
+          AND datetime(fetched_at,'+8 hours')>=?1||' 15:00:00'
+          AND datetime(fetched_at,'+8 hours')<datetime(?1,'+1 day') LIMIT 1",
+    )
+    .bind::<Text, _>(date)
+    .load::<CodeRow>(&mut conn)
+    .map(|rows| !rows.is_empty())
+    .map_err(|e| format!("收盘榜查询失败: {e}"))
 }
 
 /// 生成明日计划文本。空池返回提示文本（不是错误）。
@@ -528,6 +572,15 @@ pub fn render_plan_if_ready(
     db: &DatabaseManager,
     as_of: &str,
     full_import_complete: bool,
+) -> Result<Option<String>, String> {
+    prepare_plan_if_ready(db, as_of, full_import_complete, None)
+}
+
+pub fn prepare_plan_if_ready(
+    db: &DatabaseManager,
+    as_of: &str,
+    full_import_complete: bool,
+    hold_reason: Option<&str>,
 ) -> Result<Option<String>, String> {
     let mut conn = db.get_conn().map_err(|error| error.to_string())?;
     let reference = crate::monitor::output_contract::reference_language_enabled();
@@ -557,7 +610,6 @@ pub fn render_plan_if_ready(
         .collect();
 
     // 与日线全量任务的覆盖门槛一致。仅有其它股票更新，不代表目标票可用。
-    const MIN_FULL_COVERAGE: usize = 800;
     let closes: HashSet<String> = diesel::sql_query(
         "SELECT code FROM stock_daily WHERE date = ? AND close > 0 AND volume > 0
          AND COALESCE(is_suspended, 0) = 0 AND ma5 > 0 AND ma10 > 0 AND ma20 > 0",
@@ -734,7 +786,9 @@ pub fn render_plan_if_ready(
 
     // ---- 新买入段 ----
     parts.push(String::new());
-    if watching.is_empty() {
+    if let Some(reason) = hold_reason {
+        parts.push(format!("🎯 暂停新增，仅展示持仓（{reason}）"));
+    } else if watching.is_empty() {
         parts.push("🎯 新买入：观察池为空".to_string());
     } else {
         let mut rows: Vec<PlanRow> = Vec::new();
@@ -743,7 +797,7 @@ pub fn render_plan_if_ready(
         let mut weak = 0;
         for (code, source, open_date) in &watching {
             // B 规则 TTL：开票后超过 N 个交易日仍未触发买点 → 退出候选。
-            let used_days = trading_days_since(&mut conn, open_date, as_of);
+            let used_days = trading_days_since(open_date, as_of);
             if used_days > WATCH_TTL_TRADING_DAYS {
                 excluded += 1;
                 continue;
@@ -809,15 +863,40 @@ pub fn render_plan_if_ready(
             });
         }
 
-        let priority: HashMap<_, _> = crate::monitor::ticket_priority::rank_watch_pool(db, as_of)?
-            .into_iter()
-            .map(|row| (row.code.clone(), row))
-            .collect();
+        let phase = super::market_regime::phase_with_source_on(&mut conn, as_of)
+            .filter(|(_, date)| date == as_of)
+            .map(|(phase, _)| phase);
+        let limit = if active_set.is_empty() || closes.len() < MIN_FULL_COVERAGE {
+            parts.push("收盘榜或有效日线覆盖不足，暂停新增。".into());
+            0
+        } else {
+            candidate_limit(phase)
+        };
+        let priority: HashMap<_, _> = if limit == 0 || rows.is_empty() {
+            HashMap::new()
+        } else {
+            let ranking = super::ticket_priority::rank_watch_pool(db, as_of)?;
+            for (index, row) in ranking.iter().enumerate() {
+                log::info!("[优先级] {}", row.render(index + 1));
+            }
+            ranking
+                .into_iter()
+                .map(|row| (row.code.clone(), row))
+                .collect()
+        };
         let eligible = rows.len();
-        let selected = focus_candidates(rows, &priority, &sectors, &active_set, budget.as_ref());
+        let selected = focus_candidates(
+            rows,
+            &priority,
+            &sectors,
+            &active_set,
+            budget.as_ref(),
+            limit,
+        );
         parts.push(format!(
-            "🎯 精选候选 {} 只（最多 3 只，同板块不重复）",
-            selected.len()
+            "🎯 精选候选 {} 只（{}，最多 {limit} 只，同板块不重复）",
+            selected.len(),
+            phase.map(MarketPhase::label).unwrap_or("当日情绪缺失")
         ));
         if selected.is_empty() {
             parts.push("本轮无符合全部条件的新增标的。".to_owned());
@@ -838,7 +917,7 @@ pub fn render_plan_if_ready(
             parts.extend(row.render().lines().skip(1).map(str::to_owned));
         }
         parts.push(String::new());
-        parts.push(format!("未入选 · 到期、离榜或缺数据 {excluded} · 风险标记 {risk} · 趋势或价位不符 {weak} · 证据、预算或择优过滤 {}",
+        parts.push(format!("未入选 · 到期、离榜或缺数据 {excluded} · 风险标记 {risk} · 趋势或价位不符 {weak} · 阶段、空间、证据或预算等过滤 {}",
             eligible - selected.len()));
     }
 
@@ -871,6 +950,10 @@ mod tests {
             .execute(&mut conn)
             .unwrap();
         drop(conn);
+        assert!(
+            super::super::ticket_stage_sync::sync_stages_from_positions(&db, "2026-12-22").is_err(),
+            "读取失败时不能把已有持仓同步成退出"
+        );
         let result = render_plan_if_ready(&db, "2026-12-22", true);
         assert!(
             matches!(result, Err(ref message) if message.contains("持仓")),
@@ -879,10 +962,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_board_days_cannot_extend_expired_watch_tickets() {
+        assert_eq!(trading_days_since("2026-12-23", "2026-12-22"), 4);
+        assert_eq!(trading_days_since("2026-12-16", "2026-12-22"), 4);
+        assert_eq!(trading_days_since("2026-12-18", "2026-12-21"), 1);
+    }
+
+    #[test]
     fn plan_date_uses_next_trading_day() {
         assert_eq!(plan_date_label("2026-12-10"), "2026-12-11");
         assert_eq!(plan_date_label("2026-12-11"), "2026-12-14");
         assert_eq!(plan_date_label("not-a-date"), "not-a-date");
+    }
+
+    #[test]
+    fn close_gate_ignores_previous_dates_and_partial_imports() {
+        use diesel::connection::SimpleConnection;
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute("CREATE TABLE stock_daily(code TEXT,date TEXT,close REAL,volume REAL,is_suspended INTEGER,ma5 REAL,ma10 REAL,ma20 REAL);
+        WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 1000)
+        INSERT INTO stock_daily SELECT n,'2026-12-18',1,1,0,1,1,1 FROM seq;
+        INSERT INTO stock_daily SELECT code,'2026-12-21',1,1,0,1,1,NULL FROM stock_daily WHERE CAST(code AS INT)<=950").unwrap();
+        let day = "2026-12-21".parse().unwrap();
+        assert!(!daily_ready(&mut conn, day).unwrap());
+        conn.batch_execute("UPDATE stock_daily SET ma20=1 WHERE CAST(code AS INT)<950")
+            .unwrap();
+        assert!(!daily_ready(&mut conn, day).unwrap());
+        conn.batch_execute("UPDATE stock_daily SET ma20=1").unwrap();
+        assert!(daily_ready(&mut conn, day).unwrap());
     }
 
     #[test]
@@ -1020,7 +1127,25 @@ mod tests {
             ledger_used: 0.,
             per_board: HashMap::from([("f".into(), 15_000.)]),
         };
-        let select = |state| focus_candidates(pool.clone(), &priority, &sectors, &active, state);
+        let select = |state| focus_candidates(pool.clone(), &priority, &sectors, &active, state, 3);
+        for (phase, cap) in [
+            (None, 0),
+            (Some(MarketPhase::Ice), 0),
+            (Some(MarketPhase::Ebb), 0),
+            (Some(MarketPhase::Climax), 1),
+            (Some(MarketPhase::Repair), 2),
+            (Some(MarketPhase::Ferment), 3),
+        ] {
+            let picks = focus_candidates(
+                pool.clone(),
+                &priority,
+                &sectors,
+                &active,
+                Some(&budget),
+                candidate_limit(phase),
+            );
+            assert_eq!(picks.len(), cap);
+        }
         let picks = select(Some(&budget));
         assert_eq!(
             picks
@@ -1030,6 +1155,14 @@ mod tests {
             ["A", "C", "D"]
         );
         assert!(select(None).is_empty());
+        let mut reduced_room = pool.clone();
+        for row in &mut reduced_room {
+            row.zone.high_20d = Some(10.3);
+        }
+        assert!(
+            focus_candidates(reduced_room, &priority, &sectors, &active, Some(&budget), 3)
+                .is_empty()
+        );
         let tight = WeeklyBudget {
             used: 27_000.,
             ..budget.clone()

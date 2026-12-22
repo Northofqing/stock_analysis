@@ -308,6 +308,21 @@ fn proposal_candidates(conn: &mut SqliteConnection) -> Result<Vec<String>, Strin
 ///
 /// `as_of` 必须是交易日（`YYYY-MM-DD`），盘后调度传当天日期。
 pub fn propose_for_observing(db: &DatabaseManager, as_of: &str) -> Result<ProposalReport, String> {
+    propose(db, as_of, true)
+}
+
+pub(super) fn propose_intraday(
+    db: &DatabaseManager,
+    as_of: &str,
+) -> Result<ProposalReport, String> {
+    propose(db, as_of, false)
+}
+
+fn propose(
+    db: &DatabaseManager,
+    as_of: &str,
+    require_close: bool,
+) -> Result<ProposalReport, String> {
     // 先校验日期格式，避免把非法值带进 SQL 的 date() 比较
     NaiveDate::parse_from_str(as_of, "%Y-%m-%d")
         .map_err(|error| format!("as_of 非法 ({as_of}): {error}"))?;
@@ -361,8 +376,8 @@ pub fn propose_for_observing(db: &DatabaseManager, as_of: &str) -> Result<Propos
         let allow_overheat = regime == Some(Regime::Emotion);
 
         let zone = match buy_zone::compute_with_options(&mut conn, code, as_of, allow_overheat) {
-            Ok(Some(zone)) => zone,
-            Ok(None) => {
+            Ok(Some(zone)) if !require_close || zone.as_of == as_of => zone,
+            Ok(_) => {
                 report.skipped_no_data.push(code.to_string());
                 continue;
             }

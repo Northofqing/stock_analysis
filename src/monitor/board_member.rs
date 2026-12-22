@@ -321,7 +321,7 @@ pub fn load_ranking_boards(
     }
 
     let rows: Vec<Row> = diesel::sql_query(
-        "SELECT MIN(rank_position) AS rank_position, MAX(board_code) AS board_code, board_name, MAX(change_pct) AS change_pct \
+        "SELECT MIN(rank_position) AS rank_position, COALESCE(MAX(CASE WHEN board_code LIKE 'BK%' THEN board_code END),MAX(board_code)) AS board_code, board_name, MAX(change_pct) AS change_pct \
            FROM board_ranking_daily \
           WHERE trade_date = ?1 AND rank_position < ?2 \
           GROUP BY board_name ORDER BY rank_position",

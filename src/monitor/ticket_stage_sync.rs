@@ -73,7 +73,8 @@ pub fn sync_stages_from_positions(
     db: &DatabaseManager,
     as_of: &str,
 ) -> Result<StageReport, String> {
-    let positions = crate::portfolio::load_positions().unwrap_or_default();
+    let positions = crate::portfolio::load_positions_from(db)
+        .map_err(|e| format!("持仓读取失败，暂停票状态同步: {e}"))?;
     let held: HashSet<String> = positions
         .iter()
         .map(|position| position.code.clone())

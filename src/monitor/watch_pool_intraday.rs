@@ -140,7 +140,7 @@ pub async fn run(db: &DatabaseManager, date: &str) -> Result<IntradayReport, Str
     }
 
     // 6) 有买点的票立刻给入场区间（observing → entry_proposed），当日可执行。
-    match ticket_entry_proposal::propose_for_observing(db, date) {
+    match ticket_entry_proposal::propose_intraday(db, date) {
         Ok(proposal) => log::info!("{}", proposal.summary_line()),
         Err(error) => log::warn!("[盘中选票] 入场参考失败: {error}"),
     }
@@ -180,7 +180,7 @@ fn collect_limit_up_codes(date: &str) -> HashSet<String> {
     }
 }
 
-async fn collect_leader_codes() -> HashSet<String> {
+pub async fn collect_leader_codes() -> HashSet<String> {
     use crate::data_gateway::board::{BoardDataGateway, BoardKind};
     let mut set = HashSet::new();
     for kind in [BoardKind::Industry, BoardKind::Concept] {
@@ -198,7 +198,7 @@ async fn collect_leader_codes() -> HashSet<String> {
                     }
                 }
             }
-            Err(error) => log::warn!("[盘中选票] 板块龙头拉取失败({kind:?}): {error}"),
+            Err(error) => log::warn!("[选票] 板块龙头拉取失败({kind:?}): {error}"),
         }
     }
     set

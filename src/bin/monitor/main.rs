@@ -131,6 +131,7 @@ impl Drop for TestEnvGuard {
     }
 }
 
+mod close_selection;
 mod notify;
 
 use crate::notify::{push_governor_v3, PushKind};
@@ -5811,31 +5812,21 @@ fn refresh_attribution_benchmark_if_needed(date_text: &str) {
     }
 }
 
-/// 全市场日线落库后，补跑一次「观察池 → 入场参考」。
-///
-/// 15:40 的观察池跑在当日日线之前，buy_zone 会因为没有当日 bar 把大量票记成
-/// no_data；只在 15:40 调一次 proposal 会让这些票永远进不了决策内核。
-/// 这里按同一套幂等（同日同票已有 entry_proposed 不再写）重试，不补价、不猜。
-fn retry_entry_proposals_after_daily(date_text: &str) {
-    let Some(db) = stock_analysis::database::DatabaseManager::try_get() else {
-        log::warn!("[入场参考] 日线后重试跳过：数据库不可用 date={date_text}");
-        return;
-    };
-    match stock_analysis::monitor::ticket_entry_proposal::propose_for_observing(&db, date_text) {
-        Ok(report) => log::info!("[入场参考] 日线后重试 {}", report.summary_line()),
-        Err(error) => log::warn!("[入场参考] 日线后重试失败 date={date_text}: {error}"),
-    }
-}
-
 /// 日线之后补算 ma5/ma10/ma20；TDX 导入只写 OHLCV。
-fn recompute_ma_after_daily(date_text: &str) {
+fn recompute_ma_after_daily(date_text: &str) -> bool {
     let Some(db) = stock_analysis::database::DatabaseManager::try_get() else {
         log::warn!("[日线均线] 重算跳过：数据库不可用 date={date_text}");
-        return;
+        return false;
     };
     match stock_analysis::monitor::daily_bars_indicators::recompute_ma_for_date(&db, date_text) {
-        Ok(rows) => log::info!("[日线均线] 重算完成 date={date_text} rows={rows}"),
-        Err(error) => log::warn!("[日线均线] 重算失败 date={date_text}: {error}"),
+        Ok(rows) => {
+            log::info!("[日线均线] 重算完成 date={date_text} rows={rows}");
+            true
+        }
+        Err(error) => {
+            log::warn!("[日线均线] 重算失败 date={date_text}: {error}");
+            false
+        }
     }
 }
 
@@ -5854,7 +5845,7 @@ fn early_daily_slot(time: chrono::NaiveTime) -> Option<u8> {
 
 async fn full_universe_bars_loop() {
     let mut last_early = None;
-    let mut early_complete = None;
+    let mut full_verified = None;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(300)).await;
         let now = chrono::Local::now();
@@ -5868,24 +5859,35 @@ async fn full_universe_bars_loop() {
             let Some(slot) = early_daily_slot(now.time()) else {
                 continue;
             };
-            if marker.exists() || early_complete == Some(today) || last_early == Some((today, slot))
-            {
+            let early_marker = std::path::Path::new("data/daily_bars_early").join(&date_text);
+            if marker.exists() || early_marker.is_file() || last_early == Some((today, slot)) {
                 continue;
             }
             last_early = Some((today, slot));
             // 提前导入只为盘后选股和计划提供已确认的收盘数据。
             // 不写全量标记，晚间保留原有复核、重算和兜底。
-            if tdx_lday_daily_sync(&date_text, true).await {
-                early_complete = Some(today);
-                recompute_ma_after_daily(&date_text);
+            if tdx_lday_daily_sync(&date_text, true).await && recompute_ma_after_daily(&date_text) {
+                if let Some(db) = stock_analysis::database::DatabaseManager::try_get() {
+                    match close_selection::ready_for_selection(db, today) {
+                        Ok(true) => {
+                            if let Err(error) = close_selection::save(&early_marker, b"tdx_lday_ma")
+                            {
+                                log::warn!("[日线全量] 提前导入标记失败: {error}");
+                            }
+                        }
+                        Ok(false) => log::warn!("[日线全量] 当日有效均线覆盖不足，保留下一窗口"),
+                        Err(error) => log::warn!("[日线全量] 提前导入核验失败: {error}"),
+                    }
+                }
                 log::info!("[日线全量] 盘后提前导入完成 date={date_text} slot={slot}");
             }
             continue;
         }
         if marker.exists() {
             refresh_attribution_benchmark_if_needed(&date_text);
-            recompute_ma_after_daily(&date_text);
-            retry_entry_proposals_after_daily(&date_text);
+            if full_verified != Some(today) && recompute_ma_after_daily(&date_text) {
+                full_verified = Some(today);
+            }
             continue;
         }
         // 2026-10-24：先走通达信盘后文件。脚本自己校验「文件最新日期 >= 今天」
@@ -5893,6 +5895,10 @@ async fn full_universe_bars_loop() {
         // （那条路从 10-19 起四路全灭，仍会烧 45 分钟预算）。
         if tdx_lday_daily_sync(&date_text, false).await {
             log::info!("[日线全量] 通达信盘后文件导入完成，跳过 provider 路径 date={date_text}");
+            if !recompute_ma_after_daily(&date_text) {
+                continue;
+            }
+            full_verified = Some(today);
             if let Some(parent) = marker.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -5900,8 +5906,6 @@ async fn full_universe_bars_loop() {
                 log::warn!("[日线全量] marker 写入失败（重启会重放）: {error}");
             }
             refresh_attribution_benchmark_if_needed(&date_text);
-            recompute_ma_after_daily(&date_text);
-            retry_entry_proposals_after_daily(&date_text);
             continue;
         }
         log::warn!("[日线全量] 通达信盘后文件不可用，退回 provider 路径 date={date_text}");
@@ -5965,6 +5969,10 @@ async fn full_universe_bars_loop() {
                     );
                     let _ = crate::notify::push_wechat(&alert).await;
                 }
+                if !recompute_ma_after_daily(&date_text) {
+                    continue;
+                }
+                full_verified = Some(today);
                 if let Some(parent) = marker.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -5972,7 +5980,6 @@ async fn full_universe_bars_loop() {
                     log::warn!("[日线全量] marker 写入失败（重启会重放）: {error}");
                 }
                 refresh_attribution_benchmark_if_needed(&date_text);
-                retry_entry_proposals_after_daily(&date_text);
             }
             Err(error) => log::warn!("[日线全量] 失败, 保留重试 date={date_text}: {error}"),
         }
@@ -12872,207 +12879,7 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                         }
                     }
 
-                    // 观察池（2026-10-17 P1.1；2026-10-19 接上板块轮动路）。
-                    // operator 口径为「按板块轮动 + 按新闻催化」，两路都在这里落票：
-                    // - 新闻：news_ai_assessment 的 positive/major_positive + target_code
-                    // - 板块：15:30 落库的板块榜 top10 → board_member 成分股 → 按涨幅取每板块前 3
-                    //
-                    // 板块路依赖 board_member 当日数据，所以先跑 build_from_ranking。
-                    // 桥接 BoardConstituents 到 2026-10-19 才支持 board_code 口径，
-                    // 此前只会 code→board 反查，按板块选票这条根本走不通。
-                    if calendar::is_trading_day(advice_report_date)
-                        && now_time >= chrono::NaiveTime::from_hms_opt(15, 40, 0).unwrap()
-                    {
-                        static WATCH_POOL_LAST: std::sync::Mutex<Option<chrono::NaiveDate>> =
-                            std::sync::Mutex::new(None);
-                        // 2026-10-22: 持久判重。static 在重启后清零，而「时间已过→补跑」
-                        // 会让整轮重放（10-21 一晚跑了 3 轮，catalyst 事件同批票写 3 遍）。
-                        let pool_marker = std::path::Path::new("data/watch_pool")
-                            .join(advice_report_date.format("%Y-%m-%d").to_string());
-                        let already = WATCH_POOL_LAST
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .map(|d| d == advice_report_date)
-                            .unwrap_or(false)
-                            || pool_marker.exists();
-                        if !already {
-                            match stock_analysis::database::DatabaseManager::try_get() {
-                                Some(db) => {
-                                    let date_text =
-                                        advice_report_date.format("%Y-%m-%d").to_string();
-                                    match stock_analysis::monitor::board_member::build_from_ranking(
-                                        &db, &date_text, 10, 10_000,
-                                    )
-                                    .await
-                                    {
-                                        Ok(report) => {
-                                            report.log();
-                                            // 15:30 的归因可能早于成分快照；15:40 建完成分后
-                                            // 再补一次，只有 with_board>0 才写完成 marker。
-                                            refresh_attribution_benchmark_if_needed(&date_text);
-                                        }
-                                        Err(error) => log::warn!(
-                                            "[板块成分] 榜单建表失败 date={date_text}: {error}"
-                                        ),
-                                    }
-                                    // 2026-10-21：当日涨停集合，供板块轮动选票「涨停优先」。
-                                    // 不依赖 stock_daily —— 当天常常只有几十只票（10-19 47 只 /
-                                    // 10-20 46 只），price_date 会退到 5 天前，选出来的是「5 天前
-                                    // 涨过一波」的票。拉取失败时退回纯涨幅排序，不阻断观察池。
-                                    let limit_up_codes: std::collections::HashSet<String> =
-                                        match stock_analysis::data_gateway::grpc_source::bridge_for(
-                                            "LimitPools",
-                                        ) {
-                                            Ok(bridge) => match bridge
-                                                .limit_pools(advice_report_date)
-                                            {
-                                                Ok(batch) => batch
-                                                    .records()
-                                                    .iter()
-                                                    .map(|entry| entry.instrument.code().to_owned())
-                                                    .collect(),
-                                                Err(error) => {
-                                                    log::warn!(
-                                                        "[观察池] 涨停池拉取失败，本轮退回涨幅排序: {error}"
-                                                    );
-                                                    std::collections::HashSet::new()
-                                                }
-                                            },
-                                            Err(error) => {
-                                                log::warn!(
-                                                    "[观察池] 涨停池桥不可用，本轮退回涨幅排序: {error}"
-                                                );
-                                                std::collections::HashSet::new()
-                                            }
-                                        };
-                                    log::info!(
-                                        "[观察池] 当日涨停 {} 只（板块轮动涨停优先）",
-                                        limit_up_codes.len()
-                                    );
-                                    // 板块领涨股集合：BoardFlows 逐板块给 leader_code，
-                                    // 用来做「龙头必选」。昨晚日志里的 BoardFlows 失败
-                                    // （provider_transport Eastmoney）今天已不复现，实测
-                                    // Industry/Concept 两种 category 都能返回 leader_code。
-                                    // 拉取失败不阻断，只是退化成纯涨幅排序。
-                                    let leader_codes: std::collections::HashSet<String> = {
-                                        let mut set = std::collections::HashSet::new();
-                                        for kind in [
-                                            stock_analysis::data_gateway::board::BoardKind::Industry,
-                                            stock_analysis::data_gateway::board::BoardKind::Concept,
-                                        ] {
-                                            match stock_analysis::data_gateway::board::BoardDataGateway::default()
-                                                .day1_flows(kind, 10)
-                                                .await
-                                            {
-                                                Ok(batch) => {
-                                                    for fact in batch.records() {
-                                                        if let Some(code) = &fact.leader_code {
-                                                            let code = code.trim();
-                                                            if !code.is_empty() {
-                                                                set.insert(code.to_owned());
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                Err(error) => log::warn!(
-                                                    "[观察池] 板块龙头拉取失败({kind:?}): {error}"
-                                                ),
-                                            }
-                                        }
-                                        set
-                                    };
-                                    log::info!(
-                                        "[观察池] 板块龙头 {} 只（龙头优先）",
-                                        leader_codes.len()
-                                    );
-                                    match stock_analysis::monitor::ticket_watch_pool::build_watch_pool(
-                                        &db,
-                                        &date_text,
-                                        None,
-                                        false,
-                                        &limit_up_codes,
-                                        &leader_codes,
-                                        &Default::default(),
-                                        None,
-                                    ) {
-                                        Ok(report) => {
-                                            report.log();
-                                            // 批 8：15:40 观察池新入选票给一条用户可见摘要。
-                                            // 只在确实 opened>0 时推，避免每天空消息。
-                                            if report.opened > 0 {
-                                                match stock_analysis::monitor::ticket_watch_pool::render_selection_notice(
-                                                    &db, &date_text,
-                                                ) {
-                                                    Ok(Some(text)) => {
-                                                        let archive = std::path::Path::new(
-                                                            "data/watch_pool_selection",
-                                                        )
-                                                        .join(format!("{date_text}.txt"));
-                                                        if let Some(parent) = archive.parent() {
-                                                            let _ = std::fs::create_dir_all(parent);
-                                                        }
-                                                        let _ = std::fs::write(&archive, &text);
-                                                        if crate::notify::push_wechat(&text).await {
-                                                            log::info!(
-                                                                "[观察池] 入选推送成功 opened={}",
-                                                                report.opened
-                                                            );
-                                                        } else {
-                                                            log::warn!(
-                                                                "[观察池] 入选推送失败（票已入池，归档已写）opened={}",
-                                                                report.opened
-                                                            );
-                                                        }
-                                                    }
-                                                    Ok(None) => {}
-                                                    Err(error) => log::warn!(
-                                                        "[观察池] 入选摘要生成失败: {error}"
-                                                    ),
-                                                }
-                                            }
-                                            // P2：观察池建完立刻给「确实有买点」的票推入场区间
-                                            // （observing → entry_proposed）。必须早于 16:00 明日计划，
-                                            // 否则明日计划读到的是上一轮的旧 stage。
-                                            match stock_analysis::monitor::ticket_entry_proposal::propose_for_observing(
-                                                &db,
-                                                &date_text,
-                                            ) {
-                                                Ok(proposal) => log::info!("{}", proposal.summary_line()),
-                                                Err(error) => log::warn!(
-                                                    "[入场参考] 失败 date={date_text}: {error}"
-                                                ),
-                                            }
-                                            *WATCH_POOL_LAST
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner()) =
-                                                Some(advice_report_date);
-                                            // 2026-10-22: 写持久 marker（重启后不再重放本日轮次）。
-                                            if let Some(parent) = pool_marker.parent() {
-                                                let _ = std::fs::create_dir_all(parent);
-                                            }
-                                            let marker_text = format!(
-                                                "news_candidates={} board_candidates={} total={} opened={} appended={}",
-                                                report.news_candidates,
-                                                report.board_candidates,
-                                                report.candidates,
-                                                report.opened,
-                                                report.appended
-                                            );
-                                            if let Err(error) = std::fs::write(&pool_marker, marker_text) {
-                                                log::warn!(
-                                                    "[观察池] marker 写入失败（重启会重放）date={date_text}: {error}"
-                                                );
-                                            }
-                                        }
-                                        Err(error) => log::warn!(
-                                            "[观察池] 生成失败, 保留重试 date={advice_report_date}: {error}"
-                                        ),
-                                    }
-                                }
-                                None => log::warn!("[观察池] 数据库不可用, 本轮跳过"),
-                            }
-                        }
-                    }
+                    // 收盘观察池由 post_close_plan_scheduler 在日线、均线与榜单就绪后统一生成。
 
                     // 盘中选票（2026-10-24）：14:50 跑一轮，15:05 前推送。
                     //
@@ -13148,7 +12955,7 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                         }
                     }
 
-                    // 板块榜落库（2026-10-18）：15:30，早于 15:44 的票优先级。
+                    // 板块榜落库（2026-10-18）：15:30，早于收盘建池。
                     // 这个时序是必须的 —— 优先级要读当日 board_ranking_daily 算"板块强度"，
                     // 板块榜晚于优先级写就等于当天永远读不到。
                     // 15:30 只有涨幅榜时，15:35 后再尝试一次资金榜。
@@ -13291,44 +13098,6 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                                     }
                                     Err(error) => log::warn!(
                                         "[价格失效] 失败, 保留重试 date={date_text}: {error}"
-                                    ),
-                                }
-                            }
-                        }
-                    }
-
-                    // 观察池票优先级（2026-10-18）：15:44，观察池生成之后、记账之前。
-                    // 五维加权：新闻催化 30% / 板块强度 20% / 可买价 25% / 仓位 15% / 概念共振 10%。
-                    // 缺失维度从分母剔除，不当作 0 分。
-                    if calendar::is_trading_day(advice_report_date)
-                        && now_time >= chrono::NaiveTime::from_hms_opt(15, 44, 0).unwrap()
-                    {
-                        static PRIORITY_LAST: std::sync::Mutex<Option<chrono::NaiveDate>> =
-                            std::sync::Mutex::new(None);
-                        let already = PRIORITY_LAST
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .map(|d| d == advice_report_date)
-                            .unwrap_or(false);
-                        if !already {
-                            if let Some(db) = stock_analysis::database::DatabaseManager::try_get() {
-                                let date_text = advice_report_date.format("%Y-%m-%d").to_string();
-                                match stock_analysis::monitor::ticket_priority::rank_watch_pool(
-                                    &db, &date_text,
-                                ) {
-                                    Ok(rows) => {
-                                        log::info!(
-                                            "[优先级] as_of={date_text} 标的={}",
-                                            rows.len()
-                                        );
-                                        for (position, row) in rows.iter().enumerate() {
-                                            log::info!("[优先级] {}", row.render(position + 1));
-                                        }
-                                        *PRIORITY_LAST.lock().unwrap_or_else(|e| e.into_inner()) =
-                                            Some(advice_report_date);
-                                    }
-                                    Err(error) => log::warn!(
-                                        "[优先级] 失败, 保留重试 date={date_text}: {error}"
                                     ),
                                 }
                             }
@@ -13643,16 +13412,8 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                         if !already {
                             if let Some(db) = stock_analysis::database::DatabaseManager::try_get() {
                                 let date_text = advice_report_date.format("%Y-%m-%d").to_string();
-                                match stock_analysis::monitor::ticket_risk_flag::scan(
-                                    &db, &date_text,
-                                ) {
-                                    Ok(report) => {
-                                        report.log();
-                                        if let Some(text) = report.render(&date_text) {
-                                            if !crate::notify::push_wechat(&text).await {
-                                                log::warn!("[排雷] 推送失败（事件已记账）");
-                                            }
-                                        }
+                                match close_selection::check_risk(&db, &date_text).await {
+                                    Ok(()) => {
                                         *RISK_LAST.lock().unwrap_or_else(|e| e.into_inner()) =
                                             Some(advice_report_date);
                                     }
@@ -16361,11 +16122,13 @@ async fn post_close_plan_scheduler() {
         threshold.format("%H:%M")
     );
 
+    let mut retry_at: Option<chrono::DateTime<chrono::Local>> = None;
     let mut waiting_day = None;
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let now = chrono::Local::now();
-        if now.time() < threshold
+        if now.time() < chrono::NaiveTime::from_hms_opt(15, 40, 0).unwrap()
+            || retry_at.is_some_and(|at| now < at)
             || !stock_analysis::calendar::is_trading_day(now.date_naive())
         {
             continue;
@@ -16381,8 +16144,47 @@ async fn post_close_plan_scheduler() {
         let complete = std::path::Path::new("data/daily_bars_full")
             .join(&date_text)
             .is_file();
-        let text = match stock_analysis::monitor::buy_zone_dispatch::render_plan_if_ready(
-            &db, &date_text, complete,
+        let early = std::path::Path::new("data/daily_bars_early")
+            .join(&date_text)
+            .is_file();
+        let ready = match close_selection::ready_for_selection(db, now.date_naive()) {
+            Ok(ready) => ready,
+            Err(error) => {
+                log::warn!("[可买价] {error}");
+                continue;
+            }
+        };
+        if !complete && (!early || !ready) {
+            if waiting_day != Some(now.date_naive()) {
+                log::info!("[观察池] 等待 {date_text} 全市场收盘日线和均线");
+                waiting_day = Some(now.date_naive());
+            }
+            continue;
+        }
+        let hold_reason = if !ready {
+            Some("全量日线或均线覆盖不足")
+        } else if let Err(error) = close_selection::prepare(db, now.date_naive()).await {
+            log::warn!("[观察池] 收盘准备未完成 {date_text}: {error}");
+            if now.time() < chrono::NaiveTime::from_hms_opt(16, 30, 0).unwrap() {
+                retry_at = Some(now + chrono::Duration::minutes(5));
+                continue;
+            }
+            Some("收盘建池或数据核验未完成")
+        } else {
+            None
+        };
+        if now.time() < threshold || chrono::Local::now().date_naive() != now.date_naive() {
+            continue;
+        }
+        if let Err(error) = close_selection::check_risk(db, &date_text).await {
+            log::warn!("[可买价] 排雷失败，保留重试: {error}");
+            continue;
+        }
+        let text = match stock_analysis::monitor::buy_zone_dispatch::prepare_plan_if_ready(
+            db,
+            &date_text,
+            complete,
+            hold_reason,
         ) {
             Ok(Some(text)) => text,
             Ok(None) => {
