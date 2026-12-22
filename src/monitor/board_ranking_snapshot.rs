@@ -22,16 +22,11 @@ use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Double, Nullable, Text};
 use encoding_rs::GBK;
 
-use crate::data_gateway::board_ranking::BoardRankingFact;
 use crate::database::DatabaseManager;
 
-/// 落库条数。
-///
-/// 2026-10-18 从 30 改成 200（全量）：新浪一次给 175 个概念板块，成本一样，
-/// 但只留 top30 会让「票的概念不在当日热点里」的票永远拿不到板块分
-/// （实测 9 只票里 8 只缺这一维）。全量落库后，`board_score` 才能对任意票
-/// 取到它所属概念的当日涨幅。
-const TOP_N: usize = 200;
+/// 行业榜单页最多取 100 行，新浪概念榜继续保留全部可用概念。
+const TOP_N: usize = 100;
+const SINA_CONCEPT_LIMIT: usize = 200;
 
 /// 新浪板块 —— 东财 clist 不可用时的 f3 备用源（2026-10-18 实测 200）。
 ///
@@ -74,23 +69,6 @@ pub struct BoardRow {
     pub turnover: Option<f64>,
     pub day1_ratio: Option<f64>,
     pub day5_ratio: Option<f64>,
-}
-
-impl BoardRow {
-    /// 东财桥的全字段记录 → BoardRow（所有列都有值）。
-    fn from_fact(fact: BoardRankingFact) -> Self {
-        Self {
-            code: fact.code,
-            name: fact.name,
-            change_pct: Some(fact.change_pct),
-            main_inflow: Some(fact.main_inflow),
-            leader_name: Some(fact.leader_name),
-            vol_ratio: Some(fact.vol_ratio),
-            turnover: Some(fact.turnover),
-            day1_ratio: Some(fact.day1_ratio),
-            day5_ratio: Some(fact.day5_ratio),
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -233,90 +211,47 @@ async fn fetch_sina_boards(top_n: usize) -> Result<Vec<BoardRow>, String> {
     Ok(rows)
 }
 
-/// 一次调用同时拿涨幅榜和净流入榜。
-///
-/// Windows 侧 2026-10-18 回复指出：D1/D2 不该走 `MarketRankings`
-/// （那个 op 的能力闸门只对 VolumeRatio / MainNetInflow 放行，拿它请求板块榜
-/// 即使到了服务端也会被拒），正确入口是 `BoardFlows`，一次返回
-/// `return_pct`（原 f3）和 `main_net_yuan`（原 f62）。
-///
-/// 实测（2026-10-18 深夜）行业/概念/地域三类都能拿到，例如：
-///   BK1204 国防军工 +4.46% 主力净流入 29.34 亿 领涨 601606 长城军工
-async fn fetch_both(top_n: usize) -> Result<(Vec<BoardRow>, Vec<BoardRow>), String> {
-    let gateway = crate::data_gateway::board::BoardDataGateway::default();
-    let batch = gateway
-        .day1_flows(
-            crate::data_gateway::board::BoardKind::Industry,
-            top_n as u32,
-        )
-        .await
-        .map_err(|error| format!("BoardFlows 行业板块: {error}"))?;
-
-    let rows: Vec<BoardRow> = batch
-        .records()
-        .iter()
-        .map(|fact| BoardRow {
+/// 两榜各自按有效指标排名。日榜只能使用目标交易日的来源时间。
+fn ranked_rows(
+    date: &str,
+    batch: &crate::data_gateway::GatewayBatch<crate::data_gateway::BoardFlowFact>,
+) -> Result<(Vec<BoardRow>, Vec<BoardRow>), String> {
+    let evidence = batch.evidence();
+    let source_at = evidence.source_at.as_deref().ok_or("缺少板块来源时间")?;
+    let source = crate::data_gateway::parse_evidence_instant(
+        "BoardFlows",
+        evidence.provider,
+        "source_at",
+        source_at,
+    )
+    .map_err(|error| error.to_string())?;
+    let day = source
+        .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+        .date_naive();
+    if day.to_string() != date {
+        return Err(format!("板块来源日期 {day} 与目标 {date} 不一致"));
+    }
+    let mut by_change = Vec::new();
+    let mut by_inflow = Vec::new();
+    for fact in batch.records() {
+        let row = BoardRow {
             code: fact.code.clone(),
             name: fact.name.clone(),
-            change_pct: fact.return_pct,
-            main_inflow: fact.main_net_yuan,
+            change_pct: fact.return_pct.filter(|v| v.is_finite()),
+            main_inflow: fact.main_net_yuan.filter(|v| v.is_finite()),
             leader_name: fact.leader_name.clone(),
-            // BoardFlows 不带这四个字段，保持 NULL 而不是补 0（BR-222）
-            vol_ratio: None,
-            turnover: None,
-            day1_ratio: None,
-            day5_ratio: None,
-        })
-        .collect();
-
-    // BoardFlows 返回的是按主力净流入降序；涨幅榜要按 return_pct 重排。
-    let mut by_change = rows.clone();
-    by_change.sort_by(|a, b| {
-        b.change_pct
-            .unwrap_or(f64::NEG_INFINITY)
-            .partial_cmp(&a.change_pct.unwrap_or(f64::NEG_INFINITY))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    Ok((by_change, rows))
-}
-
-/// 拉一路板块榜（旧路径，保留作 f3 的新浪兜底入口）。
-///
-/// 顺序：东财 gRPC 桥（全字段）→ 失败时 f3 回退新浪（只有涨跌幅/领涨股）。
-/// f62 没有备用源：新浪不提供主力净流入，硬算就是编造，所以直接报错留空。
-async fn fetch(fid: &str) -> Result<Vec<BoardRow>, String> {
-    let via_bridge = match crate::data_gateway::grpc_source::bridge_for("BoardRanking") {
-        Ok(bridge) => match bridge.board_ranking_async(fid, TOP_N).await {
-            Ok(crate::data_gateway::GatewayBatch::Available { records, .. }) => {
-                Ok(records.into_iter().map(BoardRow::from_fact).collect())
-            }
-            Ok(crate::data_gateway::GatewayBatch::VerifiedEmpty(_)) => Ok(Vec::new()),
-            Err(error) => Err(error.to_string()),
-        },
-        Err(error) => Err(error.to_string()),
-    };
-
-    match via_bridge {
-        Ok(rows) if !rows.is_empty() => Ok(rows),
-        Ok(_) => {
-            if fid == "f3" {
-                log::warn!("[板块榜] f3 东财桥返回空，回退新浪行业板块");
-                fetch_sina_boards(TOP_N).await
-            } else {
-                Ok(Vec::new())
-            }
+            ..Default::default()
+        };
+        if row.change_pct.is_some() {
+            by_change.push(row.clone());
         }
-        Err(error) => {
-            if fid == "f3" {
-                log::warn!("[板块榜] f3 东财桥失败（{error}），回退新浪行业板块");
-                fetch_sina_boards(TOP_N).await
-            } else {
-                Err(format!(
-                    "fid={fid}: {error}；该榜无备用源（新浪不提供主力净流入，强行推算等于编造）"
-                ))
-            }
+        if row.main_inflow.is_some() {
+            by_inflow.push(row);
         }
     }
+    by_change.sort_by(|a, b| b.change_pct.partial_cmp(&a.change_pct).unwrap());
+    by_inflow.sort_by(|a, b| b.main_inflow.partial_cmp(&a.main_inflow).unwrap());
+    Ok((by_change, by_inflow))
 }
 
 fn persist(
@@ -324,44 +259,41 @@ fn persist(
     date: &str,
     fid: &str,
     rows: &[BoardRow],
-) -> Result<usize, String> {
-    let mut written = 0usize;
-    for (index, row) in rows.iter().enumerate() {
-        written += diesel::sql_query(
-            "INSERT INTO board_ranking_daily (\
+) -> diesel::QueryResult<usize> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    conn.transaction(|conn| {
+        diesel::sql_query("DELETE FROM board_ranking_daily WHERE trade_date = ? AND rank_fid = ?")
+            .bind::<Text, _>(date)
+            .bind::<Text, _>(fid)
+            .execute(conn)?;
+        let mut written = 0usize;
+        for (index, row) in rows.iter().enumerate() {
+            written += diesel::sql_query(
+                "INSERT INTO board_ranking_daily (\
                 trade_date, rank_fid, rank_position, board_code, board_name,\
                 change_pct, main_inflow, leader_name, vol_ratio, turnover,\
                 day1_ratio, day5_ratio\
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\
-             ON CONFLICT(trade_date, rank_fid, board_code) DO UPDATE SET \
-                rank_position=excluded.rank_position,\
-                board_name=excluded.board_name,\
-                change_pct=excluded.change_pct,\
-                main_inflow=excluded.main_inflow,\
-                leader_name=excluded.leader_name,\
-                vol_ratio=excluded.vol_ratio,\
-                turnover=excluded.turnover,\
-                day1_ratio=excluded.day1_ratio,\
-                day5_ratio=excluded.day5_ratio,\
-                fetched_at=CURRENT_TIMESTAMP",
-        )
-        .bind::<Text, _>(date)
-        .bind::<Text, _>(fid)
-        .bind::<BigInt, _>(index as i64)
-        .bind::<Text, _>(&row.code)
-        .bind::<Text, _>(&row.name)
-        // 缺失列写 NULL，不补 0（BR-222）
-        .bind::<Nullable<Double>, _>(row.change_pct)
-        .bind::<Nullable<Double>, _>(row.main_inflow)
-        .bind::<Nullable<Text>, _>(row.leader_name.as_deref())
-        .bind::<Nullable<Double>, _>(row.vol_ratio)
-        .bind::<Nullable<Double>, _>(row.turnover)
-        .bind::<Nullable<Double>, _>(row.day1_ratio)
-        .bind::<Nullable<Double>, _>(row.day5_ratio)
-        .execute(conn)
-        .map_err(|error| format!("{fid} {} 写入失败: {error}", row.code))?;
-    }
-    Ok(written)
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind::<Text, _>(date)
+            .bind::<Text, _>(fid)
+            .bind::<BigInt, _>(index as i64)
+            .bind::<Text, _>(&row.code)
+            .bind::<Text, _>(&row.name)
+            // 缺失列写 NULL，不补 0（BR-222）
+            .bind::<Nullable<Double>, _>(row.change_pct)
+            .bind::<Nullable<Double>, _>(row.main_inflow)
+            .bind::<Nullable<Text>, _>(row.leader_name.as_deref())
+            .bind::<Nullable<Double>, _>(row.vol_ratio)
+            .bind::<Nullable<Double>, _>(row.turnover)
+            .bind::<Nullable<Double>, _>(row.day1_ratio)
+            .bind::<Nullable<Double>, _>(row.day5_ratio)
+            .execute(conn)?;
+        }
+        Ok(written)
+    })
 }
 
 pub async fn refresh_board_rankings(
@@ -370,25 +302,52 @@ pub async fn refresh_board_rankings(
 ) -> Result<BoardReport, String> {
     let mut report = BoardReport::default();
 
-    // 一次 BoardFlows 调用同时得到两榜（涨幅按 return_pct 重排、净流入用原序）。
-    let (f3, f62) = match fetch_both(TOP_N).await {
-        Ok((by_change, by_inflow)) => {
-            report.f3_count = by_change.len();
-            report.f62_count = by_inflow.len();
-            (by_change, by_inflow)
+    let gateway = crate::data_gateway::BoardDataGateway::default();
+    let local = gateway
+        .day1_flows(crate::data_gateway::BoardKind::Industry, TOP_N as u32)
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|batch| ranked_rows(date, &batch));
+    let (mut f3, mut f62) = local.unwrap_or_else(|error| {
+        report
+            .errors
+            .push(format!("LocalBridge BoardFlows: {error}"));
+        Default::default()
+    });
+    if f62.is_empty() {
+        if let Some(bundle) =
+            std::env::var_os("GRPC_MARKET_CLIENT_BUNDLE").filter(|p| !p.is_empty())
+        {
+            let external = gateway
+                .external_industry_snapshot(std::path::Path::new(&bundle), TOP_N as u32)
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|batch| ranked_rows(date, &batch));
+            match external {
+                Ok((changes, flows)) => {
+                    if f3.is_empty() {
+                        f3 = changes;
+                    }
+                    f62 = flows;
+                }
+                Err(error) => report
+                    .errors
+                    .push(format!("ExternalV1 BoardFlows: {error}")),
+            }
         }
-        Err(error) => {
-            // BoardFlows 整体失败时才回退新浪（只有涨幅/领涨股，没有净流入）。
-            log::warn!("[板块榜] BoardFlows 失败（{error}），f3 回退新浪概念板块");
-            report.errors.push(format!("BoardFlows: {error}"));
-            let sina = fetch_sina_boards(TOP_N).await.unwrap_or_else(|sina_error| {
-                report.errors.push(format!("新浪兜底也失败: {sina_error}"));
-                Vec::new()
-            });
-            report.f3_count = sina.len();
-            (sina, Vec::new())
+    }
+    if f62.is_empty() {
+        report.errors.push(format!("{date} 无有效主力净流入榜"));
+    }
+    if f3.is_empty() {
+        match fetch_sina_boards(SINA_CONCEPT_LIMIT).await {
+            Ok(rows) => f3 = rows,
+            Err(error) if !f62.is_empty() => report.errors.push(error),
+            Err(error) => return Err(format!("{}；{error}", report.errors.join("；"))),
         }
-    };
+    }
+    report.f3_count = f3.len();
+    report.f62_count = f62.len();
 
     if f3.is_empty() && f62.is_empty() {
         return Ok(report);
@@ -397,8 +356,12 @@ pub async fn refresh_board_rankings(
     let mut conn = db.get_conn().map_err(|e| e.to_string())?;
     create_schema(&mut conn).map_err(|e| e.to_string())?;
 
-    report.persisted += persist(&mut conn, date, "f3", &f3)?;
-    report.persisted += persist(&mut conn, date, "f62", &f62)?;
+    report.persisted = conn
+        .transaction::<_, diesel::result::Error, _>(|conn| {
+            let written = persist(conn, date, "f3", &f3)?;
+            Ok(written + persist(conn, date, "f62", &f62)?)
+        })
+        .map_err(|error| format!("{date} 板块榜写入失败: {error}"))?;
 
     Ok(report)
 }
@@ -443,6 +406,69 @@ pub fn top_gaining_boards(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_flows_require_source_date_and_rank_each_observed_metric() {
+        use crate::data_gateway::{BatchEvidence, BoardFlowFact, BoardKind, GatewayBatch};
+        let fact = |code: &str, pct, net| BoardFlowFact {
+            code: code.to_owned(),
+            name: code.to_owned(),
+            kind: BoardKind::Industry,
+            rank: 1,
+            return_pct: pct,
+            main_net_yuan: net,
+            leader_name: None,
+            leader_code: None,
+        };
+        let batch = GatewayBatch::Available {
+            evidence: BatchEvidence {
+                provider: crate::market_domain::ProviderId::Eastmoney,
+                source: "eastmoney-web".into(),
+                source_at: Some("2026-12-22T06:50:00Z".into()),
+                observed_at: "2026-12-22T06:50:01Z".into(),
+                batch_id: "TEST_CODE".into(),
+            },
+            records: vec![
+                fact("A", Some(2.0), None),
+                fact("B", None, Some(0.0)),
+                fact("C", Some(1.0), Some(100.0)),
+            ],
+        };
+        assert!(ranked_rows("2026-12-23", &batch).is_err());
+        let (changes, flows) = ranked_rows("2026-12-22", &batch).unwrap();
+        let codes = |rows: Vec<BoardRow>| rows.into_iter().map(|r| r.code).collect::<Vec<_>>();
+        assert_eq!(codes(changes), ["A", "C"]);
+        assert_eq!(codes(flows), ["C", "B"]);
+    }
+
+    #[test]
+    fn refresh_replaces_one_ranking_without_mixing_old_rows_or_losing_other_dates() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        create_schema(&mut conn).unwrap();
+        let row = |code: &str| BoardRow {
+            code: code.to_owned(),
+            name: code.to_owned(),
+            change_pct: Some(1.0),
+            ..Default::default()
+        };
+        for day in ["2026-12-21", "2026-12-22"] {
+            persist(&mut conn, day, "f3", &[row("BK1001"), row("BK1002")]).unwrap();
+        }
+        persist(&mut conn, "2026-12-22", "f3", &[row("gn_new")]).unwrap();
+        assert!(persist(&mut conn, "2026-12-22", "f3", &[row("dup"), row("dup")]).is_err());
+        persist(&mut conn, "2026-12-22", "f3", &[]).unwrap();
+        let latest = top_gaining_boards(&mut conn, "2026-12-22", 10).unwrap();
+        assert_eq!(
+            latest,
+            vec![("gn_new".to_owned(), "gn_new".to_owned(), 1.0)]
+        );
+        assert_eq!(
+            top_gaining_boards(&mut conn, "2026-12-21", 10)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 
     #[test]
     fn top_n_is_bounded() {

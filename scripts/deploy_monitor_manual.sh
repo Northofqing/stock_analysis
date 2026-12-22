@@ -59,6 +59,24 @@ if ! grep -aqF -- "$RUNTIME_ROOT" "$SOURCE"; then
     exit 1
 fi
 
+# The monitor invokes --early. An older shell script would silently run the
+# full transfer even when the VM still has yesterday's files.
+SYNC_SCRIPTS=(tdx_put_server.py sync_tdx_lday.sh)
+STAMP="$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$RUNTIME_ROOT/scripts"
+STAGE="$(mktemp -d "$RUNTIME_ROOT/scripts/.tdx-deploy.XXXXXX")"
+trap 'rm -f "$STAGE/tdx_put_server.py" "$STAGE/sync_tdx_lday.sh"; rmdir "$STAGE"' EXIT
+install -m 0644 "$REPO_ROOT/scripts/tdx_put_server.py" "$STAGE/tdx_put_server.py"
+install -m 0755 "$REPO_ROOT/scripts/sync_tdx_lday.sh" "$STAGE/sync_tdx_lday.sh"
+bash -n "$STAGE/sync_tdx_lday.sh"
+python3 -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_bytes())' "$STAGE/tdx_put_server.py"
+for name in "${SYNC_SCRIPTS[@]}"; do
+    file="$RUNTIME_ROOT/scripts/$name"
+    if [ -f "$file" ] && ! cmp -s "$STAGE/$name" "$file"; then
+        cp -p "$file" "$file.pre-deploy-$STAMP"
+    fi
+done
+
 find_runtime_pids() {
     if [ -f "$PIDFILE" ]; then
         local pid
@@ -102,12 +120,14 @@ else
     echo "[deploy] no running monitor found; starting a new one"
 fi
 
-STAMP="$(date +%Y%m%d-%H%M%S)"
 if [ -f "$DEST" ]; then
     OLD_HASH="$(shasum -a 256 "$DEST" | awk '{print $1}')"
     cp -p "$DEST" "$DEST.pre-deploy-$STAMP"
     echo "[deploy] old binary: ${OLD_HASH:0:24} -> $DEST.pre-deploy-$STAMP"
 fi
+for name in "${SYNC_SCRIPTS[@]}"; do
+    mv -f "$STAGE/$name" "$RUNTIME_ROOT/scripts/$name"
+done
 cp -f "$SOURCE" "$DEST"
 chmod +x "$DEST"
 NEW_HASH="$(shasum -a 256 "$DEST" | awk '{print $1}')"

@@ -24,7 +24,6 @@ use std::collections::{HashMap, HashSet};
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Text};
 
-use crate::data_gateway::GatewayBatch;
 use crate::database::ticket_lifecycle;
 use crate::database::DatabaseManager;
 use crate::monitor::quote_coverage::QuoteCoverage;
@@ -200,42 +199,19 @@ pub async fn scan(
 
     let bridge = crate::data_gateway::grpc_source::bridge_for("RealtimeQuotes")
         .map_err(|error| error.to_string())?;
-    let quotes = match bridge.realtime_quotes_async(&codes).await {
-        Ok(GatewayBatch::Available { records, .. }) => {
-            QuoteCoverage::observed(&codes, &records).log("watch_main");
-            records
-        }
-        Ok(GatewayBatch::VerifiedEmpty(_)) => {
-            QuoteCoverage::observed(&codes, &[]).log("watch_main");
-            return Ok(Vec::new());
-        }
-        // 整批被拒绝（停牌/无最新价/provider internal 等）时，二分隔离出坏票，
-        // 好票继续参与异动判断；坏票本轮直接丢，不造价格（BR-222）。
-        Err(error) => {
-            let reason = error.reason_code().to_owned();
-            let isolated = bridge.realtime_quotes_with_isolation(&codes).await;
-            let mut coverage = QuoteCoverage::observed(&codes, &isolated.quotes);
-            coverage.rejected = isolated.isolated.clone();
-            coverage.batches = isolated.requests;
-            coverage.log("watch_main_isolated");
-            log::warn!(
-                "[观察池] RealtimeQuotes 被 {} 拒绝, 二分隔离后取到 {} 只 / 隔离 {} 只 / 请求 {} 次{}",
-                reason,
-                isolated.quotes.len(),
-                isolated.isolated.len(),
-                isolated.requests,
-                if isolated.isolated.is_empty() {
-                    String::new()
-                } else {
-                    format!("（隔离: {}）", isolated.isolated.join(","))
-                }
-            );
-            if isolated.quotes.is_empty() {
-                return Ok(Vec::new());
-            }
-            isolated.quotes
-        }
-    };
+    let result = bridge.realtime_quotes_with_isolation(&codes).await;
+    QuoteCoverage::from_isolation(&codes, &result).log("watch_main");
+    if let Some(reason) = result.last_failure {
+        log::warn!(
+            "[观察池] 行情子批失败 last_reason={reason} 隔离={} 请求={}",
+            result.isolated.len(),
+            result.requests
+        );
+    }
+    let quotes = result.quotes;
+    if quotes.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let mut news_by_code: HashMap<String, Vec<(i64, String)>> = HashMap::new();
     for hit in news_hits {
@@ -534,43 +510,14 @@ async fn load_peer_alerts(
             return Err(format!("关联票行情拉取失败: {error}"));
         }
     };
-    let quotes = {
-        // provider 对一批里某些代码会整批返回 internal（常见于停牌/退市/
-        // 板块成分里的陈旧代码）。不能因为一个坏代码把整组关联票丢掉：
-        // 失败批次二分，直到隔离出单只坏票；coverage 记录每个子批次。
-        let mut queue: std::collections::VecDeque<Vec<String>> = std::collections::VecDeque::new();
-        queue.push_back(candidates.clone());
-        let mut coverage = QuoteCoverage::default();
-        let mut records = Vec::new();
-        let mut last_error: Option<String> = None;
-        while let Some(batch) = queue.pop_front() {
-            match bridge.realtime_quotes_async(&batch).await {
-                Ok(GatewayBatch::Available { records: got, .. }) => {
-                    coverage.merge(QuoteCoverage::observed(&batch, &got));
-                    records.extend(got);
-                }
-                Ok(GatewayBatch::VerifiedEmpty(_)) => {
-                    coverage.merge(QuoteCoverage::observed(&batch, &[]));
-                }
-                Err(error) => {
-                    last_error = Some(error.to_string());
-                    if batch.len() > 1 {
-                        let mid = batch.len() / 2;
-                        queue.push_front(batch[mid..].to_vec());
-                        queue.push_front(batch[..mid].to_vec());
-                    } else {
-                        coverage.merge(QuoteCoverage::failed(&batch));
-                    }
-                }
-            }
-        }
-        coverage.log("watch_peer");
-        if records.is_empty() && coverage.failed_batches > 0 && coverage.accepted == 0 {
-            let detail = last_error.unwrap_or_else(|| "all batches failed".to_owned());
+    let result = bridge.realtime_quotes_with_isolation(&candidates).await;
+    QuoteCoverage::from_isolation(&candidates, &result).log("watch_peer");
+    if result.quotes.is_empty() {
+        if let Some(detail) = result.last_failure {
             return Err(format!("关联票行情拉取失败: {detail}"));
         }
-        records
-    };
+    }
+    let quotes = result.quotes;
     let by_code: HashMap<&str, &crate::data_gateway::RealtimeMarketQuote> = quotes
         .iter()
         .map(|quote| (quote.code.as_str(), quote))

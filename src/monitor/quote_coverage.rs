@@ -24,8 +24,7 @@ impl QuoteCoverage {
     /// 正常响应：按请求代码计算缺失，不把未请求的响应算进 accepted。
     pub fn observed(requested: &[String], quotes: &[RealtimeMarketQuote]) -> Self {
         let requested_codes = unique_codes(requested);
-        let requested_set: HashSet<&str> =
-            requested_codes.iter().map(String::as_str).collect();
+        let requested_set: HashSet<&str> = requested_codes.iter().map(String::as_str).collect();
         let accepted_codes: HashSet<&str> = quotes
             .iter()
             .map(|quote| quote.code.trim())
@@ -44,6 +43,20 @@ impl QuoteCoverage {
             batches: 1,
             failed_batches: 0,
         }
+    }
+
+    /// 统计真实的物理请求次数，已隔离的票不再重复计为缺失。
+    pub(crate) fn from_isolation(
+        requested: &[String],
+        result: &crate::data_gateway::grpc_source::RealtimeQuoteIsolation,
+    ) -> Self {
+        let mut coverage = Self::observed(requested, &result.quotes);
+        let rejected: HashSet<_> = result.isolated.iter().collect();
+        coverage.missing.retain(|code| !rejected.contains(code));
+        coverage.rejected = result.isolated.clone();
+        coverage.batches = result.requests;
+        coverage.failed_batches = result.failed_requests;
+        coverage
     }
 
     /// 整批请求失败：所有请求代码都进入 rejected，不能当成空结果。
@@ -145,6 +158,22 @@ mod tests {
             provider: ProviderId::Tencent,
             batch_id: "test".to_owned(),
         }
+    }
+
+    #[test]
+    fn isolated_codes_and_missing_quotes_do_not_overlap() {
+        let result = crate::data_gateway::grpc_source::RealtimeQuoteIsolation {
+            quotes: vec![quote("600396", 10.0)],
+            isolated: vec!["001216".into()],
+            requests: 3,
+            failed_requests: 2,
+            last_failure: Some("no_verified_batch"),
+        };
+        let coverage = QuoteCoverage::from_isolation(&["600396".into(), "001216".into()], &result);
+        assert_eq!(coverage.accepted, 1);
+        assert!(coverage.missing.is_empty());
+        assert_eq!(coverage.rejected, ["001216"]);
+        assert_eq!((coverage.batches, coverage.failed_batches), (3, 2));
     }
 
     #[test]

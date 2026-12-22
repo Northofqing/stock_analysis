@@ -39,6 +39,23 @@ if [ ! -f "$DB" ]; then
   exit 22
 fi
 
+# 提前同步只读两市样本末条日期，未更新时不启动接收端、不打包。
+# 样本停牌也只会推迟提前任务，晚间全量仍按原覆盖门槛验收。
+if [ "${1:-}" = "--early" ]; then
+  read_dates=$(cat <<'POWERSHELL'
+$ErrorActionPreference = 'Stop'; foreach ($p in @('sh\lday\sh600519.day','sz\lday\sz000001.day')) { $f = [IO.File]::Open(('C:\new_tdx64\vipdoc\'+$p),'Open','Read','ReadWrite'); try { if ($f.Length -lt 32 -or $f.Length % 32 -ne 0) { exit 20 }; $null = $f.Seek(-32,'End'); $reader = New-Object IO.BinaryReader($f); $reader.ReadUInt32() } finally { $f.Dispose() } }
+POWERSHELL
+)
+  if ! dates="$(prlctl exec "$VM" --current-user powershell.exe -NoProfile -NonInteractive -Command "$read_dates" | tr -d '\r')"; then
+    log "通达信样本预检失败，等待下一次同步"
+    exit 21
+  fi
+  if [ "$dates" != "$(printf '%s\n%s' "${TARGET//-/}" "${TARGET//-/}")" ]; then
+    log "沪深样本尚未同时更新到 ${TARGET}，跳过本次传输"
+    exit 20
+  fi
+fi
+
 MAC_IP="$(ifconfig 2>/dev/null | awk '/inet 10\.211\.55\./{print $2; exit}')"
 if [ -z "$MAC_IP" ]; then
   log "找不到 10.211.55.x 地址（Parallels 共享网络未就绪）"
@@ -46,14 +63,20 @@ if [ -z "$MAC_IP" ]; then
 fi
 
 mkdir -p "$BASE/incoming" "$BASE/sh_unzip" "$BASE/sz_unzip"
-# 上一次异常退出可能留下占用端口的接收端
-lsof -ti tcp:"$PORT" 2>/dev/null | xargs -r kill 2>/dev/null || true
+if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  log "端口 $PORT 已有监听进程，停止本次同步"
+  exit 21
+fi
 rm -f "$BASE/incoming/tdx_sh.zip" "$BASE/incoming/tdx_sz.zip"
 
-python3 "$ROOT/scripts/tdx_put_server.py" "$PORT" "$BASE/incoming" >"$BASE/put_server.log" 2>&1 &
+python3 "$ROOT/scripts/tdx_put_server.py" "$PORT" "$BASE/incoming" "$MAC_IP" >"$BASE/put_server.log" 2>&1 &
 SERVER_PID=$!
 trap 'kill "$SERVER_PID" 2>/dev/null' EXIT
 sleep 1
+if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+  log "接收端启动失败，未发送文件"
+  exit 21
+fi
 
 log "传输开始 vm=$VM mac=$MAC_IP port=$PORT target=$TARGET"
 if ! prlctl exec "$VM" --current-user cmd /c \

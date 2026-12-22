@@ -2,8 +2,8 @@
 //!
 //! These facts are separate from the LocalBridgeV1 projections: a money-flow
 //! source is a date, while a board-flow row carries interval, five amounts,
-//! ratios, and record-level provenance. No consumer route uses these converters
-//! until a revision-bound server build has passed the flow acceptance gate.
+//! ratios, and record-level provenance. The board snapshot fallback uses the
+//! qualified one-shot reader. Daily security flows cannot supply live signals.
 
 use super::{BatchEvidence, BoardKind, GatewayBatch, GatewayError};
 use crate::grpc_client::envelope::{QueryAdmission, QueryResult};
@@ -371,6 +371,119 @@ pub fn admit_money_flow(
     })
 }
 
+/// Windows 的 Minute1 有时已附下一分钟的暂存点。保留原始批次证据，
+/// 只投影观测时刻已到、同一交易日且不超过两分钟的最后一个点。
+pub(super) fn admit_minute_flow(
+    requested: &InstrumentId,
+    q: &QueryResult,
+    now: DateTime<Utc>,
+) -> Result<GatewayBatch<super::MarketMoneyFlow>, GatewayError> {
+    #[derive(Deserialize)]
+    enum Scope {
+        Instrument(WireInstrument),
+    }
+    #[derive(Deserialize)]
+    struct Point {
+        scope: Scope,
+        interval: FlowInterval,
+        period_at: String,
+        main_net: f64,
+        super_large_net: f64,
+        large_net: f64,
+        medium_net: f64,
+        small_net: f64,
+        evidence: SourceEvidence,
+    }
+    let (evidence, observed_at) = admitted_envelope(q, MONEY_CAPABILITY, now)?;
+    if !(1..=2).contains(&q.records.len()) {
+        return Err(invalid(
+            MONEY_CAPABILITY,
+            "Minute1 requires one or two points",
+        ));
+    }
+    let mut selected = None;
+    let mut previous = None;
+    let offset = FixedOffset::east_opt(8 * 3600).unwrap();
+    for record in &q.records {
+        let point: Point = parse_payload(
+            record,
+            "magic.market.fund_flow_point",
+            &[],
+            MONEY_CAPABILITY,
+        )?;
+        let Scope::Instrument(id) = point.scope;
+        let raw = point
+            .evidence
+            .source_at()
+            .ok_or_else(|| invalid(MONEY_CAPABILITY, "Minute1 source time missing"))?;
+        let at = super::parse_evidence_instant(
+            MONEY_CAPABILITY,
+            ProviderId::Eastmoney,
+            "source_at",
+            raw,
+        )?;
+        if &id.into_equity(MONEY_CAPABILITY)? != requested
+            || point.interval != FlowInterval::Minute1
+            || point.evidence.provider() != ProviderId::Eastmoney
+            || point.evidence.batch_id() != q.batch_id
+            || point.evidence.observed_at() != q.observed_at
+            || at
+                .with_timezone(&offset)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+                != point.period_at
+            || previous.is_some_and(|prev| at <= prev)
+            || at > observed_at + chrono::Duration::minutes(1)
+        {
+            return Err(invalid(
+                MONEY_CAPABILITY,
+                "Minute1 identity, time or batch mismatch",
+            ));
+        }
+        previous = Some(at);
+        if at <= observed_at.min(now)
+            && now - at <= chrono::Duration::minutes(2)
+            && shanghai_date(at) == shanghai_date(now)
+        {
+            selected = Some(super::MarketMoneyFlow {
+                code: requested.code().to_owned(),
+                main_net: point.main_net,
+                super_large_net: point.super_large_net,
+                large_net: point.large_net,
+                medium_net: point.medium_net,
+                small_net: point.small_net,
+                source_at: at,
+                observed_at,
+                provider: ProviderId::Eastmoney,
+                batch_id: q.batch_id.clone(),
+            });
+        }
+    }
+    let batch_at = super::parse_evidence_instant(
+        MONEY_CAPABILITY,
+        ProviderId::Eastmoney,
+        "source_at",
+        &q.source_at,
+    )?;
+    if previous != Some(batch_at) {
+        return Err(invalid(MONEY_CAPABILITY, "Minute1 batch time mismatch"));
+    }
+    let point = selected.ok_or_else(|| {
+        GatewayError::classified(
+            MONEY_CAPABILITY,
+            Some(ProviderId::Eastmoney),
+            "stale",
+            "realtime_source_stale",
+            true,
+            "Minute1 has no fresh published point",
+        )
+    })?;
+    Ok(GatewayBatch::Available {
+        records: vec![point],
+        evidence,
+    })
+}
+
 fn board_kind(value: &str) -> Option<BoardKind> {
     match value {
         "Industry" => Some(BoardKind::Industry),
@@ -546,7 +659,7 @@ mod tests {
             selected_provider: "Eastmoney".into(),
             batch_id: format!(
                 "eastmoney-web:{}:unix-ms:{observed_ms}",
-                if schema == MONEY_SCHEMA {
+                if schema == MONEY_SCHEMA || schema == "magic.market.fund_flow_point" {
                     "fund-flow"
                 } else {
                     "board-flow"
@@ -564,6 +677,48 @@ mod tests {
             provenance: AcquisitionProvenance::ExternalMtlsAuthority("grpc-mtls:flow-test".into()),
             diagnostic_blocker: String::new(),
         }
+    }
+
+    #[test]
+    fn minute_flow_projects_only_published_points_with_matching_evidence() {
+        let now = DateTime::parse_from_rfc3339("2026-12-22T10:41:35+08:00")
+            .unwrap()
+            .to_utc();
+        let ms = now.timestamp_millis();
+        let point = |minute: &str, net: f64| {
+            let source = format!("2026-12-22T{minute}:00+08:00");
+            response(
+                "magic.market.fund_flow_point",
+                &source,
+                ms,
+                json!({
+                    "scope":{"Instrument":{"exchange":"Shenzhen","code":"300005","asset_class":"Equity"}},
+                    "interval":"Minute1","period_at":format!("2026-12-22 {minute}"),
+                    "main_net":net,"main_ratio":null,"super_large_net":0.0,"large_net":net,
+                    "medium_net":0.0,"small_net":-net,
+                    "evidence":{"provider":"Eastmoney","source_at":source,
+                        "observed_at":format!("unix-ms:{ms}"),"batch_id":format!("eastmoney-web:fund-flow:unix-ms:{ms}")}
+                }),
+            )
+        };
+        let mut q = point("10:42", 999.0);
+        let read = |q: &QueryResult| admit_minute_flow(&requested_money(), q, now);
+        assert!(read(&q).is_err());
+        q.records.insert(0, point("10:41", -42.0).records.remove(0));
+        let batch = read(&q).unwrap();
+        assert_eq!(batch.records().len(), 1);
+        assert_eq!(batch.records()[0].main_net, -42.0);
+        assert_eq!(
+            batch.records()[0].source_at,
+            now - chrono::Duration::seconds(35)
+        );
+        assert!(read(&point("10:39", 100.0)).is_err());
+        assert_eq!(
+            read(&point("10:41", 0.0)).unwrap().records()[0].main_net,
+            0.0
+        );
+        q.batch_id.push('x');
+        assert!(read(&q).is_err());
     }
 
     fn money_response() -> QueryResult {

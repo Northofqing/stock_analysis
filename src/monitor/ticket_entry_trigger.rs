@@ -28,7 +28,7 @@ use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Double, Nullable, Text};
 
 use crate::data_gateway::grpc_source;
-use crate::data_gateway::{GatewayBatch, RealtimeMarketQuote};
+use crate::data_gateway::RealtimeMarketQuote;
 use crate::database::{ticket_lifecycle, ticket_paper_intent, DatabaseManager};
 use crate::monitor::buy_zone;
 use crate::monitor::ticket_decision::{
@@ -697,28 +697,18 @@ pub async fn evaluate(cache: &TriggerCache) -> Result<Vec<TriggerHit>, String> {
     let policy_mode = trigger_policy_mode();
     let codes = cache.codes();
     let bridge = grpc_source::bridge_for("RealtimeQuotes").map_err(|error| error.to_string())?;
-    let quotes: Vec<RealtimeMarketQuote> = match bridge.realtime_quotes_async(&codes).await {
-        Ok(GatewayBatch::Available { records, .. }) => records,
-        Ok(GatewayBatch::VerifiedEmpty(_)) => Vec::new(),
-        Err(error) => {
-            // provider 对整批（含个别停牌/陈旧代码）可能回 no_verified_batch；
-            // 触发确认不能因为一只坏票或批次上限整组不跑。二分隔离后继续；
-            // 只有全部代码都被隔离时才报错。
-            let reason = error.reason_code().to_owned();
-            let isolated = bridge.realtime_quotes_with_isolation(&codes).await;
-            log::warn!(
-                "[触发确认] RealtimeQuotes 被 {} 拒绝, 二分隔离后取到 {} 只 / 隔离 {} 只 / 请求 {} 次",
-                reason,
-                isolated.quotes.len(),
-                isolated.isolated.len(),
-                isolated.requests
-            );
-            if isolated.quotes.is_empty() {
-                return Err(format!("行情拉取失败: {error}"));
-            }
-            isolated.quotes
+    let result = bridge.realtime_quotes_with_isolation(&codes).await;
+    if let Some(reason) = result.last_failure {
+        log::warn!(
+            "[触发确认] 行情子批失败 last_reason={reason} 隔离={} 请求={}",
+            result.isolated.len(),
+            result.requests
+        );
+        if result.quotes.is_empty() {
+            return Err(format!("行情拉取失败: {reason}"));
         }
-    };
+    }
+    let quotes = result.quotes;
     let by_code: HashMap<&str, &RealtimeMarketQuote> = quotes
         .iter()
         .map(|quote| (quote.code.as_str(), quote))

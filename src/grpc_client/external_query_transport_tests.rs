@@ -9,6 +9,21 @@ use std::time::Duration;
 use tonic::transport::{Certificate, ClientTlsConfig, Identity};
 
 #[test]
+fn minute_flow_route_is_bound_to_fund_flow_series_only() {
+    use crate::grpc_client::external_pb::magic::market::v1::Operation;
+    let route = ExternalQueryMethod::from_external_operation(Operation::FundFlowSeries).unwrap();
+    let method = tonic::GrpcMethod::new("magic.market.v1.MarketDataService", "FundFlowSeries");
+    assert!(route.matches_binding(
+        "/magic.market.v1.MarketDataService/FundFlowSeries",
+        Some(&method)
+    ));
+    assert!(!route.matches_binding(
+        "/magic.market.v1.MarketDataService/MoneyFlows",
+        Some(&method)
+    ));
+}
+
+#[test]
 fn minute_data_route_is_mapped_and_method_bound() {
     let route = ExternalQueryMethod::from_external_operation(
         crate::grpc_client::external_pb::magic::market::v1::Operation::MinuteData,

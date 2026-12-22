@@ -93,6 +93,8 @@ pub(crate) enum ExternalQueryMethod {
     /// 2026-11-17 14:00 槽 10 只×5 日全部失败即此。
     #[serde(rename = "OPERATION_MINUTE_DATA")]
     MinuteData,
+    #[serde(rename = "OPERATION_FUND_FLOW_SERIES")]
+    FundFlowSeries,
 }
 
 impl ExternalQueryMethod {
@@ -119,6 +121,7 @@ impl ExternalQueryMethod {
             Self::BoardConstituents => "BoardConstituents",
             Self::FinancialStatements => "FinancialStatements",
             Self::MinuteData => "MinuteData",
+            Self::FundFlowSeries => "FundFlowSeries",
         }
     }
 
@@ -151,6 +154,7 @@ impl ExternalQueryMethod {
             Self::BoardConstituents => "/magic.market.v1.MarketDataService/BoardConstituents",
             Self::FinancialStatements => "/magic.market.v1.MarketDataService/FinancialStatements",
             Self::MinuteData => "/magic.market.v1.MarketDataService/MinuteData",
+            Self::FundFlowSeries => "/magic.market.v1.MarketDataService/FundFlowSeries",
         }
     }
 
@@ -197,6 +201,7 @@ impl ExternalQueryMethod {
             Operation::FinancialStatements => Some(Self::FinancialStatements),
             Operation::Announcements => Some(Self::Announcements),
             Operation::MinuteData => Some(Self::MinuteData),
+            Operation::FundFlowSeries => Some(Self::FundFlowSeries),
             _ => None,
         }
     }
@@ -499,6 +504,7 @@ impl ExternalQueryTransport {
                     client.financial_statements(request).await
                 }
                 ExternalQueryMethod::MinuteData => client.minute_data(request).await,
+                ExternalQueryMethod::FundFlowSeries => client.fund_flow_series(request).await,
             }
         };
         let bind = |mut evidence: ExternalWireEvidenceV1| {

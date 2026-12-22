@@ -521,6 +521,23 @@ pub fn build_external_native_query_request(
                 serde_json::json!({ "instruments": instruments }),
             )
         }
+        ExternalOperation::FundFlowSeries => {
+            // 最后一条可能标记尚未结束的下一分钟，保留上一条以便按证据时间选择。
+            ensure_only_keys(&params, &["instrument"])?;
+            let instrument = required_instrument(&params)?;
+            if !matches!(
+                instrument["exchange"].as_str(),
+                Some("Shanghai" | "Shenzhen")
+            ) {
+                return Err(ExternalContractError::InvalidParameters);
+            }
+            (
+                "magic.market.fund_flow_series.request",
+                1,
+                "Eastmoney".to_owned(),
+                serde_json::json!({"scope":{"Instrument":instrument},"interval":"Minute1","limit":2}),
+            )
+        }
         ExternalOperation::MinuteData => {
             // 7.4：分钟线走 ExternalV1。选源按有没有历史日期分叉（2026-11-17
             // Windows 实测回复）：
@@ -730,6 +747,29 @@ mod tests {
         let payload = request.payload.expect("external request payload");
         let data = serde_json::from_slice(&payload.data).expect("external request JSON");
         (payload.schema, data, request.allow_unadmitted)
+    }
+
+    #[test]
+    fn live_fund_flow_requests_one_equity_and_last_two_minutes() {
+        let instrument = json!({"exchange":"Shanghai","code":"600519","asset_class":"Equity"});
+        let request = build_external_native_query_request(
+            ExternalOperation::FundFlowSeries,
+            json!({"instrument": instrument}),
+        )
+        .unwrap();
+        assert_eq!(request.preferred_provider, "Eastmoney");
+        let (schema, payload, diagnostic) = payload_json(request);
+        assert!(!diagnostic);
+        assert_eq!(schema, "magic.market.fund_flow_series.request");
+        assert_eq!(
+            payload,
+            json!({"scope":{"Instrument":instrument},"interval":"Minute1","limit":2})
+        );
+        assert!(build_external_native_query_request(
+            ExternalOperation::FundFlowSeries,
+            json!({"instrument":instrument,"interval":"Day1"}),
+        )
+        .is_err());
     }
 
     #[test]

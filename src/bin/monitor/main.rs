@@ -5707,10 +5707,10 @@ async fn lhb_sync_loop() {
 /// marker `data/daily_bars_full/<date>` 判重，重启不重放。
 /// 2026-10-24：通达信盘后文件同步（Windows VM → Mac → stock_daily）。
 ///
-/// 21:30 先跑这一步：provider 四路（Tdx/Tencent/Sina/Baidu）从 2026-10-19 起全灭，
+/// 盘后优先尝试文件，21:30 保留全量兜底。provider 四路（Tdx/Tencent/Sina/Baidu）从 2026-10-19 起全灭，
 /// 盘后 `.day` 是唯一稳定能出数的路径。脚本退出码：
 /// 0 成功 / 20 文件过期（TDX 客户端没下当日）/ 21 传输失败 / 22 导入失败 / 23 覆盖不足。
-async fn tdx_lday_daily_sync(date_text: &str) -> bool {
+async fn tdx_lday_daily_sync(date_text: &str, early: bool) -> bool {
     let script = std::path::Path::new("scripts/sync_tdx_lday.sh");
     if !script.exists() {
         log::warn!("[日线全量] 缺少 scripts/sync_tdx_lday.sh，退回 provider 路径");
@@ -5718,6 +5718,8 @@ async fn tdx_lday_daily_sync(date_text: &str) -> bool {
     }
     let output = tokio::process::Command::new("bash")
         .arg(script)
+        .args(early.then_some("--early"))
+        .kill_on_drop(true)
         .env("SYNC_TARGET_DATE", date_text)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -5837,7 +5839,22 @@ fn recompute_ma_after_daily(date_text: &str) {
     }
 }
 
+/// 盘后观察池与明日计划前优先导入已到齐的通达信文件。
+/// 每个窗口只尝试一次，防止 Windows 尚未更新时不断打包传输。
+fn early_daily_slot(time: chrono::NaiveTime) -> Option<u8> {
+    let at = |hour, minute| chrono::NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
+    if (at(15, 15)..at(15, 40)).contains(&time) {
+        Some(1)
+    } else if (at(16, 5)..at(16, 30)).contains(&time) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 async fn full_universe_bars_loop() {
+    let mut last_early = None;
+    let mut early_complete = None;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(300)).await;
         let now = chrono::Local::now();
@@ -5845,11 +5862,26 @@ async fn full_universe_bars_loop() {
         if !calendar::is_trading_day(today) {
             continue;
         }
-        if now.time() < chrono::NaiveTime::from_hms_opt(21, 30, 0).unwrap() {
-            continue;
-        }
         let date_text = today.format("%Y-%m-%d").to_string();
         let marker = std::path::Path::new("data/daily_bars_full").join(&date_text);
+        if now.time() < chrono::NaiveTime::from_hms_opt(21, 30, 0).unwrap() {
+            let Some(slot) = early_daily_slot(now.time()) else {
+                continue;
+            };
+            if marker.exists() || early_complete == Some(today) || last_early == Some((today, slot))
+            {
+                continue;
+            }
+            last_early = Some((today, slot));
+            // 提前导入只为盘后选股和计划提供已确认的收盘数据。
+            // 不写全量标记，晚间保留原有复核、重算和兜底。
+            if tdx_lday_daily_sync(&date_text, true).await {
+                early_complete = Some(today);
+                recompute_ma_after_daily(&date_text);
+                log::info!("[日线全量] 盘后提前导入完成 date={date_text} slot={slot}");
+            }
+            continue;
+        }
         if marker.exists() {
             refresh_attribution_benchmark_if_needed(&date_text);
             recompute_ma_after_daily(&date_text);
@@ -5859,7 +5891,7 @@ async fn full_universe_bars_loop() {
         // 2026-10-24：先走通达信盘后文件。脚本自己校验「文件最新日期 >= 今天」
         // 与「当日覆盖 >= 800」，成功就在这里结束，不再跑 provider 全量
         // （那条路从 10-19 起四路全灭，仍会烧 45 分钟预算）。
-        if tdx_lday_daily_sync(&date_text).await {
+        if tdx_lday_daily_sync(&date_text, false).await {
             log::info!("[日线全量] 通达信盘后文件导入完成，跳过 provider 路径 date={date_text}");
             if let Some(parent) = marker.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -10595,28 +10627,72 @@ mod tests_br211_paper_exit_containment {
 /// 亿元换算: 上游 MoneyFlows 的 main_net 单位为元。
 const YUAN_PER_YI: f64 = 1e8;
 
-/// A2: 盘中批量资金流 overlay — 按 code 收集 MoneyFlows op (Eastmoney 实时) 的
-/// 当日主力净流 (元 → 亿), 覆盖两路硬编码 None 的数据源 (limit_up.rs /
-/// project_top_stock_batch)。失败时返回空 overlay, 调用方走 TopStock fallback。
+/// 盘中用独立的 Minute1 观测。逐票保留原始审计批次，不把日级数据改成实时。
 async fn fetch_flow_overlay(codes: Vec<String>) -> std::collections::HashMap<String, f64> {
-    let mut overlay: std::collections::HashMap<String, f64> = Default::default();
-    let Ok(bridge) = stock_analysis::data_gateway::grpc_source::bridge_for("MoneyFlows") else {
-        log::warn!("[盘中监控] MoneyFlows bridge 不可用, 资金面信号走 fallback");
-        return overlay;
-    };
+    use futures::{stream, StreamExt};
+    use stock_analysis::data_gateway::MarketCapabilitiesGateway;
+    use stock_analysis::monitor::data_mode::{mark_capability_success, Capability};
+
+    let mut overlay = std::collections::HashMap::new();
     if codes.is_empty() {
         return overlay;
     }
-    match bridge.money_flows_async(&codes).await {
-        Ok(stock_analysis::data_gateway::review::GatewayBatch::Available { records, .. }) => {
-            for r in records {
-                overlay.insert(r.code, r.main_net / YUAN_PER_YI);
+    let gateway = MarketCapabilitiesGateway::new();
+    if std::env::var_os("GRPC_MARKET_CLIENT_BUNDLE").is_some_and(|path| !path.is_empty()) {
+        // 共享期限，不让资金面故障拖住后续严格的持仓报价刷新。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut pending = stream::iter(codes.clone())
+            .map(|code| async move {
+                MarketCapabilitiesGateway::new()
+                    .minute_money_flow(&code)
+                    .await
+            })
+            .buffer_unordered(3);
+        loop {
+            match tokio::time::timeout_at(deadline, pending.next()).await {
+                Ok(Some(Ok(batch))) => {
+                    for point in batch.records() {
+                        overlay.insert(point.code.clone(), point.main_net / YUAN_PER_YI);
+                    }
+                }
+                Ok(Some(Err(error))) => log::warn!(
+                    "[盘中监控] Minute1 资金流不可用 reason={}",
+                    error.reason_code()
+                ),
+                Ok(None) => break,
+                Err(_) => {
+                    log::warn!("[盘中监控] Minute1 资金流超过本轮 5 秒期限");
+                    break;
+                }
             }
         }
-        Ok(_) => {
-            log::debug!("[盘中监控] 资金流 overlay 空批次 (codes={})", codes.len());
+    } else {
+        match gateway.money_flows(&codes).await {
+            Ok(batch) => {
+                let now = chrono::Utc::now();
+                for point in batch.records() {
+                    if codes.contains(&point.code)
+                        && point.source_at <= point.observed_at
+                        && point.observed_at <= now
+                        && now - point.source_at <= chrono::Duration::minutes(2)
+                    {
+                        overlay.insert(point.code.clone(), point.main_net / YUAN_PER_YI);
+                    }
+                }
+            }
+            Err(error) => log::warn!("[盘中监控] 本地资金流不可用: {error}"),
         }
-        Err(e) => log::warn!("[盘中监控] 资金流 overlay 获取失败: {e}"),
+    }
+    if overlay.len() == codes.len() {
+        if let Err(error) = mark_capability_success(Capability::MoneyFlow) {
+            log::warn!("[盘中监控] 资金流健康状态写入失败: {error}");
+        }
+    } else {
+        log::warn!(
+            "[盘中监控] 资金流覆盖 {}/{}，缺失项跳过资金信号",
+            overlay.len(),
+            codes.len()
+        );
     }
     overlay
 }
@@ -13100,7 +13176,7 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                     // 盘后那轮仍用 15:30 落库的最终榜 + 当日日线，来源 board_rotation。
                     // 每天只尝试一次（失败不重试），避免在收盘前把桥打满。
                     if calendar::is_trading_day(advice_report_date)
-                        && now_time >= chrono::NaiveTime::from_hms_opt(14, 50, 0).unwrap()
+                        && stock_analysis::monitor::watch_pool_intraday::selection_window(now_time)
                     {
                         static WATCH_POOL_PM_LAST: std::sync::Mutex<Option<chrono::NaiveDate>> =
                             std::sync::Mutex::new(None);
@@ -13170,16 +13246,19 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                     // 板块榜落库（2026-10-18）：15:30，早于 15:44 的票优先级。
                     // 这个时序是必须的 —— 优先级要读当日 board_ranking_daily 算"板块强度"，
                     // 板块榜晚于优先级写就等于当天永远读不到。
-                    // 两路排行各 30 条：f3 涨幅榜 / f62 主力净流入榜。
+                    // 15:30 只有涨幅榜时，15:35 后再尝试一次资金榜。
                     if calendar::is_trading_day(advice_report_date)
                         && now_time >= chrono::NaiveTime::from_hms_opt(15, 30, 0).unwrap()
                     {
-                        static BOARD_RANK_LAST: std::sync::Mutex<Option<chrono::NaiveDate>> =
-                            std::sync::Mutex::new(None);
+                        static BOARD_RANK_LAST: std::sync::Mutex<
+                            Option<(chrono::NaiveDate, bool)>,
+                        > = std::sync::Mutex::new(None);
+                        let retry_window =
+                            now_time >= chrono::NaiveTime::from_hms_opt(15, 35, 0).unwrap();
                         let already = BOARD_RANK_LAST
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .map(|d| d == advice_report_date)
+                            .map(|(day, done)| day == advice_report_date && (done || !retry_window))
                             .unwrap_or(false);
                         if !already {
                             if let Some(db) = stock_analysis::database::DatabaseManager::try_get() {
@@ -13195,7 +13274,7 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                                         *BOARD_RANK_LAST
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner()) =
-                                            Some(advice_report_date);
+                                            Some((advice_report_date, report.f62_count > 0 || retry_window));
                                     }
                                     Err(error) => log::warn!(
                                         "[板块榜] 失败, 保留重试 date={date_text}: {error}"
@@ -14347,8 +14426,7 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
 
                         // A2 (2026-08-31): 盘中批量资金流 overlay — 上游 RealtimeQuotes
                         // 视图无主力净流字段 (delegate 5 字段), ProviderTopNRankings 盘中
-                        // 不 admit; MoneyFlows op (Eastmoney 实时) 批量携带 main_net,
-                        // 按 code 覆盖两路硬编码 None 的数据源, 恢复主力排名 + 资金面 check。
+                        // 不 admit。按 code 提取最近已发布的分钟主力净额，缺失的票跳过。
                         // volume_ratio 上游无实时视图, vol_burst 保持 A1 哨兵静默。
                         let flow_codes = scanner_position_quotes
                             .as_ref()
@@ -17959,7 +18037,20 @@ mod tests_post_session_review_scheduler {
 
 #[cfg(test)]
 mod tests_flow_overlay {
-    use super::{overlay_net_yi, YUAN_PER_YI};
+    use super::{early_daily_slot, overlay_net_yi, YUAN_PER_YI};
+
+    #[test]
+    fn early_daily_slots_are_bounded_and_do_not_replace_evening_sync() {
+        let slot = |h, m| early_daily_slot(chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap());
+        assert_eq!(slot(14, 59), None);
+        assert_eq!(slot(15, 15), Some(1));
+        assert_eq!(slot(15, 39), Some(1));
+        assert_eq!(slot(15, 40), None);
+        assert_eq!(slot(16, 5), Some(2));
+        assert_eq!(slot(16, 30), None);
+        assert_eq!(slot(21, 30), None);
+    }
+
     use std::collections::HashMap;
     use stock_analysis::market_data::TopStock;
 

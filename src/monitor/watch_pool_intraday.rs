@@ -10,8 +10,6 @@
 //! 与盘后 `board_rotation` 分开，复盘时能直接比较两种时点。
 
 use crate::data_gateway::grpc_source;
-use crate::data_gateway::GatewayBatch;
-use crate::data_gateway::market_data::RealtimeMarketQuote;
 use crate::database::DatabaseManager;
 use crate::monitor::{
     board_member, board_ranking_snapshot, quote_coverage::QuoteCoverage, ticket_entry_proposal,
@@ -25,9 +23,6 @@ use std::collections::{HashMap, HashSet};
 pub const INTRADAY_SOURCE: &str = "board_rotation_pm";
 /// note 里的口径标签。
 pub const INTRADAY_LABEL: &str = "盘中14:50";
-/// 行情批次大小（桥对单批 code 数有限制；实测 50 只可成功，100 只整批
-/// 返回 no_verified_batch，随后二分隔离会放大到 64 次请求）。
-const QUOTE_CHUNK: usize = 50;
 /// 取当日榜 top 板块数，与 `BOARD_TOP_N` 对齐。
 const TOP_BOARDS: usize = 10;
 
@@ -56,7 +51,24 @@ impl IntradayReport {
     }
 }
 
-/// 跑一轮盘中选票。失败返回 Err 由调用方记 warn 并在下一个 tick 重试。
+/// 只在收盘前采集，重启时不补跑已过期的盘中任务。
+pub fn selection_window(time: chrono::NaiveTime) -> bool {
+    (chrono::NaiveTime::from_hms_opt(14, 50, 0).unwrap()
+        ..chrono::NaiveTime::from_hms_opt(15, 0, 0).unwrap())
+        .contains(&time)
+}
+
+fn require_live_quotes(date: &str, now: chrono::NaiveDateTime, count: usize) -> Result<(), String> {
+    if date != now.date().to_string() || !selection_window(now.time()) {
+        return Err(format!("盘中选票已过采集窗口 date={date} now={now}"));
+    }
+    if count == 0 {
+        return Err("成分股无有效实时报价，跳过盘中入池和推送".to_owned());
+    }
+    Ok(())
+}
+
+/// 每个交易日最多尝试一次。行情不足时不写票，保留独立的盘后选股。
 pub async fn run(db: &DatabaseManager, date: &str) -> Result<IntradayReport, String> {
     // 1) 当日实时板块榜（BoardFlows；失败时函数内部已回退新浪，只有两路都失败才 Err）。
     let board_report = board_ranking_snapshot::refresh_board_rankings(db, date).await?;
@@ -75,6 +87,7 @@ pub async fn run(db: &DatabaseManager, date: &str) -> Result<IntradayReport, Str
     let codes = member_codes(db, date)?;
     let (pct_by_code, quote_coverage) = fetch_pct_map(&codes).await;
     let quoted = quote_coverage.accepted;
+    require_live_quotes(date, chrono::Local::now().naive_local(), quoted)?;
 
     // 5) 用实时涨幅建池（source=board_rotation_pm）。
     let live = ticket_watch_pool::LiveSnapshot {
@@ -142,7 +155,8 @@ async fn collect_leader_codes() -> HashSet<String> {
     for kind in [BoardKind::Industry, BoardKind::Concept] {
         match BoardDataGateway::default()
             .day1_flows(kind, TOP_BOARDS as u32)
-            .await {
+            .await
+        {
             Ok(batch) => {
                 for fact in batch.records() {
                     if let Some(code) = &fact.leader_code {
@@ -200,9 +214,9 @@ fn normalized_unique_codes(codes: &[String]) -> Vec<String> {
 /// 批量拉实时涨幅；单批失败只记录，不影响其它批次。
 async fn fetch_pct_map(codes: &[String]) -> (HashMap<String, f64>, QuoteCoverage) {
     let mut map = HashMap::new();
-    let mut coverage = QuoteCoverage::default();
     let codes = normalized_unique_codes(codes);
     if codes.is_empty() {
+        let coverage = QuoteCoverage::default();
         coverage.log("intraday");
         return (map, coverage);
     }
@@ -212,38 +226,13 @@ async fn fetch_pct_map(codes: &[String]) -> (HashMap<String, f64>, QuoteCoverage
         failed.log("intraday");
         return (map, failed);
     };
-    for chunk in codes.chunks(QUOTE_CHUNK) {
-        let quotes: Vec<RealtimeMarketQuote> = match bridge.realtime_quotes_async(chunk).await {
-            Ok(GatewayBatch::Available { records, .. }) => {
-                coverage.merge(QuoteCoverage::observed(chunk, &records));
-                records
-            }
-            Ok(GatewayBatch::VerifiedEmpty(_)) => {
-                coverage.merge(QuoteCoverage::observed(chunk, &[]));
-                Vec::new()
-            }
-            Err(error) => {
-                // 与主观察池/触发确认一致：整批失败先二分隔离，不能因一只坏票
-                // 或批次上限让整段盘中选票停跑。
-                let reason = error.reason_code().to_owned();
-                let isolated = bridge.realtime_quotes_with_isolation(chunk).await;
-                let mut batch = QuoteCoverage::observed(chunk, &isolated.quotes);
-                batch.rejected = isolated.isolated.clone();
-                batch.batches = isolated.requests;
-                coverage.merge(batch);
-                log::warn!(
-                    "[盘中选票] 行情批次被 {} 拒绝, 隔离后取到 {} 只 / 隔离 {} 只 / 请求 {} 次",
-                    reason,
-                    isolated.quotes.len(),
-                    isolated.isolated.len(),
-                    isolated.requests
-                );
-                isolated.quotes
-            }
-        };
-        for quote in quotes {
-            map.insert(quote.code, quote.change_percent);
-        }
+    let result = bridge.realtime_quotes_with_isolation(&codes).await;
+    let coverage = QuoteCoverage::from_isolation(&codes, &result);
+    if let Some(reason) = result.last_failure {
+        log::warn!("[盘中选票] 行情子批失败 last_reason={reason}");
+    }
+    for quote in result.quotes {
+        map.insert(quote.code, quote.change_percent);
     }
     coverage.log("intraday");
     (map, coverage)
@@ -308,6 +297,18 @@ pub fn render_push(db: &DatabaseManager, report: &IntradayReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intraday_selection_needs_live_prices_before_close() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let check =
+            |h, m, n| require_live_quotes("2026-12-21", day.and_hms_opt(h, m, 0).unwrap(), n);
+        assert!(check(14, 49, 50).is_err());
+        assert!(check(14, 50, 1).is_ok());
+        assert!(check(14, 55, 0).is_err());
+        assert!(check(15, 0, 50).is_err());
+        assert!(check(21, 8, 50).is_err());
+    }
 
     #[test]
     fn quote_codes_are_trimmed_unique_and_non_empty() {

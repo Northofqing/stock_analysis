@@ -534,6 +534,10 @@ fn collect_board_picks(
         let Some(mut members) = by_board.remove(&board.board_name) else {
             continue;
         };
+        // 盘中排名只比较本轮拿到实时报价的成分股，缺价的龙头也不能占名额。
+        if live.is_some() {
+            members.retain(|member| member.pct_chg.is_some_and(f64::is_finite));
+        }
         // 排序：今日涨停优先，其次按涨幅降序，涨幅缺失的排最后（BR-222：不补 0）。
         //
         // 2026-10-21 改动原因：原逻辑只看「上一交易日涨幅」。stock_daily 当天常常

@@ -1,4 +1,4 @@
-//! Isolated, one-shot ExternalV1 flow reader. No production source uses it.
+//! One-shot ExternalV1 flow reader with per-request qualification and no retries.
 
 use super::*;
 use crate::grpc_client::connection_qualification::ConnectionIdentity;

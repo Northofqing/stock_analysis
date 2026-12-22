@@ -204,6 +204,23 @@ impl MarketCapabilitiesGateway {
         }
     }
 
+    /// Each minute request is a separate, audited batch. Never join evidence
+    /// across instruments or pass the date-only MoneyFlows product as live.
+    pub async fn minute_money_flow(
+        &self,
+        code: &str,
+    ) -> Result<GatewayBatch<MarketMoneyFlow>, GatewayError> {
+        let hash = acquisition_request_hash(
+            MONEY_FLOW_CAPABILITY,
+            format!("ExternalV1:FundFlowSeries:{code}:Minute1:2"),
+        );
+        let result = match super::grpc_source::bridge_for("FundFlowSeries") {
+            Ok(bridge) => bridge.minute_money_flow(code).await,
+            Err(error) => Err(error),
+        };
+        audit_routed_gateway_result(MONEY_FLOW_CAPABILITY, &hash, result)
+    }
+
     /// Returns an explicit contract error until the separately licensed
     /// `magic-emquant-rs` provider is wired at the dependency boundary.
     ///

@@ -1,0 +1,81 @@
+"""Exercise the early guard without reading a VM or writing the stock database."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+
+
+class EarlySyncTests(unittest.TestCase):
+    def test_deploy_installs_matching_scripts_and_keeps_previous_versions(self):
+        scripts = Path(__file__).resolve().parents[1]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, runtime = root / "repo", root / "runtime"
+            (repo / "target/release").mkdir(parents=True)
+            (repo / "target/release/monitor").write_text(str(runtime))
+            (repo / "scripts").mkdir()
+            (runtime / "scripts").mkdir(parents=True)
+            names = ("tdx_put_server.py", "sync_tdx_lday.sh")
+            for name in names:
+                shutil.copyfile(scripts / name, repo / "scripts" / name)
+                (runtime / "scripts" / name).write_text("previous")
+
+            # No process discovery or monitor launch in this fixture.
+            for name, body in [
+                ("pgrep", "exit 1"),
+                ("python3", 'if [ "$2" = "$STOCK_ANALYSIS_RUNTIME_ROOT/target/release/monitor" ]; then exit 73; fi\nexec /usr/bin/python3 "$@"'),
+            ]:
+                cmd = root / name
+                cmd.write_text("#!/bin/sh\n" + body + "\n")
+                cmd.chmod(0o700)
+            result = subprocess.run(
+                ["bash", str(scripts / "deploy_monitor_manual.sh"), "--no-build"],
+                env=dict(os.environ, PATH=f"{root}:/usr/bin:/bin", STOCK_ANALYSIS_REPO_ROOT=str(repo),
+                         STOCK_ANALYSIS_RUNTIME_ROOT=str(runtime)),
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 73, result.stderr)
+            for name in names:
+                self.assertEqual((runtime / "scripts" / name).read_bytes(), (scripts / name).read_bytes())
+                backups = list((runtime / "scripts").glob(f"{name}.pre-deploy-*"))
+                self.assertEqual([p.read_text() for p in backups], ["previous"])
+
+    def test_preflight_requires_both_markets_and_only_precedes_early_transfers(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "scripts/sync_tdx_lday.sh"
+            script.parent.mkdir()
+            shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
+            db = root / "empty.sqlite"
+            db.touch()
+            for file, body in [
+                ("target/release/tdx_day_import", "exit 99"),
+                ("prlctl", 'printf "%b" "$DATES"'),
+                ("ifconfig", "touch network-check-started"),
+            ]:
+                cmd = root / file
+                cmd.parent.mkdir(parents=True, exist_ok=True)
+                cmd.write_text("#!/bin/sh\n" + body + "\n")
+                cmd.chmod(0o700)
+            for early, dates, expected in [
+                (True, "20261221\r\n20261221\r\n", 20),
+                (True, "20261222\r\n20261221\r\n", 20),
+                (True, "20261222\r\n20261222\r\n", 21),
+                (False, "20261221\r\n20261221\r\n", 21),
+            ]:
+                marker = root / "network-check-started"
+                marker.unlink(missing_ok=True)
+                result = subprocess.run(
+                    ["bash", str(script)] + (["--early"] if early else []),
+                    env=dict(os.environ, PATH=f"{root}:/usr/bin:/bin", HOME=tmp,
+                             STOCK_DB=str(db), SYNC_TARGET_DATE="2026-12-22", DATES=dates),
+                    capture_output=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(marker.exists(), expected == 21)
+                self.assertFalse((root / "tdx_lday").exists())

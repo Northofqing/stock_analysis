@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """临时 PUT 接收端：把 Windows VM 里打包好的 tdx_sh.zip / tdx_sz.zip 收到 Mac。
 
-用法：python3 scripts/tdx_put_server.py <port> <dest_dir>
-收到文件后打印 `PUT <name> <bytes>`；没有鉴权，只监听局域网 10.211.55.x，
-进程由 sync_tdx_lday.sh 启动并在退出时杀掉。
+用法 python3 scripts/tdx_put_server.py <port> <dest_dir> [bind_ip]
+默认只监听回环地址，sync_tdx_lday.sh 传入 Parallels 共享网卡地址。
 """
 import os
 import sys
@@ -17,7 +16,10 @@ def main() -> int:
 
     class Handler(BaseHTTPRequestHandler):
         def do_PUT(self):  # noqa: N802
-            name = os.path.basename(self.path.split("?")[0]) or "upload.bin"
+            if self.path not in ("/tdx_sh.zip", "/tdx_sz.zip"):
+                self.send_error(404)
+                return
+            name = self.path[1:]
             target = os.path.join(dest, name)
             length = int(self.headers.get("Content-Length") or 0)
             written = 0
@@ -41,7 +43,8 @@ def main() -> int:
         def log_message(self, format, *args):  # noqa: A002 - keep to our own PUT lines
             pass
 
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    host = sys.argv[3] if len(sys.argv) > 3 else "127.0.0.1"
+    ThreadingHTTPServer((host, port), Handler).serve_forever()
     return 0
 
 

@@ -316,6 +316,82 @@ impl BoardDataGateway {
         )
     }
 
+    /// Snapshot fallback only. Verify the external build, capability, wire and
+    /// individual record evidence before projecting a single Day1 page.
+    pub(crate) async fn external_industry_snapshot(
+        &self,
+        bundle: &std::path::Path,
+        limit: u32,
+    ) -> Result<GatewayBatch<BoardFlowFact>, GatewayError> {
+        use super::external_flow::{admit_board_flows, FlowRatioUnit};
+        use super::grpc_source::{map_external_connection_error, map_external_query_error};
+        use crate::grpc_client::client::external_flow_read::ExternalFlowReadClient;
+        use crate::grpc_client::external_pb::magic::market::v1::Operation as ExternalOperation;
+        use crate::grpc_client::pb::magic::market::v1::Operation;
+        use crate::market_domain::FlowInterval;
+
+        let request_hash =
+            acquisition_request_hash(FLOW_CAPABILITY, format!("ExternalV1:Industry:Day1:{limit}"));
+        let result = async {
+            let mut reader = ExternalFlowReadClient::connect_client_bundle(bundle)
+                .await
+                .map_err(map_external_connection_error)?;
+            let response = reader
+                .query_once(
+                    ExternalOperation::BoardFlows,
+                    serde_json::json!({"category":"Industry","interval":"Day1","limit":limit}),
+                )
+                .await
+                .map_err(map_external_connection_error)?;
+            log::info!(
+                "[板块榜] ExternalV1 revision={} request={}",
+                response.server_build_identity.source_revision,
+                response.request_id_correlation
+            );
+            let q = response
+                .result
+                .map_err(|error| map_external_query_error(Operation::BoardFlows, &error))?;
+            let page = admit_board_flows(
+                BoardKind::Industry,
+                FlowInterval::Day1,
+                limit,
+                &q,
+                chrono::Utc::now(),
+            )?;
+            let records = page
+                .records()
+                .iter()
+                .map(|row| BoardFlowFact {
+                    code: row.board_code.clone(),
+                    name: row.board_name.clone(),
+                    kind: row.category,
+                    rank: row.rank,
+                    return_pct: row.return_ratio.as_ref().map(|ratio| match ratio.unit {
+                        FlowRatioUnit::Percent => ratio.value,
+                        FlowRatioUnit::Decimal => ratio.value * 100.0,
+                    }),
+                    main_net_yuan: row.main_net,
+                    leader_code: row
+                        .leader_instrument
+                        .as_ref()
+                        .map(|id| id.code().to_owned()),
+                    leader_name: row.leader_name.clone(),
+                })
+                .collect();
+            Ok(GatewayBatch::Available {
+                evidence: page.evidence().clone(),
+                records,
+            })
+        }
+        .await;
+        audit_board(
+            FLOW_CAPABILITY,
+            ProviderId::Eastmoney,
+            &request_hash,
+            result,
+        )
+    }
+
     /// Blocking entry for existing synchronous review consumers.
     ///
     /// Provider construction, request validation, evidence admission and audit

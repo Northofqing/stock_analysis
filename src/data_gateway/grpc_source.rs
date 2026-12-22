@@ -2628,6 +2628,8 @@ pub(crate) struct RealtimeQuoteIsolation {
     pub isolated: Vec<String>,
     /// 实际发出的请求数，用于观测二分代价。
     pub requests: usize,
+    pub failed_requests: usize,
+    pub last_failure: Option<&'static str>,
 }
 
 /// gRPC 客户端桥: 每 op 一个查询方法, 内部 client.query (§10 重试语义) + convert。
@@ -3601,6 +3603,7 @@ impl GrpcSource {
     fn normalize_external_quote_book_records(
         result: &mut QueryResult,
         operation: ExternalOperation,
+        fallback_now: Option<DateTime<chrono::Utc>>,
     ) -> Result<(), GatewayError> {
         const CAPABILITY: &str = "ExternalQuoteBook";
         let (schema, quote) = match operation {
@@ -3608,6 +3611,13 @@ impl GrpcSource {
             ExternalOperation::OrderBooks => ("market.order_books", false),
             _ => return Ok(()),
         };
+        let provider = convert::parse_provider(&result.selected_provider)?;
+        let observed_at = super::parse_evidence_instant(
+            CAPABILITY,
+            provider,
+            "observed_at",
+            &result.observed_at,
+        )?;
         let batch_source_at = result.source_at.clone();
         let mut values = Vec::with_capacity(result.records.len());
         for record in &result.records {
@@ -3618,6 +3628,37 @@ impl GrpcSource {
                     format!("external record is not canonical JSON: {error}"),
                 )
             })?;
+            // 规范化要投影成共享批次时间，不能让较早的首条掩盖另一只票的未来时间。
+            let invalid = || {
+                GatewayError::invalid_evidence(
+                    CAPABILITY,
+                    Some(provider),
+                    "ExternalV1 单票时间、单位或批次身份不符",
+                )
+            };
+            let source_at = super::parse_evidence_instant(
+                CAPABILITY,
+                provider,
+                "record.source_at",
+                value["source_at"].as_str().ok_or_else(invalid)?,
+            )?;
+            if source_at > observed_at
+                || value
+                    .get("observed_at")
+                    .is_some_and(|v| v.as_str() != Some(result.observed_at.as_str()))
+            {
+                return Err(invalid());
+            }
+            if let Some(now) = fallback_now {
+                if value["batch_id"].as_str() != Some(result.batch_id.as_str())
+                    || value["provider"].as_str() != Some(result.selected_provider.as_str())
+                    || value["change_percent"]["unit"] != "Percent"
+                    || now - source_at > chrono::Duration::seconds(5)
+                    || source_at - now > chrono::Duration::seconds(2)
+                {
+                    return Err(invalid());
+                }
+            }
             let code = value
                 .get("instrument")
                 .and_then(|instrument| instrument.get("code"))
@@ -3719,7 +3760,10 @@ impl GrpcSource {
                 ));
             }
         };
-        Self::normalize_external_quote_book_records(&mut result, operation)?;
+        let fallback_now = (operation == ExternalOperation::RealtimeQuotes
+            && !self.quote_book_external)
+            .then(chrono::Utc::now);
+        Self::normalize_external_quote_book_records(&mut result, operation, fallback_now)?;
         Ok(result)
     }
 
@@ -3817,72 +3861,39 @@ impl GrpcSource {
         Ok(batch)
     }
 
-    /// 整批 RealtimeQuotes 被拒绝时，二分隔离坏票后重试。
-    ///
-    /// 背景：provider 对「当日无最新成交价」的 instrument（停牌 / 未开盘 /
-    /// 一字板封死）会把整批请求判失败；provider 对批次里个别陈旧/不可报价
-    /// 代码也可能整批返回 internal。这一条是业务态或单票错误，不该让一只
-    /// 票拖垮整批行情。
-    ///
-    /// 策略：整批失败 → 对半拆 → 逐层拆到单票。复杂度 O(k·log n)，k 是坏票数；
-    /// 全部坏票的极端情况退化成 O(n)。请求数上限 `MAX_BISECT_REQUESTS` 兜底，
-    /// 超限的 chunk 直接判为坏票。非 `no_last_traded_price` 的错误也拆分：
-    /// 否则一个 provider internal 会永久让 80 只观察票整组空转。
-    ///
-    /// 注意：不同子批的 `batch_id` 不同，**不能**把多批结果拼成一个
-    /// `GatewayBatch`（那会伪造批次身份）。所以这里返回独立结构，由调用方
-    /// 决定怎么用；本函数不造价格、不补 previous_close。
+    /// 仅用于允许逐票降级的消费者。先遍历所有合法页，再二分失败页，
+    /// 防止前面一只停牌股票耗尽预算。每条报价保留实际子批次的证据。
     pub(crate) async fn realtime_quotes_with_isolation(
         &self,
         codes: &[String],
     ) -> RealtimeQuoteIsolation {
-        const MAX_BISECT_REQUESTS: usize = 64;
-
-        let mut accepted: Vec<RealtimeMarketQuote> = Vec::new();
-        let mut isolated: Vec<String> = Vec::new();
-        let mut queue: Vec<Vec<String>> = vec![codes.to_vec()];
-        let mut requests = 0usize;
-
-        while let Some(chunk) = queue.pop() {
-            if chunk.is_empty() {
+        const MAX_REQUESTS: usize = 64;
+        const PAGE_SIZE: usize = 50;
+        let mut result = RealtimeQuoteIsolation::default();
+        let mut queue: std::collections::VecDeque<_> = codes.chunks(PAGE_SIZE).collect();
+        while let Some(chunk) = queue.pop_front() {
+            if result.requests >= MAX_REQUESTS {
+                result.isolated.extend_from_slice(chunk);
                 continue;
             }
-            if requests >= MAX_BISECT_REQUESTS {
-                isolated.extend(chunk);
-                continue;
-            }
-            requests += 1;
-
-            let answer = self
-                .query_op(
-                    Operation::RealtimeQuotes,
-                    serde_json::json!({ "codes": chunk }),
-                )
-                .await;
-            match answer {
-                Ok(q) => match convert::realtime_quotes_at(&q, self.quote_book_conversion_now()) {
-                    Ok(GatewayBatch::Available { records, .. }) => accepted.extend(records),
-                    Ok(GatewayBatch::VerifiedEmpty(_)) => isolated.extend(chunk),
-                    Err(_) => isolated.extend(chunk),
-                },
+            result.requests += 1;
+            match self.realtime_quotes_async(chunk).await {
+                Ok(GatewayBatch::Available { records, .. }) => result.quotes.extend(records),
+                Ok(GatewayBatch::VerifiedEmpty(_)) => result.isolated.extend_from_slice(chunk),
                 Err(error) => {
-                    let _ = error;
-                    if chunk.len() > 1 {
-                        let mid = chunk.len() / 2;
-                        queue.push(chunk[..mid].to_vec());
-                        queue.push(chunk[mid..].to_vec());
+                    result.failed_requests += 1;
+                    result.last_failure = Some(error.reason_code());
+                    if chunk.len() == 1 {
+                        result.isolated.extend_from_slice(chunk);
                     } else {
-                        isolated.extend(chunk);
+                        let (left, right) = chunk.split_at(chunk.len() / 2);
+                        queue.push_back(left);
+                        queue.push_back(right);
                     }
                 }
             }
         }
-
-        RealtimeQuoteIsolation {
-            quotes: accepted,
-            isolated,
-            requests,
-        }
+        result
     }
 
     /// Quote-only permissive ingress. Shared evidence stays strict while
@@ -3893,13 +3904,66 @@ impl GrpcSource {
         codes: &[String],
     ) -> Result<GatewayBatch<RealtimeMarketQuote>, GatewayError> {
         require_valid_requested_codes("RealtimeMarketQuotes", codes)?;
-        let q = self
+        let local = self
             .query_op(
                 Operation::RealtimeQuotes,
                 serde_json::json!({ "codes": codes }),
             )
-            .await?;
-        convert::realtime_quote_candidates_at(&q, self.quote_book_conversion_now())
+            .await;
+        match local {
+            Ok(q) => convert::realtime_quote_candidates_at(&q, self.quote_book_conversion_now()),
+            Err(error)
+                if !self.quote_book_external
+                    && self.external_bundle.is_some()
+                    && codes.len() <= 50
+                    && error.reason_code() == "no_verified_batch"
+                    && crate::calendar::can_trade_now() =>
+            {
+                // 保持原请求整体性。只允许完整、新鲜的另一批行情，不合并两端的子集。
+                log::warn!(
+                    "[行情] 本地整批不可用，尝试 ExternalV1 count={} reason={error}",
+                    codes.len()
+                );
+                let q = self
+                    .query_external_native_op(
+                        ExternalOperation::RealtimeQuotes,
+                        crate::grpc_contract::params::instruments_for(codes),
+                    )
+                    .await?;
+                Self::fresh_external_quote_batch(codes, &q, chrono::Utc::now())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn fresh_external_quote_batch(
+        codes: &[String],
+        q: &QueryResult,
+        now: DateTime<chrono::Utc>,
+    ) -> Result<GatewayBatch<RealtimeMarketQuote>, GatewayError> {
+        let batch = convert::realtime_quotes_at(q, now + chrono::Duration::seconds(2))?;
+        let returned: Vec<_> = batch.records().iter().map(|r| r.code.clone()).collect();
+        require_exact_response_codes(
+            "RealtimeMarketQuotes",
+            codes,
+            &returned,
+            batch.evidence().provider,
+        )?;
+        if batch
+            .records()
+            .iter()
+            .any(|r| now - r.source_at > chrono::Duration::seconds(5))
+        {
+            return Err(GatewayError::classified(
+                "RealtimeMarketQuotes",
+                Some(batch.evidence().provider),
+                "stale",
+                "realtime_source_stale",
+                true,
+                "ExternalV1 报价来源时间超过 5 秒",
+            ));
+        }
+        Ok(batch)
     }
 
     pub(crate) fn realtime_quote_candidates(
@@ -4002,6 +4066,20 @@ impl GrpcSource {
         codes: &[String],
     ) -> Result<GatewayBatch<MarketOrderBook>, GatewayError> {
         block_on(self.order_books_async(codes))
+    }
+
+    pub(super) async fn minute_money_flow(
+        &self,
+        code: &str,
+    ) -> Result<GatewayBatch<MarketMoneyFlow>, GatewayError> {
+        let instrument = production_equity_instrument(code)?;
+        let q = self
+            .query_external_native_op(
+                ExternalOperation::FundFlowSeries,
+                serde_json::json!({"instrument": instrument}),
+            )
+            .await?;
+        super::external_flow::admit_minute_flow(&instrument, &q, chrono::Utc::now())
     }
 
     pub async fn money_flows_async(
@@ -6546,6 +6624,35 @@ mod tests {
     }
 
     #[test]
+    fn external_quote_book_records_do_not_hide_a_future_row_behind_batch_time() {
+        let row = |code: &str, source_at: &str| {
+            br238_query(
+                "magic.market.quote",
+                1,
+                serde_json::json!({
+                    "instrument":{"code":code},
+                    "source_at":source_at,
+                    "observed_at":"1797909002.616118200"
+                }),
+            )
+        };
+        for operation in [
+            ExternalOperation::RealtimeQuotes,
+            ExternalOperation::OrderBooks,
+        ] {
+            let mut q = row("600519", "2026-12-22T11:10:00+08:00");
+            q.selected_provider = "Tencent".into();
+            q.source_at = "2026-12-22T11:10:00+08:00".into();
+            q.observed_at = "1797909002.616118200".into();
+            q.records
+                .extend(row("000001", "2026-12-22T11:10:03+08:00").records);
+            assert!(
+                GrpcSource::normalize_external_quote_book_records(&mut q, operation, None).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn external_quote_book_records_are_normalized_to_local_canonical_array() {
         use crate::grpc_client::envelope::{
             AcquisitionProvenance, CanonicalRecord, QueryAdmission,
@@ -6594,6 +6701,7 @@ mod tests {
         GrpcSource::normalize_external_quote_book_records(
             &mut quote,
             ExternalOperation::RealtimeQuotes,
+            None,
         )
         .expect("TEST_CODE external quote normalization");
         assert_eq!(quote.records.len(), 1);
@@ -6645,8 +6753,12 @@ mod tests {
             provenance: AcquisitionProvenance::LocalWireSource("TEST_CODE_tencent".to_owned()),
             diagnostic_blocker: String::new(),
         };
-        GrpcSource::normalize_external_quote_book_records(&mut book, ExternalOperation::OrderBooks)
-            .expect("TEST_CODE external book normalization");
+        GrpcSource::normalize_external_quote_book_records(
+            &mut book,
+            ExternalOperation::OrderBooks,
+            None,
+        )
+        .expect("TEST_CODE external book normalization");
         assert_eq!(book.records.len(), 1);
         assert_eq!(book.records[0].schema, "market.order_books");
         let book_batch = convert::order_books_at(
@@ -6885,6 +6997,58 @@ mod tests {
         let error = opening_route("RealtimeQuotes", "LocalBridgeV1", &future_source, true)
             .expect_err("source_at later than observed_at must fail closed");
         assert_eq!(error.reason_code(), "invalid_evidence");
+    }
+
+    #[tokio::test]
+    async fn isolated_quotes_start_with_legal_pages_and_reject_wrong_instrument() {
+        let _guard = test_grpc_env_guard();
+        let codes: Vec<String> = (600000..600051).map(|n| n.to_string()).collect();
+        let page = |codes: &[String]| {
+            let rows: Vec<_> = codes
+                .iter()
+                .map(|code| {
+                    serde_json::json!({
+                        "code": code, "name": "TEST_CODE", "price": 10.0,
+                        "previous_close": 10.0, "change_pct": 0.0
+                    })
+                })
+                .collect();
+            let mut q = br238_query("market.realtime_quotes", 1, rows.into());
+            q.source_at = chrono::Utc::now().to_rfc3339();
+            q.observed_at = q.source_at.clone();
+            Ok(q)
+        };
+        set_test_query_responses(vec![page(&codes[..50]), page(&["000001".into()])]);
+        let result = bridge_for("RealtimeQuotes")
+            .unwrap()
+            .realtime_quotes_with_isolation(&codes)
+            .await;
+        assert_eq!(result.requests, 2);
+        assert_eq!(result.quotes.len(), 50);
+        assert_eq!(result.isolated, vec!["600050"]);
+    }
+
+    #[test]
+    fn quote_fallback_never_accepts_partial_or_stale_prices() {
+        let q = br238_query(
+            "market.realtime_quotes",
+            1,
+            serde_json::json!([{
+                "code":"600519","name":"TEST_CODE","price":10.0,"change_pct":0.0,"previous_close":10.0
+            }]),
+        );
+        let now = chrono::DateTime::parse_from_rfc3339("2026-08-17T01:30:05Z")
+            .unwrap()
+            .to_utc();
+        let codes = ["600519".to_owned(), "000001".to_owned()];
+        assert!(GrpcSource::fresh_external_quote_batch(&codes[..1], &q, now).is_ok());
+        assert!(GrpcSource::fresh_external_quote_batch(&codes, &q, now).is_err());
+        assert!(GrpcSource::fresh_external_quote_batch(
+            &codes[..1],
+            &q,
+            now + chrono::Duration::milliseconds(1)
+        )
+        .is_err());
     }
 
     #[test]
