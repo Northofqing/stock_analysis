@@ -31,10 +31,10 @@ pub(super) async fn prepare(db: &DatabaseManager, day: NaiveDate) -> Result<(), 
         return Ok(());
     }
 
-    let limits = market_regime::refresh_after_close(db, day)?.ok_or("缺少当日收盘涨停池")?;
     if !buy_zone_dispatch::has_close_ranking(db, &date)? {
         return Err("当日收盘涨幅榜未就绪".into());
     }
+    let limits = market_regime::refresh_after_close(db, day)?.ok_or("缺少当日收盘涨停池")?;
     let members = board_member::build_from_ranking(db, &date, 10, 10_000).await?;
     members.log();
     if members.boards_ok == 0 || members.boards_ok * 100 < members.boards_total * 85 {
@@ -109,9 +109,58 @@ pub(super) async fn check_risk(db: &DatabaseManager, date: &str) -> Result<(), S
     Ok(())
 }
 
+pub(super) fn archive(
+    root: &Path,
+    plan: &stock_analysis::monitor::plan_tracking::PreparedPlan,
+) -> Result<(), String> {
+    let dir = root.join("buy_zone_archive");
+    let bytes = serde_json::to_vec_pretty(plan).map_err(|e| e.to_string())?;
+    save(&dir.join(format!("{}.json", plan.as_of)), &bytes)?;
+    save(
+        &dir.join(format!("{}.txt", plan.as_of)),
+        plan.text.as_bytes(),
+    )?;
+    std::fs::create_dir_all(root.join("buy_zone_pushed")).map_err(|e| e.to_string())
+}
+
+pub(super) fn review(db: &DatabaseManager, day: NaiveDate) -> Result<(), String> {
+    let root = Path::new("data");
+    let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+    let text = stock_analysis::monitor::plan_tracking::review(&mut conn, root, day)?;
+    save(&root.join("buy_zone_archive/review.txt"), text.as_bytes())
+}
+
+/// 提前导入后仍允许市场阶段、板块、成分晚到。晚间全量完成后也给重启一次补跑机会。
+pub(super) fn retry_pool(full: bool, retried_today: bool) -> bool {
+    !full || !retried_today
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_inputs_do_not_consume_the_only_plan_push() {
+        assert!(retry_pool(false, false));
+        assert!(retry_pool(false, true));
+        assert!(retry_pool(true, false));
+        assert!(!retry_pool(true, true));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let plan = stock_analysis::monitor::plan_tracking::PreparedPlan {
+            as_of: "2026-12-21".into(),
+            execution_day: "2026-12-22".into(),
+            text: "持仓".into(),
+            picks: vec![],
+        };
+        archive(root, &plan).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("buy_zone_archive/2026-12-21.txt")).unwrap(),
+            "持仓"
+        );
+        assert!(root.join("buy_zone_archive/2026-12-21.json").is_file());
+        assert!(!root.join("buy_zone_pushed/2026-12-21").exists());
+    }
+
     #[test]
     fn restart_rejects_pre_close_pool_marker_and_accepts_completed_pool() {
         let root = tempfile::tempdir().unwrap();

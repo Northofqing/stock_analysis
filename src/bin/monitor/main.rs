@@ -16123,6 +16123,9 @@ async fn post_close_plan_scheduler() {
     );
 
     let mut retry_at: Option<chrono::DateTime<chrono::Local>> = None;
+    let mut reviewed = None;
+    let mut sent = None;
+    let mut retried_full = None;
     let mut waiting_day = None;
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -16135,7 +16138,9 @@ async fn post_close_plan_scheduler() {
         }
         let date_text = now.format("%Y-%m-%d").to_string();
         let marker = std::path::Path::new("data/buy_zone_pushed").join(&date_text);
-        if marker.exists() {
+        let today = now.date_naive();
+        let pushed = sent == Some(today) || marker.is_file();
+        if pushed && reviewed == Some(today) {
             continue;
         }
         let Some(db) = stock_analysis::database::DatabaseManager::try_get() else {
@@ -16147,6 +16152,9 @@ async fn post_close_plan_scheduler() {
         let early = std::path::Path::new("data/daily_bars_early")
             .join(&date_text)
             .is_file();
+        if !complete && !early {
+            continue;
+        }
         let ready = match close_selection::ready_for_selection(db, now.date_naive()) {
             Ok(ready) => ready,
             Err(error) => {
@@ -16154,19 +16162,33 @@ async fn post_close_plan_scheduler() {
                 continue;
             }
         };
-        if !complete && (!early || !ready) {
+        if !complete && !ready {
             if waiting_day != Some(now.date_naive()) {
                 log::info!("[观察池] 等待 {date_text} 全市场收盘日线和均线");
                 waiting_day = Some(now.date_naive());
             }
             continue;
         }
+        if reviewed != Some(today) && now.time() >= threshold {
+            match close_selection::review(db, today) {
+                Ok(()) => reviewed = Some(today),
+                Err(error) => log::warn!("[计划复盘] 未更新，保留重试: {error}"),
+            }
+        }
+        if pushed {
+            continue;
+        }
         let hold_reason = if !ready {
             Some("全量日线或均线覆盖不足")
         } else if let Err(error) = close_selection::prepare(db, now.date_naive()).await {
             log::warn!("[观察池] 收盘准备未完成 {date_text}: {error}");
-            if now.time() < chrono::NaiveTime::from_hms_opt(16, 30, 0).unwrap() {
-                retry_at = Some(now + chrono::Duration::minutes(5));
+            if close_selection::retry_pool(complete, retried_full == Some(today)) {
+                if complete {
+                    retried_full = Some(today);
+                }
+                retry_at = Some(
+                    chrono::Local::now() + chrono::Duration::minutes(if complete { 5 } else { 15 }),
+                );
                 continue;
             }
             Some("收盘建池或数据核验未完成")
@@ -16180,13 +16202,13 @@ async fn post_close_plan_scheduler() {
             log::warn!("[可买价] 排雷失败，保留重试: {error}");
             continue;
         }
-        let text = match stock_analysis::monitor::buy_zone_dispatch::prepare_plan_if_ready(
+        let plan = match stock_analysis::monitor::buy_zone_dispatch::prepare_plan_if_ready(
             db,
             &date_text,
             complete,
             hold_reason,
         ) {
-            Ok(Some(text)) => text,
+            Ok(Some(plan)) => plan,
             Ok(None) => {
                 if waiting_day != Some(now.date_naive()) {
                     log::info!(
@@ -16204,21 +16226,15 @@ async fn post_close_plan_scheduler() {
         if chrono::Local::now().date_naive() != now.date_naive() {
             continue;
         }
-        let chars = text.chars().count();
-        let archive = std::path::Path::new("data/buy_zone_archive")
-            .join(format!("{date_text}.txt"));
-        if let Some(parent) = archive.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Err(error) = close_selection::archive(std::path::Path::new("data"), &plan) {
+            log::warn!("[可买价] 归档失败，暂停推送，保留重试 date={date_text}: {error}");
+            continue;
         }
-        if let Err(error) = std::fs::write(&archive, &text) {
-            log::warn!("[可买价] 正文归档失败 date={date_text}: {error}");
-        }
+        let chars = plan.text.chars().count();
         log::info!("[可买价] 明日计划生成 {chars} 字");
-        if crate::notify::push_wechat(&text).await {
-            if let Some(parent) = marker.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Err(error) = std::fs::write(&marker, chars.to_string()) {
+        if crate::notify::push_wechat(&plan.text).await {
+            sent = Some(today);
+            if let Err(error) = close_selection::save(&marker, chars.to_string().as_bytes()) {
                 log::warn!("[可买价] marker 写入失败（重启可能重推） date={date_text}: {error}");
             }
             log::info!("[可买价] 明日计划已推送");

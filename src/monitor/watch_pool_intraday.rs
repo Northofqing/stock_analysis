@@ -84,8 +84,11 @@ pub async fn run(db: &DatabaseManager, date: &str) -> Result<IntradayReport, Str
     // 2) 当日榜单 top 板块 → 成分股（TDX 目录）。
     let members = board_member::build_from_ranking(db, date, TOP_BOARDS, 10_000).await?;
     members.log();
-    if members.boards_ok == 0 {
-        return Err("本轮无完整板块成分，暂停盘中选票".into());
+    if members.boards_ok == 0 || members.boards_ok * 100 < members.boards_total * 85 {
+        return Err(format!(
+            "板块成分覆盖不足 {}/{}，暂停盘中选票",
+            members.boards_ok, members.boards_total
+        ));
     }
 
     // 3) 涨停池 + 板块龙头：与盘后 15:40 同一口径，失败不阻断。
@@ -102,9 +105,10 @@ pub async fn run(db: &DatabaseManager, date: &str) -> Result<IntradayReport, Str
         quoted,
         quote_coverage.requested,
     )?;
-    let partial = quoted * 100 < quote_coverage.requested * 95;
+    let partial = quoted * 100 < quote_coverage.requested * 95
+        || members.boards_ok * 100 < members.boards_total * 95;
     if partial {
-        log::warn!("[盘中选票] 报价覆盖不足 95%，每板块最多观察一只，不生成即时入场提醒");
+        log::warn!("[盘中选票] 成分或报价覆盖不足 95%，每板块最多观察一只，不生成即时入场提醒");
     }
 
     // 5) 用实时涨幅建池（source=board_rotation_pm）。

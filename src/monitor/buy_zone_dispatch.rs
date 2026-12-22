@@ -35,6 +35,7 @@ use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Double, Nullable, Text};
 
 use super::market_regime::MarketPhase;
+use super::plan_tracking::{Pick, PreparedPlan};
 use crate::database::DatabaseManager;
 use crate::monitor::buy_zone;
 use crate::monitor::position_sizing;
@@ -189,6 +190,8 @@ struct CodeRow {
 
 #[derive(QueryableByName)]
 struct WatchRow {
+    #[diesel(sql_type=BigInt)]
+    ticket_id: i64,
     #[diesel(sql_type = Text)]
     code: String,
     #[diesel(sql_type = Text)]
@@ -391,6 +394,27 @@ fn active_boards(conn: &mut SqliteConnection, as_of: &str, top_n: i64) -> Vec<St
     rows.into_iter().map(|row| row.board_name).collect()
 }
 
+/// 旧观察票也须满足当天板块行情覆盖。部分覆盖仅保留观察，不把缺数认作退潮。
+fn covered_boards(
+    ranked: &HashSet<String>,
+    sectors: &HashMap<String, Vec<String>>,
+    closes: &HashSet<String>,
+) -> HashSet<String> {
+    let mut counts = HashMap::<&str, (usize, usize)>::new();
+    for (code, boards) in sectors {
+        for board in boards.iter().filter(|name| ranked.contains(*name)) {
+            let (valid, total) = counts.entry(board).or_default();
+            *total += 1;
+            *valid += usize::from(closes.contains(code));
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(_, (valid, total))| valid * 100 >= total * 95)
+        .map(|(name, _)| name.to_owned())
+        .collect()
+}
+
 /// 榜单缺失不能延长存活期。只需回看窗口内的交易日。
 fn trading_days_since(open_date: &str, as_of: &str) -> i64 {
     if let (Ok(open), Ok(day)) = (open_date.parse::<NaiveDate>(), as_of.parse::<NaiveDate>()) {
@@ -430,12 +454,14 @@ const ACTIVE_BOARD_TOP_N: i64 = 10;
 /// 投影，原先这里内联的 `latest_entry` CTE 是它的第二份实现，容易与视图漂移。
 /// 切换前用生产库对账：旧 CTE 20 行、新视图 20 行，代码/来源/入池日完全一致。
 const ACTIVE_WATCH_ROWS_SQL: &str = "\
-SELECT code, MIN(source) AS source, MIN(open_date) AS open_date
-  FROM ticket_state_v1
- WHERE close_date IS NULL
-   AND stage IN ('observing','entry_proposed')
-   AND (proposal_status IS NULL OR proposal_status = 'open')
- GROUP BY code";
+SELECT ticket_id, code, source, open_date FROM (
+ SELECT ticket_id, code, source, open_date,
+        ROW_NUMBER() OVER (PARTITION BY code ORDER BY open_date, ticket_id) AS ordinal
+   FROM ticket_state_v1
+  WHERE close_date IS NULL
+    AND stage IN ('observing','entry_proposed')
+    AND (proposal_status IS NULL OR proposal_status = 'open')
+) WHERE ordinal=1 ORDER BY code";
 
 /// 明日计划的执行日：生成日之后的下一交易日。解析失败时保留生成日。
 fn plan_date_label(as_of: &str) -> String {
@@ -573,7 +599,7 @@ pub fn render_plan_if_ready(
     as_of: &str,
     full_import_complete: bool,
 ) -> Result<Option<String>, String> {
-    prepare_plan_if_ready(db, as_of, full_import_complete, None)
+    Ok(prepare_plan_if_ready(db, as_of, full_import_complete, None)?.map(|plan| plan.text))
 }
 
 pub fn prepare_plan_if_ready(
@@ -581,7 +607,8 @@ pub fn prepare_plan_if_ready(
     as_of: &str,
     full_import_complete: bool,
     hold_reason: Option<&str>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<PreparedPlan>, String> {
+    let mut picks = Vec::new();
     let mut conn = db.get_conn().map_err(|error| error.to_string())?;
     let reference = crate::monitor::output_contract::reference_language_enabled();
     let entry_label = if reference { "参考区间" } else { "买点" };
@@ -603,10 +630,9 @@ pub fn prepare_plan_if_ready(
     let watch_rows: Vec<WatchRow> = diesel::sql_query(ACTIVE_WATCH_ROWS_SQL)
         .load(&mut conn)
         .map_err(|error| error.to_string())?;
-    let watching: Vec<(String, String, String)> = watch_rows
+    let watching: Vec<WatchRow> = watch_rows
         .into_iter()
         .filter(|row| !holding_codes.contains(&row.code))
-        .map(|row| (row.code, row.source, row.open_date))
         .collect();
 
     // 与日线全量任务的覆盖门槛一致。仅有其它股票更新，不代表目标票可用。
@@ -620,12 +646,20 @@ pub fn prepare_plan_if_ready(
     .into_iter()
     .map(|row| row.code)
     .collect();
+    // 过期观察票和只展示持仓时的观察票不应拖住有效目标。
+    let active_watch: Vec<_> = watching
+        .iter()
+        .filter(|w| {
+            hold_reason.is_none()
+                && trading_days_since(&w.open_date, as_of) <= WATCH_TTL_TRADING_DAYS
+        })
+        .collect();
     let targets = holding_codes
         .iter()
-        .chain(watching.iter().map(|(code, _, _)| code));
+        .chain(active_watch.iter().map(|w| &w.code));
     let missing = targets.filter(|code| !closes.contains(*code)).count();
     if missing > 0
-        && (missing == holding_codes.len() + watching.len()
+        && (missing == holding_codes.len() + active_watch.len()
             || !full_import_complete
             || closes.len() < MIN_FULL_COVERAGE)
     {
@@ -659,9 +693,10 @@ pub fn prepare_plan_if_ready(
     .map(|row| (row.code, row.summary))
     .collect();
     // C 规则：今日榜单 top10 的板块名，票所属板块全不在其中 → 退出候选。
-    let active_set: HashSet<String> = active_boards(&mut conn, as_of, ACTIVE_BOARD_TOP_N)
+    let ranked: HashSet<String> = active_boards(&mut conn, as_of, ACTIVE_BOARD_TOP_N)
         .into_iter()
         .collect();
+    let active_set = covered_boards(&ranked, &sectors, &closes);
     let mut parts: Vec<String> = Vec::new();
 
     // 新买入的最终数量要等 C/B 过滤后才确定——标题只报持仓与观察池规模，
@@ -792,16 +827,12 @@ pub fn prepare_plan_if_ready(
         parts.push("🎯 新买入：观察池为空".to_string());
     } else {
         let mut rows: Vec<PlanRow> = Vec::new();
-        let mut excluded = 0;
+        let mut excluded = watching.len() - active_watch.len();
         let mut risk = 0;
         let mut weak = 0;
-        for (code, source, open_date) in &watching {
-            // B 规则 TTL：开票后超过 N 个交易日仍未触发买点 → 退出候选。
-            let used_days = trading_days_since(open_date, as_of);
-            if used_days > WATCH_TTL_TRADING_DAYS {
-                excluded += 1;
-                continue;
-            }
+        for watch in &active_watch {
+            let code = &watch.code;
+            let source = &watch.source;
             // C 规则：所属板块全部退出当日 top N → 退出候选。
             // 新闻催化票不受板块约束（它的理由是新闻，不是板块轮动）。
             if source.as_str() != "news_catalyst" {
@@ -815,6 +846,10 @@ pub fn prepare_plan_if_ready(
                     .map(|boards| boards.iter().any(|board| active_set.contains(board)))
                     .unwrap_or(true);
                 if !still_active {
+                    if sectors[code].iter().any(|name| ranked.contains(name)) {
+                        excluded += 1;
+                        continue;
+                    }
                     // 2.2：把「理由失效」记进票的事件流（只标注，不改 stage）。
                     // C 规则是唯一触发点，避免第三条判据。
                     if let Some(boards) = sectors.get(code) {
@@ -867,7 +902,7 @@ pub fn prepare_plan_if_ready(
             .filter(|(_, date)| date == as_of)
             .map(|(phase, _)| phase);
         let limit = if active_set.is_empty() || closes.len() < MIN_FULL_COVERAGE {
-            parts.push("收盘榜或有效日线覆盖不足，暂停新增。".into());
+            parts.push("收盘榜、成分行情或有效日线覆盖不足，暂停新增。".into());
             0
         } else {
             candidate_limit(phase)
@@ -903,6 +938,24 @@ pub fn prepare_plan_if_ready(
         }
         for (index, (row, board)) in selected.iter().enumerate() {
             let score = &priority[&row.code];
+            let watch = active_watch
+                .iter()
+                .find(|w| w.code == row.code)
+                .ok_or("候选缺少观察票编号")?;
+            picks.push(Pick {
+                ticket_id: watch.ticket_id,
+                code: row.code.clone(),
+                close: row.zone.close,
+                evidence: serde_json::json!({
+                    "source":watch.source,"open_date":watch.open_date,"rank":index+1,
+                    "board":board,"phase":phase.map(MarketPhase::code),"cap":limit,
+                    "score":score.total,"news":score.news_score,"board_strength":score.board_score,
+                    "buy":score.buy_score,"size":score.size_score,"resonance":score.resonance_score,
+                    "entry_low":row.zone.entry_low,"entry_high":row.zone.entry_high,
+                    "abandon":row.zone.abandon,"high_20d":row.zone.high_20d,
+                    "breakout":row.prev_high,"weight":row.advice.suggested_pct,
+                }),
+            });
             let reason = match board {
                 Some(name) => format!("〔{name}〕"),
                 None if score.board_score.unwrap_or_default() > 0.0 => "〔当日强势概念〕".into(),
@@ -933,7 +986,12 @@ pub fn prepare_plan_if_ready(
             .to_string()
     });
 
-    Ok(Some(parts.join("\n")))
+    Ok(Some(PreparedPlan {
+        as_of: as_of.to_owned(),
+        execution_day: plan_date,
+        text: parts.join("\n"),
+        picks,
+    }))
 }
 
 #[cfg(test)]
@@ -973,6 +1031,21 @@ mod tests {
         assert_eq!(plan_date_label("2026-12-10"), "2026-12-11");
         assert_eq!(plan_date_label("2026-12-11"), "2026-12-14");
         assert_eq!(plan_date_label("not-a-date"), "not-a-date");
+    }
+
+    #[test]
+    fn an_older_ticket_cannot_bypass_the_boards_coverage_gate() {
+        let members: HashMap<_, _> = (0..20)
+            .map(|code| (code.to_string(), vec!["rotation".to_owned()]))
+            .collect();
+        let ranked = HashSet::from(["rotation".to_owned(), "missing".to_owned()]);
+        let mut bars: HashSet<_> = (0..18).map(|code| code.to_string()).collect();
+        assert!(covered_boards(&ranked, &members, &bars).is_empty());
+        bars.insert("18".into());
+        assert_eq!(
+            covered_boards(&ranked, &members, &bars),
+            HashSet::from(["rotation".to_owned()])
+        );
     }
 
     #[test]
@@ -1033,6 +1106,19 @@ mod tests {
             .unwrap();
         assert!(plan.contains("依据 2026-12-21 收盘 · 执行日 2026-12-22"));
         assert!(!plan.contains("12-18"));
+        let mut conn = db.get_conn().unwrap();
+        diesel::sql_query("UPDATE ticket_lifecycle SET open_date='2026-12-10'")
+            .execute(&mut conn)
+            .unwrap();
+        diesel::sql_query("DELETE FROM stock_daily WHERE date='2026-12-21'")
+            .execute(&mut conn)
+            .unwrap();
+        drop(conn);
+        let preview = prepare_plan_if_ready(&db, "2026-12-21", false, None)
+            .unwrap()
+            .unwrap();
+        assert!(preview.picks.is_empty());
+        assert!(preview.text.contains("到期、离榜或缺数据 1"));
     }
 
     #[test]
