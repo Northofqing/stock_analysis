@@ -22,6 +22,23 @@ pub struct PreparedPlan {
     pub picks: Vec<Pick>,
 }
 
+/// 归档早于实际推送。盘中提醒和复盘都只认已发送且执行日匹配的计划。
+pub(super) fn sent_plan(root: &Path, day: NaiveDate) -> Result<Option<PreparedPlan>, String> {
+    let date = day.to_string();
+    let path = root.join("buy_zone_archive").join(format!("{date}.json"));
+    if !root.join("buy_zone_pushed").join(&date).is_file() || !path.is_file() {
+        return Ok(None);
+    }
+    let plan: PreparedPlan =
+        serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("{date} 计划归档无效: {e}"))?;
+    let next = next_trading_day(day);
+    if plan.as_of != date || plan.execution_day != next.to_string() {
+        return Err(format!("{date} 计划日期不一致"));
+    }
+    Ok(Some(plan))
+}
+
 #[derive(QueryableByName)]
 struct Count {
     #[diesel(sql_type=BigInt)]
@@ -83,18 +100,11 @@ pub fn review(c: &mut SqliteConnection, root: &Path, as_of: NaiveDate) -> Result
     let mut triggers = 0;
     let horizons = [1, 3, 5];
     for day in recent_trading_days(prev_trading_day(as_of), 20) {
-        let date = day.to_string();
-        let path = root.join("buy_zone_archive").join(format!("{date}.json"));
-        if !root.join("buy_zone_pushed").join(&date).is_file() || !path.is_file() {
+        let Some(plan) = sent_plan(root, day)? else {
             continue;
-        }
-        let plan: PreparedPlan =
-            serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
-                .map_err(|e| format!("{date} 计划归档无效: {e}"))?;
+        };
+        let date = day.to_string();
         let next = next_trading_day(day);
-        if plan.as_of != date || plan.execution_day != next.to_string() {
-            return Err(format!("{date} 计划日期不一致"));
-        }
         let third = next_trading_day(next_trading_day(next));
         let fifth = next_trading_day(next_trading_day(third));
         for pick in &plan.picks {

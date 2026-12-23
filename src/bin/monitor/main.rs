@@ -12990,13 +12990,8 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                         }
                     }
 
-                    // 价格失效时效检查（批 1.5，2026-10-23）：15:42，入场参考给完之后。
-                    //
-                    // 只处理 entry_proposed：趋势型超过 3 个交易日、情绪型跨日仍未触发
-                    // → 记 kind='entry_invalidated'。**不改 stage、不淘汰票** ——
-                    // 淘汰仍归 21:35 的 ticket_eviction（观察期上限按分型 5/10 天）。
-                    // 盘中「跌破放弃价」那一条在 watch_pool_monitor_loop 里即时判，
-                    // 这里补的是「一直没触发、价格窗口已过期」这一种。
+                    // 15:42 自然到期只记 entry_expired，沿用提案回收开关，不发微信。
+                    // 盘中跌破放弃价的重点提醒由 watch_pool_monitor_loop 处理。
                     if calendar::is_trading_day(advice_report_date)
                         && now_time >= chrono::NaiveTime::from_hms_opt(15, 42, 0).unwrap()
                     {
@@ -13015,18 +13010,6 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                                 ) {
                                     Ok(report) => {
                                         report.log();
-                                        if !report.invalidated.is_empty() {
-                                            let mut text = format!("【{date_text} 价格失效】\n");
-                                            for (code, reason) in &report.invalidated {
-                                                text.push_str(&format!("\n{code} {reason}\n"));
-                                            }
-                                            text.push_str(
-                                                "\n只作废价格，票仍在观察池；淘汰与否看观察期上限。",
-                                            );
-                                            if !crate::notify::push_wechat(&text).await {
-                                                log::warn!("[价格失效] 推送失败（事件已记账）");
-                                            }
-                                        }
                                         *EXPIRY_LAST.lock().unwrap_or_else(|e| e.into_inner()) =
                                             Some(advice_report_date);
                                     }
@@ -15577,6 +15560,10 @@ async fn watch_pool_monitor_loop() {
         // 因为当日涨停/分型在中午可能变化（情绪型票封板）。
         let date_text = now.format("%Y-%m-%d").to_string();
         if daily_count_date != date_text {
+            // 即使新交易日预热失败，也不能沿用昨天的放弃价和提案。
+            trigger_cache = None;
+            trigger_slot = None;
+            trigger_warm_failed_at = None;
             daily_count = load_directional_caps(&date_text);
             daily_count_date = date_text.clone();
             alerted_at.clear(); // 跨日重置内容去重，新交易日静态状态可再推一次
@@ -15733,7 +15720,7 @@ async fn watch_pool_monitor_loop() {
             last_prices.insert(alert.code.clone(), alert.price);
         }
 
-        // 入场触发 / 价格失效：即时推送（时间敏感，不做 30 分钟聚合）。
+        // 所有命中先记账。突破确认和今日计划内的跌破才即时推送。
         if let Some(cache) = &trigger_cache {
             if !cache.is_empty() {
                 match stock_analysis::monitor::ticket_entry_trigger::evaluate(cache).await {
@@ -15765,6 +15752,17 @@ async fn watch_pool_monitor_loop() {
                                         hit.action.as_str(),
                                         hit.basis()
                                     );
+                                    match hit.should_notify(std::path::Path::new("data"), now.date_naive()) {
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            log::info!("[价格失效] {} 未匹配今日已推计划，仅记账", hit.code);
+                                            continue;
+                                        }
+                                        Err(error) => {
+                                            log::warn!("[价格失效] {} 计划核验失败，仅记账: {error}", hit.code);
+                                            continue;
+                                        }
+                                    }
                                     // 7.3：盘中触发附一行量价描述；读不到就省略，不阻断推送。
                                     let daily_note = db.get_conn().ok().and_then(|mut conn| {
                                         stock_analysis::monitor::ticket_card::daily_description_before(
@@ -15781,7 +15779,8 @@ async fn watch_pool_monitor_loop() {
                                         log::warn!("[触发确认] {} 推送失败（事件已记账）", hit.code);
                                     }
                                 }
-                                Ok(stock_analysis::monitor::ticket_entry_trigger::RecordOutcome::Duplicate) => {}
+                                Ok(stock_analysis::monitor::ticket_entry_trigger::RecordOutcome::Duplicate
+                                    | stock_analysis::monitor::ticket_entry_trigger::RecordOutcome::Inactive) => {}
                                 Err(error) => {
                                     log::warn!("[触发确认] {} 记账失败: {error}", hit.code)
                                 }

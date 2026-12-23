@@ -198,6 +198,34 @@ struct WatchRow {
     source: String,
     #[diesel(sql_type = Text)]
     open_date: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    proposed_at: Option<String>,
+}
+
+impl WatchRow {
+    // 盘后回收任务可能尚未运行，不能单凭事件仍为 open 就让旧价入选。
+    fn eligible(&self, conn: &mut SqliteConnection, as_of: &str) -> bool {
+        if trading_days_since(&self.open_date, as_of) > WATCH_TTL_TRADING_DAYS {
+            return false;
+        }
+        let Some(at) = self.proposed_at.as_deref() else {
+            return true;
+        };
+        match super::ticket_entry_trigger::expiry_reason(
+            conn,
+            self.ticket_id,
+            &self.code,
+            &self.source,
+            at,
+            as_of,
+        ) {
+            Ok(reason) => reason.is_none(),
+            Err(error) => {
+                log::warn!("[明日计划] {} 参考时效核验失败，跳过: {error}", self.code);
+                false
+            }
+        }
+    }
 }
 
 #[derive(QueryableByName)]
@@ -454,8 +482,8 @@ const ACTIVE_BOARD_TOP_N: i64 = 10;
 /// 投影，原先这里内联的 `latest_entry` CTE 是它的第二份实现，容易与视图漂移。
 /// 切换前用生产库对账：旧 CTE 20 行、新视图 20 行，代码/来源/入池日完全一致。
 const ACTIVE_WATCH_ROWS_SQL: &str = "\
-SELECT ticket_id, code, source, open_date FROM (
- SELECT ticket_id, code, source, open_date,
+SELECT ticket_id, code, source, open_date, proposed_at FROM (
+ SELECT ticket_id, code, source, open_date, latest_event_at AS proposed_at,
         ROW_NUMBER() OVER (PARTITION BY code ORDER BY open_date, ticket_id) AS ordinal
    FROM ticket_state_v1
   WHERE close_date IS NULL
@@ -650,10 +678,7 @@ pub fn prepare_plan_if_ready(
     // 过期观察票和只展示持仓时的观察票不应拖住有效目标。
     let active_watch: Vec<_> = watching
         .iter()
-        .filter(|w| {
-            hold_reason.is_none()
-                && trading_days_since(&w.open_date, as_of) <= WATCH_TTL_TRADING_DAYS
-        })
+        .filter(|w| hold_reason.is_none() && w.eligible(&mut conn, as_of))
         .collect();
     let targets = holding_codes
         .iter()
@@ -1353,6 +1378,37 @@ mod tests {
         // 否则盘后推送会把"没有标的"当成故障报出来
         let text = "【明日计划 2026-10-16】观察池与持仓均为空，无可算标的。";
         assert!(text.contains("无可算标的"));
+    }
+
+    #[test]
+    fn plan_excludes_elapsed_open_proposals_even_before_expiry_job() {
+        use diesel::connection::SimpleConnection;
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        crate::database::ticket_lifecycle::create_schema(&mut conn).unwrap();
+        conn.batch_execute(
+            "INSERT INTO ticket_lifecycle(id,code,source,open_date,stage) VALUES
+             (1,'A','test','2026-09-30','entry_proposed'),
+             (2,'B','test','2026-09-30','entry_proposed'),
+             (3,'C','test','2026-09-30','observing');
+             INSERT INTO ticket_event(ticket_id,event_at,event_kind,summary) VALUES
+             (1,'2026-09-30','regime','emotion'),(2,'2026-09-30','regime','trend'),
+             (1,'2026-09-30 15:30:00','entry_proposed',''),
+             (2,'2026-09-30 15:30:00','entry_proposed','');",
+        )
+        .unwrap();
+        let mut eligible = |day| {
+            diesel::sql_query(ACTIVE_WATCH_ROWS_SQL)
+                .load::<WatchRow>(&mut conn)
+                .unwrap()
+                .into_iter()
+                .filter(|w| w.eligible(&mut conn, day))
+                .map(|w| w.code)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(eligible("2026-09-30"), ["A", "B", "C"]);
+        assert_eq!(eligible("2026-10-08"), ["B", "C"]);
+        assert_eq!(eligible("2026-10-09"), ["B", "C"]);
+        assert_eq!(eligible("2026-10-12"), ["C"]);
     }
 
     #[test]

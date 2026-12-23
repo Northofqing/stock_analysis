@@ -74,6 +74,14 @@ impl Regime {
         }
     }
 
+    /// 入场参考从提案后的首个交易日开始计时，到期日收盘后回收。
+    pub(super) fn proposal_trading_days(self) -> usize {
+        match self {
+            Regime::Emotion => 1,
+            Regime::Trend => 3,
+        }
+    }
+
     /// 观察期上限（自然日）：情绪型 5 天、趋势型 10 天（D2）。
     pub fn observe_days(self) -> i64 {
         match self {

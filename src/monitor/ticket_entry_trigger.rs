@@ -5,9 +5,9 @@
 //! 1. **触发确认（1.4，Q5=昨日最高价）**：`entry_proposed` 的票，现价 ≥ 昨日最高价
 //!    且当日涨幅 < 6% → 记 `ticket_event(kind='entry_triggered')` + `candidate_trigger_selection`，
 //!    并推一条「突破确认」。1 票/日只推一次（`(trigger_date, code)` 主键天然幂等）。
-//! 2. **价格失效（1.5）**：现价跌破放弃价 → `kind='entry_invalidated'`；
-//!    时效到期（趋势型 > 3 个交易日、情绪型跨日未触发）→ `kind='entry_expired'`。
-//!    **只作废价格，不淘汰票** —— stage 不动，淘汰仍归 `ticket_eviction`。
+//! 2. **价格失效（1.5）**：跌破放弃价记 entry_invalidated，仅提醒今日已推计划里的候选。
+//!    情绪型满 1 个、趋势型满 3 个交易日未触发，盘后静默记 entry_expired。
+//!    开启提案回收时回到 observing，淘汰仍归 ticket_eviction。
 //!
 //! ## 为什么缓存
 //!
@@ -185,6 +185,26 @@ pub struct TriggerHit {
 }
 
 impl TriggerHit {
+    /// 只在记账成功后核验计划。重新入池的同代码股票不继承上一次的提醒资格。
+    pub fn should_notify(
+        &self,
+        root: &std::path::Path,
+        day: chrono::NaiveDate,
+    ) -> Result<bool, String> {
+        if self.action == HitAction::Triggered {
+            return Ok(true);
+        }
+        let previous = crate::calendar::prev_trading_day(day);
+        let Some(plan) = super::plan_tracking::sent_plan(root, previous)? else {
+            return Ok(false);
+        };
+        Ok(plan.execution_day == day.to_string()
+            && plan
+                .picks
+                .iter()
+                .any(|p| p.ticket_id == self.ticket_id && p.code == self.code))
+    }
+
     pub fn basis(&self) -> String {
         match self.action {
             HitAction::Triggered => match self.entry_mode {
@@ -306,7 +326,7 @@ impl TriggerHit {
         // 触发只代表价格触及参考区间，不是成交，也不是自动买入指令（6.10）。
         let suffix = match self.action {
             HitAction::Triggered => "｜未核验成交，非自动买入",
-            HitAction::Invalidated => "",
+            HitAction::Invalidated => "｜本次入场参考作废，持仓风险另行提醒",
         };
         let mut out = format!(
             "{head} {label} 现价 {:.2}（{:+.2}%）— {}｜{}{suffix}",
@@ -354,24 +374,12 @@ fn invalidated_after_latest_proposal(
     conn: &mut SqliteConnection,
     ticket_id: i64,
 ) -> Result<bool, String> {
-    #[derive(QueryableByName)]
-    struct CountRow {
-        #[diesel(sql_type = BigInt)]
-        n: i64,
-    }
-    let row: CountRow = diesel::sql_query(
-        "SELECT COUNT(*) AS n FROM ticket_event i \
-          WHERE i.ticket_id = ?1 \
-            AND i.event_kind IN ('entry_invalidated','entry_expired','entry_superseded') \
-            AND i.event_at >= COALESCE((\
-                  SELECT MAX(p.event_at) FROM ticket_event p \
-                   WHERE p.ticket_id = ?1 AND p.event_kind = 'entry_proposed'\
-                ), '')",
-    )
-    .bind::<BigInt, _>(ticket_id)
-    .get_result(conn)
-    .map_err(|error| format!("入场失效事件查询失败: {error}"))?;
-    Ok(row.n > 0)
+    // 同一天回收旧提案并重新提案时，两个 event_at 都可能只有日期。
+    // 复用按 event_at、id 排序的投影，确保最后写入的提案能重新打开窗口。
+    Ok(matches!(
+        ticket_decision::latest_proposal_status(conn, ticket_id)?,
+        Some(ProposalStatus::Invalidated | ProposalStatus::Expired | ProposalStatus::Superseded)
+    ))
 }
 
 /// Shadow 模式下给旧 proposal 做只读重建：只用于比较，不写库、不参与 new 模式。
@@ -777,10 +785,12 @@ pub async fn evaluate(cache: &TriggerCache) -> Result<Vec<TriggerHit>, String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordOutcome {
-    /// 本次真的写入了（应当推送）
+    /// 本次真的写入了，随后按通知规则判断。
     Recorded,
     /// 当日已经记过（不推送）
     Duplicate,
+    /// 预热后已经转持仓、关闭或结束提案，旧判据不再适用。
+    Inactive,
 }
 
 type RecordTxError = Box<dyn std::error::Error>;
@@ -1096,7 +1106,16 @@ pub fn record(
             )? {
                 return Ok(RecordOutcome::Duplicate);
             }
-            conn.transaction::<(), RecordTxError, _>(|conn| {
+            conn.immediate_transaction::<_, RecordTxError, _>(|conn| {
+                let active = ticket_lifecycle::ticket_state(conn, hit.ticket_id)?;
+                if !active.is_some_and(|row| {
+                    row.code == hit.code
+                        && row.close_date.is_none()
+                        && row.stage == "entry_proposed"
+                        && matches!(row.proposal_status.as_deref(), None | Some("open"))
+                }) {
+                    return Ok(RecordOutcome::Inactive);
+                }
                 ticket_lifecycle::append_event(
                     conn,
                     hit.ticket_id,
@@ -1138,10 +1157,9 @@ pub fn record(
                         hit.code
                     );
                 }
-                Ok(())
+                Ok(RecordOutcome::Recorded)
             })
-            .map_err(|error| error.to_string())?;
-            Ok(RecordOutcome::Recorded)
+            .map_err(|error| error.to_string())
         }
     }
 }
@@ -1170,28 +1188,46 @@ impl ExpiryReport {
     }
 }
 
-/// 交易日数：`entry_date` 之后、`as_of` 之前（含）有多少个有日线的交易日。
-fn trading_days_between(
+/// 盘后回收和明日计划共用同一截止点。提案当日不计，收盘当日计入，
+/// 交易日历独立于 stock_daily 的导入进度。
+pub(super) fn expiry_reason(
     conn: &mut SqliteConnection,
-    entry_date: &str,
+    ticket_id: i64,
+    code: &str,
+    source: &str,
+    proposed_at: &str,
     as_of: &str,
-) -> Result<i64, String> {
-    #[derive(QueryableByName)]
-    struct Row {
-        #[diesel(sql_type = BigInt)]
-        n: i64,
+) -> Result<Option<String>, String> {
+    let proposed = proposed_at
+        .get(..10)
+        .unwrap_or(proposed_at)
+        .parse::<chrono::NaiveDate>()
+        .map_err(|e| format!("提案日期无效 {proposed_at}: {e}"))?;
+    let through = as_of
+        .parse::<chrono::NaiveDate>()
+        .map_err(|e| format!("检查日期无效 {as_of}: {e}"))?;
+    if proposed > through {
+        return Err(format!("提案日期 {proposed} 晚于检查日 {as_of}"));
     }
-    diesel::sql_query(
-        "SELECT COUNT(DISTINCT date) AS n FROM stock_daily WHERE date > ?1 AND date <= ?2",
-    )
-    .bind::<Text, _>(entry_date)
-    .bind::<Text, _>(as_of)
-    .get_result::<Row>(conn)
-    .map(|row| row.n)
-    .map_err(|error| format!("交易日查询失败: {error}"))
+    let elapsed = proposed
+        .iter_days()
+        .skip(1)
+        .take_while(|day| *day <= through)
+        .filter(|day| crate::calendar::is_trading_day(*day))
+        .count();
+    if elapsed == 0 {
+        return Ok(None);
+    }
+    let regime = ticket_regime::resolve(conn, ticket_id, code, source, as_of)?.regime;
+    let limit = regime.proposal_trading_days();
+    Ok((elapsed >= limit).then(|| {
+        format!(
+            "{}入场参考 {proposed} 起已 {elapsed} 个交易日未触发（上限 {limit}）",
+            regime.label()
+        )
+    }))
 }
 
-/// 时效失效（1.5 的第三条）：趋势型超过 3 个交易日、情绪型跨日仍未触发。
 pub fn invalidate_expired(db: &DatabaseManager, as_of: &str) -> Result<ExpiryReport, String> {
     #[derive(QueryableByName)]
     struct TicketRow {
@@ -1236,18 +1272,6 @@ pub fn invalidate_expired(db: &DatabaseManager, as_of: &str) -> Result<ExpiryRep
         let Some(proposed_at) = proposed_at else {
             continue;
         };
-        match invalidated_after_latest_proposal(&mut conn, ticket.id) {
-            Ok(true) => continue,
-            Ok(false) => {}
-            Err(error) => {
-                report.errors.push(format!("{} {error}", ticket.code));
-                continue;
-            }
-        }
-        let proposed_date: String = proposed_at.chars().take(10).collect();
-        if proposed_date >= as_of.to_string() {
-            continue; // 今天刚给的参考，跨日才谈失效
-        }
         match ticket_decision::latest_proposal_status(&mut conn, ticket.id) {
             Ok(Some(ProposalStatus::Open)) | Ok(None) => {}
             Ok(Some(_)) => continue, // 已触发/失效/到期/被取代，不重复写
@@ -1258,36 +1282,21 @@ pub fn invalidate_expired(db: &DatabaseManager, as_of: &str) -> Result<ExpiryRep
                 continue;
             }
         }
-        let regime =
-            match ticket_regime::resolve(&mut conn, ticket.id, &ticket.code, &ticket.source, as_of)
-            {
-                Ok(decision) => decision.regime,
-                Err(error) => {
-                    report
-                        .errors
-                        .push(format!("{} 分型失败: {error}", ticket.code));
-                    continue;
-                }
-            };
-        let elapsed = match trading_days_between(&mut conn, &proposed_date, as_of) {
-            Ok(days) => days,
+        let reason = match expiry_reason(
+            &mut conn,
+            ticket.id,
+            &ticket.code,
+            &ticket.source,
+            &proposed_at,
+            as_of,
+        ) {
+            Ok(Some(reason)) => reason,
+            Ok(None) => continue,
             Err(error) => {
                 report.errors.push(format!("{} {error}", ticket.code));
                 continue;
             }
         };
-        let limit = match regime {
-            Regime::Emotion => 1,
-            Regime::Trend => 3,
-        };
-        if elapsed < limit {
-            continue;
-        }
-
-        let reason = format!(
-            "{}入场参考 {proposed_date} 起已 {elapsed} 个交易日未触发（上限 {limit}）",
-            regime.label()
-        );
         // 同日重跑（重启补跑）不重复记。到期是独立事件，不能再伪装成
         // entry_invalidated；旧历史事件保留不动。
         match ticket_lifecycle::event_exists_same_day(
@@ -1588,9 +1597,8 @@ mod tests {
         assert!(!b.contains("高于参考区间上沿"), "零宽不应再说参考区间: {b}");
     }
 
-    #[test]
-    fn hit_render_carries_action_and_regime() {
-        let hit = TriggerHit {
+    fn sample_hit() -> TriggerHit {
+        TriggerHit {
             ticket_id: 1,
             code: "002696".to_string(),
             name: "测试".to_string(),
@@ -1605,7 +1613,129 @@ mod tests {
             decision_id: None,
             entry_mode: EntryMode::Unknown,
             trigger_level: None,
+        }
+    }
+
+    #[test]
+    fn invalidation_only_notifies_exact_sent_pick_on_execution_day() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let day = "2026-12-21".parse().unwrap();
+        let mut hit = TriggerHit {
+            action: HitAction::Invalidated,
+            price: 8.95,
+            change_pct: -3.0,
+            ..sample_hit()
         };
+        assert!(!hit.should_notify(root, day).unwrap());
+        assert!(hit.render().contains("跌破放弃价 9.00"));
+        assert!(hit.render().contains("本次入场参考作废"));
+        fs::create_dir(root.join("buy_zone_archive")).unwrap();
+        fs::create_dir(root.join("buy_zone_pushed")).unwrap();
+        let archive = root.join("buy_zone_archive/2026-12-18.json");
+        let mut plan = serde_json::json!({
+            "as_of": "2026-12-18", "execution_day": "2026-12-21", "text": "test",
+            "picks": [{"code": "002696", "ticket_id": 1, "close": 10.0, "evidence": {}}]
+        });
+        fs::write(&archive, plan.to_string()).unwrap();
+        assert!(!hit.should_notify(root, day).unwrap());
+        fs::write(root.join("buy_zone_pushed/2026-12-18"), "4").unwrap();
+        assert!(hit.should_notify(root, day).unwrap());
+        for other in ["2026-12-19", "2026-12-22"] {
+            assert!(!hit.should_notify(root, other.parse().unwrap()).unwrap());
+        }
+        hit.ticket_id = 2;
+        assert!(!hit.should_notify(root, day).unwrap());
+        hit.ticket_id = 1;
+        hit.code = "600620".into();
+        assert!(!hit.should_notify(root, day).unwrap());
+        plan["execution_day"] = "2026-12-22".into();
+        fs::write(&archive, plan.to_string()).unwrap();
+        assert!(hit.should_notify(root, day).is_err());
+        fs::write(&archive, "{").unwrap();
+        assert!(hit.should_notify(root, day).is_err());
+        assert!(sample_hit().should_notify(root, day).unwrap());
+    }
+
+    #[test]
+    fn expiry_and_intraday_recording_do_not_depend_on_alerts_or_daily_import() {
+        use diesel::connection::SimpleConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let db = DatabaseManager::open_isolated_for_test(dir.path().join("TEST_CODE_expiry.db"))
+            .unwrap();
+        let mut conn = db.get_conn().unwrap();
+        ticket_lifecycle::create_schema(&mut conn).unwrap();
+        conn.batch_execute(
+            "INSERT INTO ticket_lifecycle(id,code,source,open_date,stage) VALUES
+             (1,'002696','test','2026-12-21','entry_proposed'),
+             (2,'600002','test','2026-12-17','entry_proposed'),
+             (3,'600003','test','2026-12-21','entry_proposed'),
+             (4,'600004','test','2026-12-17','holding');
+             INSERT INTO ticket_event(ticket_id,event_at,event_kind)
+             SELECT id,open_date,'entry_proposed' FROM ticket_lifecycle;
+             INSERT INTO ticket_event(ticket_id,event_at,event_kind,summary)
+             SELECT id,open_date,'regime',CASE WHEN id=2 THEN 'trend' ELSE 'emotion' END
+             FROM ticket_lifecycle;",
+        )
+        .unwrap();
+        drop(conn);
+        let day = "2026-12-22";
+        let hit = TriggerHit {
+            action: HitAction::Invalidated,
+            price: 8.95,
+            ..sample_hit()
+        };
+        assert_eq!(
+            record(&db, day, &hit, None).unwrap(),
+            RecordOutcome::Recorded
+        );
+        assert!(!hit.should_notify(dir.path(), day.parse().unwrap()).unwrap());
+        assert_eq!(
+            record(&db, day, &hit, None).unwrap(),
+            RecordOutcome::Duplicate
+        );
+        let held = TriggerHit {
+            ticket_id: 4,
+            code: "600004".into(),
+            ..hit
+        };
+        assert_eq!(
+            record(&db, day, &held, None).unwrap(),
+            RecordOutcome::Inactive
+        );
+        let report = invalidate_expired(&db, day).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(report.invalidated.len(), 2);
+        assert!(report.invalidated[0].1.contains("已 3 个交易日"));
+        assert!(report.invalidated[1].1.contains("已 1 个交易日"));
+        let replay = invalidate_expired(&db, day).unwrap();
+        assert!(replay.invalidated.is_empty() && replay.errors.is_empty());
+        let mut conn = db.get_conn().unwrap();
+        for (id, status) in [
+            (1, "invalidated"),
+            (2, "expired"),
+            (3, "expired"),
+            (4, "open"),
+        ] {
+            let row = ticket_lifecycle::ticket_state(&mut conn, id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.proposal_status.as_deref(), Some(status));
+            let stage = if id == 4 {
+                "holding"
+            } else if proposal_reopen_enabled() {
+                "observing"
+            } else {
+                "entry_proposed"
+            };
+            assert_eq!(row.stage, stage);
+        }
+    }
+
+    #[test]
+    fn hit_render_carries_action_and_regime() {
+        let hit = sample_hit();
         let text = hit.render();
         assert!(text.contains("突破确认"));
         assert!(text.contains("情绪型"));
@@ -1742,6 +1872,28 @@ mod tests {
         .execute(&mut conn)
         .expect("supersede closes window");
         assert!(invalidated_after_latest_proposal(&mut conn, 1).unwrap());
+    }
+
+    #[test]
+    fn a_new_proposal_reopens_the_window_on_the_same_date() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        ticket_lifecycle::create_schema(&mut conn).unwrap();
+        diesel::sql_query(
+            "INSERT INTO ticket_lifecycle(id,code,source,open_date,stage)
+             VALUES (1,'002696','test','2026-12-21','entry_proposed')",
+        )
+        .execute(&mut conn)
+        .unwrap();
+        for kind in ["entry_expired", "entry_invalidated", "entry_superseded"] {
+            for event in [kind, "entry_proposed"] {
+                ticket_lifecycle::append_event(&mut conn, 1, "2026-12-22", event, None, None, None)
+                    .unwrap();
+                assert_eq!(
+                    invalidated_after_latest_proposal(&mut conn, 1).unwrap(),
+                    event == kind
+                );
+            }
+        }
     }
 
     #[test]

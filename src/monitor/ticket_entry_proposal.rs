@@ -213,11 +213,7 @@ fn source_health_snapshot(conn: &mut SqliteConnection, as_of: &str) -> Vec<Sourc
 
 fn valid_until_for(as_of: &str, regime: Regime) -> Option<String> {
     let mut date = NaiveDate::parse_from_str(as_of, "%Y-%m-%d").ok()?;
-    let limit = match regime {
-        Regime::Emotion => 1,
-        Regime::Trend => 3,
-    };
-    for _ in 0..limit {
+    for _ in 0..regime.proposal_trading_days() {
         date = crate::calendar::next_trading_day(date);
     }
     Some(date.format("%Y-%m-%d").to_string())
