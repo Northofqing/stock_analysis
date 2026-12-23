@@ -575,10 +575,11 @@ pub fn daily_ready(conn: &mut SqliteConnection, day: NaiveDate) -> Result<bool, 
 pub fn has_close_ranking(db: &DatabaseManager, date: &str) -> Result<bool, String> {
     let mut conn = db.get_conn().map_err(|e| e.to_string())?;
     diesel::sql_query(
-        "SELECT board_code AS code FROM board_ranking_daily
-        WHERE trade_date=?1 AND rank_fid='f3' AND rank_position<10
+        "SELECT MIN(board_code) AS code FROM board_ranking_daily
+        WHERE trade_date=?1 AND rank_fid='f3' AND change_pct IS NOT NULL
           AND datetime(fetched_at,'+8 hours')>=?1||' 15:00:00'
-          AND datetime(fetched_at,'+8 hours')<datetime(?1,'+1 day') LIMIT 1",
+          AND datetime(fetched_at,'+8 hours')<datetime(?1,'+1 day')
+        GROUP BY trade_date HAVING MIN(rank_position)<10 AND MAX(ABS(change_pct))>0",
     )
     .bind::<Text, _>(date)
     .load::<CodeRow>(&mut conn)
@@ -1046,6 +1047,32 @@ mod tests {
             covered_boards(&ranked, &members, &bars),
             HashSet::from(["rotation".to_owned()])
         );
+    }
+
+    #[test]
+    fn close_ranking_rejects_saved_zero_snapshots_but_allows_declining_markets() {
+        use diesel::connection::SimpleConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            DatabaseManager::open_isolated_for_test(dir.path().join("TEST_CODE_f3.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        conn.batch_execute(
+            "CREATE TABLE board_ranking_daily(
+            board_code TEXT, rank_fid TEXT, trade_date TEXT, rank_position INTEGER,
+            change_pct REAL, fetched_at TEXT);
+            INSERT INTO board_ranking_daily VALUES
+                ('A','f3','2026-12-22',0,0,'2026-12-22 07:30:00'),
+                ('B','f3','2026-12-22',1,2,'2026-12-22 06:59:00'),
+                ('C','f62','2026-12-22',0,3,'2026-12-22 07:30:00');",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(!has_close_ranking(&db, "2026-12-22").unwrap());
+        db.get_conn()
+            .unwrap()
+            .batch_execute("UPDATE board_ranking_daily SET change_pct=-0.5 WHERE board_code='A'")
+            .unwrap();
+        assert!(has_close_ranking(&db, "2026-12-22").unwrap());
     }
 
     #[test]

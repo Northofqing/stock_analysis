@@ -2145,7 +2145,10 @@ fn parse_market_ranking_unit(
     }
 }
 
-fn instrument_for(code: &str, capability: &'static str) -> Result<InstrumentId, GatewayError> {
+pub(super) fn instrument_for(
+    code: &str,
+    capability: &'static str,
+) -> Result<InstrumentId, GatewayError> {
     #[cfg(test)]
     let exchange_code = match code.strip_prefix("TEST_CODE_") {
         Some(suffix) if suffix.len() == 6 && suffix.as_bytes().iter().all(u8::is_ascii_digit) => {
@@ -2373,6 +2376,77 @@ pub fn board_constituents(
         records,
         evidence: ev,
     })
+}
+
+/// ExternalV1 每只股票一个对象。只有当日行业榜能为同代码、同名的 Unknown 补充分类。
+pub(super) fn external_board_constituents(
+    q: &QueryResult,
+    board_code: &str,
+    limit: u32,
+    industry_name: Option<&str>,
+) -> Result<GatewayBatch<BoardMembershipRecord>, GatewayError> {
+    use serde::Deserialize;
+    const CAP: &str = "BoardConstituents";
+    let evidence = evidence_of(q, CAP)?;
+    if !q.complete
+        || q.records.len() > limit as usize
+        || evidence.provider != ProviderId::Eastmoney
+        || !matches!(
+            &q.provenance,
+            crate::grpc_client::envelope::AcquisitionProvenance::ExternalMtlsAuthority(authority)
+                if authority.strip_prefix("grpc-mtls:").is_some_and(|s| !s.is_empty())
+        )
+    {
+        return Err(err(CAP, "东财成分响应来源、完整性或数量不符"));
+    }
+    let expected = record_evidence(&evidence, q)?;
+    let mut rows = Vec::with_capacity(q.records.len());
+    for record in &q.records {
+        if record.schema != "magic.market.board_membership"
+            || record.schema_version != 1
+            || record.content_type != CANONICAL_JSON_CONTENT_TYPE
+        {
+            return Err(err(CAP, "成分记录 schema 不符"));
+        }
+        let row: Value =
+            serde_json::from_slice(&record.data).map_err(|e| err(CAP, e.to_string()))?;
+        let actual =
+            SourceEvidence::deserialize(&row["evidence"]).map_err(|e| err(CAP, e.to_string()))?;
+        if actual != expected {
+            return Err(err(CAP, "成分记录证据与批次不符"));
+        }
+        rows.push(row);
+    }
+    let board = crate::grpc_client::external_v1::group_external_board_constituents(&rows)
+        .map_err(|_| err(CAP, "东财成分为空、重复或板块不一致"))?;
+    if board.board_code != board_code
+        || board.board_name.trim().is_empty()
+        || industry_name.is_some_and(|name| name != board.board_name)
+    {
+        return Err(err(CAP, "成分板块与请求或行业榜不符"));
+    }
+    let kind = match industry_name {
+        Some(_) if matches!(board.category.as_str(), "Unknown" | "Industry") => BoardKind::Industry,
+        Some(_) => return Err(err(CAP, "成分分类与行业榜冲突")),
+        None => parse_board_kind(&board.category, CAP)?,
+    };
+    let mut records = Vec::with_capacity(board.instruments.len());
+    for instrument in board.instruments {
+        let code = instrument.code();
+        if code.len() != 6
+            || !code.bytes().all(|c| c.is_ascii_digit())
+            || instrument_for(code, CAP)? != instrument
+        {
+            return Err(err(CAP, "成分证券代码、市场或类别不符"));
+        }
+        records.push(BoardMembershipRecord {
+            instrument_code: code.to_owned(),
+            board_code: board.board_code.clone(),
+            board_name: board.board_name.clone(),
+            kind,
+        });
+    }
+    Ok(GatewayBatch::Available { records, evidence })
 }
 
 pub fn board_flows(q: &QueryResult) -> Result<GatewayBatch<BoardFlowFact>, GatewayError> {
@@ -6318,6 +6392,44 @@ mod tests {
         let mut diagnostic = mk_q(data, "Tdx", "tdx");
         diagnostic.diagnostic_blocker = "TEST_CODE_runtime_blocker".to_string();
         assert!(realtime_quotes(&diagnostic).is_err());
+    }
+
+    #[test]
+    fn external_constituents_bind_the_industry_ranking_and_all_record_evidence() {
+        let mut q = mk_q("[]", "Eastmoney", "");
+        q.provenance = AcquisitionProvenance::ExternalMtlsAuthority("grpc-mtls:test".into());
+        q.source_at.clear();
+        let member = |code: &str, batch: &str| CanonicalRecord {
+            schema: "magic.market.board_membership".into(),
+            schema_version: 1,
+            content_type: CANONICAL_JSON_CONTENT_TYPE.into(),
+            data: serde_json::to_vec(&serde_json::json!({
+                "board_code":"BK1512", "board_name":"生猪养殖", "category":"Unknown",
+                "instrument":{"exchange":"Shenzhen","code":code,"asset_class":"Equity"},
+                "evidence":{"provider":"Eastmoney","source_at":null,
+                    "observed_at":"2026-08-15T10:00:00+08:00","batch_id":batch}
+            }))
+            .unwrap(),
+        };
+        q.records = vec![member("002714", "b-1"), member("000001", "b-1")];
+        let name = Some("生猪养殖");
+        let read = |q: &QueryResult| external_board_constituents(q, "BK1512", 4000, name);
+        let batch = read(&q).unwrap();
+        assert_eq!(batch.records().len(), 2);
+        assert_eq!(batch.records()[0].instrument_code, "002714");
+        assert_eq!(batch.records()[0].kind, BoardKind::Industry);
+        assert_eq!(batch.evidence().source_at, None);
+        assert!(external_board_constituents(&q, "BK1512", 4000, None).is_err());
+        assert!(external_board_constituents(&q, "BK1512", 4000, Some("其他")).is_err());
+        assert!(external_board_constituents(&q, "BK1513", 4000, name).is_err());
+        assert!(external_board_constituents(&q, "BK1512", 1, name).is_err());
+        q.complete = false;
+        assert!(read(&q).is_err());
+        q.complete = true;
+        q.records[1] = member("000001", "other");
+        assert!(read(&q).is_err());
+        q.records[1] = member("002714", "b-1");
+        assert!(read(&q).is_err());
     }
 
     #[test]

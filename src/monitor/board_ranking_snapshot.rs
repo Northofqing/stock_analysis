@@ -197,18 +197,25 @@ async fn fetch_sina_boards(top_n: usize) -> Result<Vec<BoardRow>, String> {
         ));
     }
 
-    // 同 code 去重（概念/行业可能有重名），保留涨幅高的那条
-    rows.sort_by(|left, right| {
-        right
-            .change_pct
-            .unwrap_or(f64::NEG_INFINITY)
-            .partial_cmp(&left.change_pct.unwrap_or(f64::NEG_INFINITY))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    rank_changes(&mut rows);
+    if rows.is_empty() {
+        return Err("新浪涨幅全零或缺失，保留原榜".into());
+    }
+    // 同名板块保留涨幅较高的一条。
     let mut seen = std::collections::HashSet::new();
     rows.retain(|row| seen.insert(row.name.clone()));
     rows.truncate(top_n);
     Ok(rows)
+}
+
+/// 开盘前后可能收到整页零值。个别板块平盘仍有意义，整页平盘无法排序。
+fn rank_changes(rows: &mut Vec<BoardRow>) {
+    rows.retain(|row| row.change_pct.is_some_and(f64::is_finite));
+    if rows.iter().all(|row| row.change_pct == Some(0.0)) {
+        rows.clear();
+        return;
+    }
+    rows.sort_by(|a, b| b.change_pct.partial_cmp(&a.change_pct).unwrap());
 }
 
 /// 两榜各自按有效指标排名。日榜只能使用目标交易日的来源时间。
@@ -242,14 +249,12 @@ fn ranked_rows(
             leader_name: fact.leader_name.clone(),
             ..Default::default()
         };
-        if row.change_pct.is_some() {
-            by_change.push(row.clone());
-        }
         if row.main_inflow.is_some() {
-            by_inflow.push(row);
+            by_inflow.push(row.clone());
         }
+        by_change.push(row);
     }
-    by_change.sort_by(|a, b| b.change_pct.partial_cmp(&a.change_pct).unwrap());
+    rank_changes(&mut by_change);
     by_inflow.sort_by(|a, b| b.main_inflow.partial_cmp(&a.main_inflow).unwrap());
     Ok((by_change, by_inflow))
 }
@@ -314,7 +319,7 @@ pub async fn refresh_board_rankings(
             .push(format!("LocalBridge BoardFlows: {error}"));
         Default::default()
     });
-    if f62.is_empty() {
+    if f3.is_empty() || f62.is_empty() {
         if let Some(bundle) =
             std::env::var_os("GRPC_MARKET_CLIENT_BUNDLE").filter(|p| !p.is_empty())
         {
@@ -328,7 +333,9 @@ pub async fn refresh_board_rankings(
                     if f3.is_empty() {
                         f3 = changes;
                     }
-                    f62 = flows;
+                    if f62.is_empty() {
+                        f62 = flows;
+                    }
                 }
                 Err(error) => report
                     .errors
@@ -340,6 +347,9 @@ pub async fn refresh_board_rankings(
         report.errors.push(format!("{date} 无有效主力净流入榜"));
     }
     if f3.is_empty() {
+        report
+            .errors
+            .push(format!("{date} 行业涨幅榜缺失或全零，尝试新浪概念榜"));
         match fetch_sina_boards(SINA_CONCEPT_LIMIT).await {
             Ok(rows) => f3 = rows,
             Err(error) if !f62.is_empty() => report.errors.push(error),
@@ -439,6 +449,41 @@ mod tests {
         let codes = |rows: Vec<BoardRow>| rows.into_iter().map(|r| r.code).collect::<Vec<_>>();
         assert_eq!(codes(changes), ["A", "C"]);
         assert_eq!(codes(flows), ["C", "B"]);
+
+        let flat = GatewayBatch::Available {
+            evidence: batch.evidence().clone(),
+            records: vec![
+                fact("A", Some(0.0), Some(100.0)),
+                fact("B", Some(-0.0), None),
+            ],
+        };
+        let (changes, flows) = ranked_rows("2026-12-22", &flat).unwrap();
+        assert!(changes.is_empty(), "全零涨幅不能按接口的返回顺序排榜");
+        assert_eq!(codes(flows), ["A"]);
+    }
+
+    #[test]
+    fn changes_skip_invalid_values_but_keep_flat_boards_in_a_moving_market() {
+        let mut rows: Vec<_> = [None, Some(f64::NAN), Some(0.0), Some(f64::INFINITY)]
+            .into_iter()
+            .map(|change_pct| BoardRow {
+                change_pct,
+                ..Default::default()
+            })
+            .collect();
+        rank_changes(&mut rows);
+        assert!(rows.is_empty());
+        for change_pct in [-1.0, 0.0, 2.0] {
+            rows.push(BoardRow {
+                change_pct: Some(change_pct),
+                ..Default::default()
+            });
+        }
+        rank_changes(&mut rows);
+        assert_eq!(
+            rows.iter().filter_map(|r| r.change_pct).collect::<Vec<_>>(),
+            [2.0, 0.0, -1.0]
+        );
     }
 
     #[test]

@@ -336,7 +336,11 @@ pub fn build_external_query_request(
             // of the delivered request contract here and is passed through to
             // the envelope field, never nested inside the payload.
             ensure_only_keys(&params, &["board_code", "limit", "preferred_provider"])?;
-            let board_code = canonical_board_code(&params)?;
+            let board_code = params
+                .get("board_code")
+                .and_then(Value::as_str)
+                .and_then(canonical_board_code)
+                .ok_or(ExternalContractError::InvalidParameters)?;
             let limit = params
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -592,27 +596,17 @@ fn assemble_request(
 /// Shared with the gateway so the code shape that decides the provider route and
 /// the code shape the contract accepts can never drift apart.
 pub fn is_eastmoney_board_code(code: &str) -> bool {
-    let upper = code.trim().to_ascii_uppercase();
-    let code = upper.strip_prefix("EASTMONEY:").unwrap_or(&upper);
-    code.is_ascii()
-        && code.len() == 6
-        && code.starts_with("BK")
-        && code[2..].bytes().all(|byte| byte.is_ascii_digit())
+    canonical_board_code(code).is_some()
 }
 
-/// `BK####`, optionally prefixed with `eastmoney:`, normalised to upper case.
-fn canonical_board_code(params: &Value) -> Result<String, ExternalContractError> {
-    let raw = params
-        .get("board_code")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .ok_or(ExternalContractError::InvalidParameters)?;
-    if !is_eastmoney_board_code(raw) {
-        return Err(ExternalContractError::InvalidParameters);
-    }
-    let upper = raw.to_ascii_uppercase();
+pub(crate) fn canonical_board_code(code: &str) -> Option<String> {
+    let upper = code.trim().to_ascii_uppercase();
     let code = upper.strip_prefix("EASTMONEY:").unwrap_or(&upper);
-    Ok(code.to_owned())
+    (code.is_ascii()
+        && code.len() == 6
+        && code.starts_with("BK")
+        && code[2..].bytes().all(|byte| byte.is_ascii_digit()))
+    .then(|| code.to_owned())
 }
 
 /// One ExternalV1 `BoardConstituents` answer: the board fields once, plus the

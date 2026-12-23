@@ -2484,11 +2484,18 @@ pub async fn external_live_opening_readiness() -> Result<OpeningReadinessReport,
         true,
     )?);
 
-    let books = required_opening_bridge("OrderBooks")?
-        .order_books_async(std::slice::from_ref(&code))
+    // 探测指定路由，避免把 Windows 回退成功误报成本地桥就绪。
+    let book_bridge = required_opening_bridge("OrderBooks")?;
+    let books = book_bridge
+        .order_books_with_fallback(std::slice::from_ref(&code), false)
         .await?;
     exact_book_canary(CANARY_CODE, &books)?;
-    routes.push(opening_route("OrderBooks", "LocalBridgeV1", &books, true)?);
+    let profile = if book_bridge.quote_book_external {
+        "ExternalV1"
+    } else {
+        "LocalBridgeV1"
+    };
+    routes.push(opening_route("OrderBooks", profile, &books, true)?);
 
     let t0 = required_opening_bridge("T0Evidence")?
         .t0_evidence_batch_async(std::slice::from_ref(&code))
@@ -3652,11 +3659,31 @@ impl GrpcSource {
             if let Some(now) = fallback_now {
                 if value["batch_id"].as_str() != Some(result.batch_id.as_str())
                     || value["provider"].as_str() != Some(result.selected_provider.as_str())
-                    || value["change_percent"]["unit"] != "Percent"
+                    || (quote && value["change_percent"]["unit"] != "Percent")
                     || now - source_at > chrono::Duration::seconds(5)
                     || source_at - now > chrono::Duration::seconds(2)
                 {
                     return Err(invalid());
+                }
+                if !quote {
+                    let instrument = &value["instrument"];
+                    let code = instrument["code"].as_str().ok_or_else(invalid)?;
+                    if provider != ProviderId::Tencent
+                        || record.schema != "magic.market.order_book"
+                        || record.schema_version != 1
+                        || record.content_type != "application/json; charset=utf-8"
+                        || value["status"] != "Available"
+                        || value["observed_at"] != result.observed_at
+                        || code.len() != 6
+                        || !code.bytes().all(|c| c.is_ascii_digit())
+                        || serde_json::from_value::<crate::market_domain::InstrumentId>(
+                            instrument.clone(),
+                        )
+                        .map_err(|_| invalid())?
+                            != convert::instrument_for(code, CAPABILITY)?
+                    {
+                        return Err(invalid());
+                    }
                 }
             }
             let code = value
@@ -3760,8 +3787,10 @@ impl GrpcSource {
                 ));
             }
         };
-        let fallback_now = (operation == ExternalOperation::RealtimeQuotes
-            && !self.quote_book_external)
+        let fallback_now = (matches!(
+            operation,
+            ExternalOperation::RealtimeQuotes | ExternalOperation::OrderBooks
+        ) && !self.quote_book_external)
             .then(chrono::Utc::now);
         Self::normalize_external_quote_book_records(&mut result, operation, fallback_now)?;
         Ok(result)
@@ -4027,11 +4056,60 @@ impl GrpcSource {
         &self,
         codes: &[String],
     ) -> Result<GatewayBatch<MarketOrderBook>, GatewayError> {
+        self.order_books_with_fallback(codes, crate::calendar::can_trade_now())
+            .await
+    }
+
+    async fn order_books_with_fallback(
+        &self,
+        codes: &[String],
+        allow_fallback: bool,
+    ) -> Result<GatewayBatch<MarketOrderBook>, GatewayError> {
         require_valid_requested_codes("MarketOrderBooks", codes)?;
-        let q = self
+        let result = self
             .query_op(Operation::OrderBooks, serde_json::json!({ "codes": codes }))
-            .await?;
-        let batch = convert::order_books_at(&q, self.quote_book_conversion_now())?;
+            .await;
+        let batch = match result {
+            Ok(q) => convert::order_books_at(&q, self.quote_book_conversion_now())?,
+            Err(error)
+                if allow_fallback
+                    && !self.quote_book_external
+                    && self.external_bundle.is_some()
+                    && codes.len() <= 50
+                    && (error.reason_code() == "no_verified_batch"
+                        || (error.provider() == Some(ProviderId::Tencent)
+                            && matches!(
+                                error.reason_code(),
+                                "invalid_evidence" | "provider_transport" | "provider_unavailable"
+                            ))) =>
+            {
+                log::warn!(
+                    "[盘口] 本地整批查询失败，回退 ExternalV1 count={} reason={error}",
+                    codes.len()
+                );
+                let q = self
+                    .query_external_native_op(
+                        ExternalOperation::OrderBooks,
+                        crate::grpc_contract::params::instruments_for(codes),
+                    )
+                    .await?;
+                let now = chrono::Utc::now();
+                let batch = convert::order_books_at(&q, now + chrono::Duration::seconds(2))?;
+                if batch
+                    .records()
+                    .iter()
+                    .any(|r| now - r.source_at > chrono::Duration::seconds(5))
+                {
+                    return Err(GatewayError::invalid_evidence(
+                        "MarketOrderBooks",
+                        Some(batch.evidence().provider),
+                        "回退盘口批次超过 5 秒",
+                    ));
+                }
+                batch
+            }
+            Err(error) => return Err(error),
+        };
         let returned = batch
             .records()
             .iter()
@@ -4539,49 +4617,30 @@ impl GrpcSource {
         board_code: &str,
         limit: u32,
     ) -> Result<GatewayBatch<BoardMembershipRecord>, GatewayError> {
-        // 东财 `BK####` 码只有 ExternalV1 的 Eastmoney 臂认；本地桥接的
-        // BoardConstituents 是 Tdx 实现（delegate.rs 里 constituents_by_board
-        // 硬编码 ProviderId::Tdx），传 preferred_provider 也会被忽略。
-        //
-        // 所以 BK 码走 ExternalV1 通道（`GRPC_MARKET_CLIENT_BUNDLE`），
-        // `tdx:` 前缀保持走本地桥接，两条路互不干扰。
-        if crate::grpc_client::external_v1::is_eastmoney_board_code(board_code) {
-            // 2026-11-20：本地桥已能直接取东财 BK 成分（push2 兜底）。
-            // 仍保留 ExternalV1 作为第二跳：本地桥失败时再走 Windows 臂，
-            // 避免桥版本回退或 push2 抖动时整条 B2 直接归零。
-            match self
-                .query_op_with_provider(
-                    Operation::BoardConstituents,
-                    serde_json::json!({ "board_code": board_code, "limit": limit }),
-                    None,
-                )
-                .await
-            {
-                Ok(q) => return convert::board_constituents(&q),
-                Err(local_error) => {
-                    log::warn!("本地桥 BK 成分失败 {board_code}: {local_error}，回退 ExternalV1");
-                    let q = self
-                        .query_external_op(
-                            Operation::BoardConstituents,
-                            serde_json::json!({
-                                "board_code": board_code,
-                                "limit": limit,
-                                "preferred_provider": "Eastmoney",
-                            }),
-                        )
-                        .await?;
-                    return convert::board_constituents(&q);
-                }
+        self.constituents_for_board(board_code, limit, None).await
+    }
+
+    pub(crate) async fn constituents_for_board(
+        &self,
+        board_code: &str,
+        limit: u32,
+        industry_name: Option<&str>,
+    ) -> Result<GatewayBatch<BoardMembershipRecord>, GatewayError> {
+        let mut params = serde_json::json!({ "board_code": board_code, "limit": limit });
+        let op = Operation::BoardConstituents;
+        match self.query_op(op, params.clone()).await {
+            Ok(q) => convert::board_constituents(&q),
+            Err(error) => {
+                let Some(code) = crate::grpc_client::external_v1::canonical_board_code(board_code)
+                else {
+                    return Err(error);
+                };
+                log::warn!("本地桥 BK 成分失败 {board_code}: {error}，回退 ExternalV1");
+                params["preferred_provider"] = "Eastmoney".into();
+                let q = self.query_external_op(op, params).await?;
+                convert::external_board_constituents(&q, &code, limit, industry_name)
             }
         }
-        let q = self
-            .query_op_with_provider(
-                Operation::BoardConstituents,
-                serde_json::json!({ "board_code": board_code, "limit": limit }),
-                None,
-            )
-            .await?;
-        convert::board_constituents(&q)
     }
 
     /// 同步包装：供已经位于 blocking 调用链的板块归属消费者复用同一桥。
@@ -6624,6 +6683,46 @@ mod tests {
     }
 
     #[test]
+    fn fallback_book_checks_each_instrument_and_does_not_require_quote_fields() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-08-17T01:30:03Z")
+            .unwrap()
+            .to_utc();
+        let row = serde_json::json!({
+            "instrument":{"exchange":"Shanghai","code":"600519","asset_class":"Equity"},
+            "provider":"Tencent","batch_id":"TEST_CODE_OPENING_BATCH","status":"Available",
+            "source_at":"2026-08-17T01:30:00Z","observed_at":"2026-08-17T01:30:00.250Z"
+        });
+        let normalize = |data| {
+            let mut q = br238_query("magic.market.order_book", 1, data);
+            q.selected_provider = "Tencent".into();
+            q.provenance =
+                crate::grpc_client::envelope::AcquisitionProvenance::ExternalMtlsAuthority(
+                    "grpc-mtls:test".into(),
+                );
+            GrpcSource::normalize_external_quote_book_records(
+                &mut q,
+                ExternalOperation::OrderBooks,
+                Some(now),
+            )
+        };
+        normalize(row.clone()).unwrap();
+        for (key, bad) in [
+            ("batch_id", "other"),
+            ("provider", "Sina"),
+            ("status", "Unavailable"),
+            ("source_at", "2026-08-17T01:29:57Z"),
+            ("observed_at", "2026-08-17T01:30:02Z"),
+        ] {
+            let mut invalid = row.clone();
+            invalid[key] = bad.into();
+            assert!(normalize(invalid).is_err(), "{key}");
+        }
+        let mut wrong_exchange = row;
+        wrong_exchange["instrument"]["exchange"] = "Shenzhen".into();
+        assert!(normalize(wrong_exchange).is_err());
+    }
+
+    #[test]
     fn external_quote_book_records_do_not_hide_a_future_row_behind_batch_time() {
         let row = |code: &str, source_at: &str| {
             br238_query(
@@ -7026,6 +7125,74 @@ mod tests {
         assert_eq!(result.requests, 2);
         assert_eq!(result.quotes.len(), 50);
         assert_eq!(result.isolated, vec!["600050"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn book_fallback_only_uses_an_entire_fresh_batch_after_local_failure() {
+        let _guard = test_grpc_env_guard();
+        std::env::set_var("GRPC_MARKET_CLIENT_BUNDLE", "TEST_CODE_bundle");
+        let bridge = bridge_for("OrderBooks").unwrap();
+        let codes = ["600519".to_owned(), "000001".to_owned()];
+        let failed = || {
+            Err(GrpcError::Internal {
+                details: Box::new(ErrorDetail {
+                    provider: Some("Tencent".into()),
+                    reason_code: Some("invalid_evidence".into()),
+                    retryable: Some(false),
+                    ..Default::default()
+                }),
+            })
+        };
+        let book = |age| {
+            let source = (chrono::Utc::now() - chrono::Duration::seconds(age)).to_rfc3339();
+            let bids = vec![serde_json::json!({"price":9.9,"quantity":3}); 5];
+            let asks = vec![serde_json::json!({"price":10.1,"quantity":2}); 5];
+            let mut q = br238_query(
+                "market.order_books",
+                1,
+                serde_json::json!([{
+                    "code":"600519","source_at":source,"bids":bids,"asks":asks,
+                    "total_bid_quantity":15,"total_ask_quantity":10
+                }]),
+            );
+            q.provenance =
+                crate::grpc_client::envelope::AcquisitionProvenance::ExternalMtlsAuthority(
+                    "grpc-mtls:test".into(),
+                );
+            q.selected_provider = "Tencent".into();
+            q.source_at = source;
+            q.observed_at = chrono::Utc::now().to_rfc3339();
+            Ok(q)
+        };
+        set_test_query_responses(vec![failed()]);
+        assert!(bridge
+            .order_books_with_fallback(&codes, false)
+            .await
+            .is_err());
+        set_test_query_responses(vec![Err(GrpcError::PermissionDenied {
+            details: Box::default(),
+        })]);
+        assert!(bridge
+            .order_books_with_fallback(&codes, true)
+            .await
+            .is_err());
+        set_test_query_responses(vec![failed(), book(1)]);
+        assert!(bridge
+            .order_books_with_fallback(&codes, true)
+            .await
+            .is_err());
+        set_test_query_responses(vec![failed(), book(6)]);
+        assert!(bridge
+            .order_books_with_fallback(&codes[..1], true)
+            .await
+            .is_err());
+        set_test_query_responses(vec![failed(), book(1)]);
+        let accepted = bridge
+            .order_books_with_fallback(&codes[..1], true)
+            .await
+            .unwrap();
+        assert_eq!(accepted.records()[0].code, "600519");
+        assert_eq!(accepted.evidence().source, "grpc-mtls:test");
     }
 
     #[test]

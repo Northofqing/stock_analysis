@@ -12958,7 +12958,7 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                     // 板块榜落库（2026-10-18）：15:30，早于收盘建池。
                     // 这个时序是必须的 —— 优先级要读当日 board_ranking_daily 算"板块强度"，
                     // 板块榜晚于优先级写就等于当天永远读不到。
-                    // 15:30 只有涨幅榜时，15:35 后再尝试一次资金榜。
+                    // 15:30 缺任一榜，15:35 后再尝试一次。
                     if calendar::is_trading_day(advice_report_date)
                         && now_time >= chrono::NaiveTime::from_hms_opt(15, 30, 0).unwrap()
                     {
@@ -12986,7 +12986,11 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                                         *BOARD_RANK_LAST
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner()) =
-                                            Some((advice_report_date, report.f62_count > 0 || retry_window));
+                                            Some((
+                                                advice_report_date,
+                                                (report.f3_count > 0 && report.f62_count > 0)
+                                                    || retry_window,
+                                            ));
                                     }
                                     Err(error) => log::warn!(
                                         "[板块榜] 失败, 保留重试 date={date_text}: {error}"

@@ -386,7 +386,13 @@ pub async fn build_from_ranking(
                 limit
             };
             match bridge
-                .board_constituents_by_board_async(&board_code, cap)
+                .constituents_for_board(
+                    &board_code,
+                    cap,
+                    board_code
+                        .starts_with("BK")
+                        .then_some(board.board_name.as_str()),
+                )
                 .await
             {
                 Ok(GatewayBatch::Available { records, .. }) if !records.is_empty() => {

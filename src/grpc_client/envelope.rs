@@ -211,6 +211,7 @@ pub(crate) fn parse_external_query_response(
 ) -> Result<QueryResult, EnvelopeError> {
     use crate::grpc_client::external_pb::magic::market::v1::Operation as ExternalOperation;
     let expected_external = match expected_operation {
+        Operation::BoardConstituents => ExternalOperation::BoardConstituents,
         Operation::SecurityMetadata => ExternalOperation::SecurityMetadata,
         Operation::MarketAnnouncements => ExternalOperation::MarketAnnouncements,
         Operation::Announcements => ExternalOperation::Announcements,
@@ -315,6 +316,28 @@ mod tests {
                 "TEST_CODE_authority",
                 response,
             ),
+            Err(EnvelopeError::OperationMismatch(..))
+        ));
+    }
+
+    #[test]
+    fn external_board_constituents_require_the_matching_method() {
+        use crate::grpc_client::external_pb::magic::market::v1 as wire;
+        let parse = |operation| {
+            parse_external_query_response(
+                "TEST_CODE_bk",
+                Operation::BoardConstituents,
+                "grpc-mtls:test",
+                wire::QueryResponse {
+                    request_id: "TEST_CODE_bk".into(),
+                    operation,
+                    ..Default::default()
+                },
+            )
+        };
+        parse(wire::Operation::BoardConstituents as i32).expect("matching external method");
+        assert!(matches!(
+            parse(wire::Operation::BoardMemberships as i32),
             Err(EnvelopeError::OperationMismatch(..))
         ));
     }
