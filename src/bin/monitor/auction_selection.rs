@@ -43,6 +43,28 @@ fn final_record(obs: &CurrentAuctionObservation) -> bool {
         && matches!(obs.auction_phase.as_str(), "matched" | "closed")
 }
 
+/// 上游最多领先一秒时暂存整轮，不能提前发布，也不改写原始接收时间。
+fn clock_check(
+    received: DateTime<Utc>,
+    observed: EvidenceTimestamp,
+    checked: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<bool, String> {
+    let instant = |v: DateTime<Utc>| {
+        EvidenceTimestamp::parse_instant(&v.to_rfc3339()).map_err(|e| e.to_string())
+    };
+    if observed > instant(received + chrono::Duration::seconds(1))?
+        || observed >= instant(end)?
+        || checked >= end
+        || checked < received
+    {
+        return Err(format!(
+            "观测越界或时钟偏差过大 received={received} checked={checked}"
+        ));
+    }
+    Ok(observed <= instant(checked)?)
+}
+
 /// 全量请求已验证证券唯一，网关按片校验响应覆盖。每次调用只用本轮的原生批次。
 pub(super) async fn fetch_round<F, Fut>(
     day: NaiveDate,
@@ -59,6 +81,7 @@ where
         request.instruments().len()
     };
     let mut parts = Vec::new();
+    let mut pending = Vec::new();
     for (index, chunk) in request.instruments().chunks(size).enumerate() {
         let part = CurrentAuctionRequest::new(chunk.to_vec(), request.stage())
             .map_err(|e| e.to_string())?;
@@ -71,18 +94,29 @@ where
             let parse = |s: &str| EvidenceTimestamp::parse_instant(s).map_err(|e| e.to_string());
             let earliest = parse(&start.to_rfc3339())?;
             let observed = parse(&batch.evidence().observed_at)?;
-            if !(start..end).contains(&received)
-                || observed < earliest
-                || observed > parse(&received.to_rfc3339())?
-            {
-                return Err(format!("op 61 片 {} 超出终态窗口", index + 1));
+            let mut newest = observed;
+            if !(start..end).contains(&received) || observed < earliest {
+                return Err(format!(
+                    "op 61 片 {} 超出终态窗口 observed={} received={received}",
+                    index + 1,
+                    batch.evidence().observed_at
+                ));
             }
             for obs in batch.records() {
-                if (!final_record(obs) && obs.data_status != "suspended")
-                    || parse(obs.evidence.observed_at())? < earliest
-                {
+                let at = parse(obs.evidence.observed_at())?;
+                if (!final_record(obs) && obs.data_status != "suspended") || at < earliest {
                     return Err(format!("op 61 片 {} 终态未齐", index + 1));
                 }
+                newest = newest.max(at);
+            }
+            if !clock_check(received, newest, received, end).map_err(|e| {
+                format!(
+                    "op 61 片 {} observed={} {e}",
+                    index + 1,
+                    batch.evidence().observed_at
+                )
+            })? {
+                pending.push((index, received, newest, end));
             }
             // 上游曾在 09:25:28 才补齐量比。初段缺值等下一轮，不能用高开榜锁死全天。
             // 40 秒后仍缺值则按原合同展示，选股仍剔除，保留停牌和缺值证据。
@@ -102,6 +136,24 @@ where
         && parts.iter().any(|(b, _)| !b.is_verified_empty())
     {
         return Err("op 61 终态部分分片为空，整轮不发布".into());
+    }
+    // 所有片共享一次有界等待，跨 09:30 或回拨则整轮拒绝。
+    if let Some((_, last, _, _)) = pending.last() {
+        let remaining = *last + chrono::Duration::seconds(1) - Utc::now();
+        if let Ok(delay) = remaining.to_std() {
+            tokio::time::sleep(delay.min(std::time::Duration::from_secs(1))).await;
+        }
+        let checked = Utc::now();
+        for (index, received, observed, end) in pending {
+            if !clock_check(received, observed, checked, end)? {
+                return Err(format!("op 61 片 {} 复核时观测仍在未来", index + 1));
+            }
+            log::info!(
+                "[竞价选股] 片 {} 时钟复核 observed={} received={received} checked={checked}",
+                index + 1,
+                parts[index].0.evidence().observed_at
+            );
+        }
     }
     Ok(Round { parts })
 }
@@ -347,7 +399,7 @@ fn write_snapshot(
 ) -> Result<(), String> {
     // 已经限定在北京时间 09:25 至 09:30，UTC 与本地日期相同。
     let day = received.date_naive();
-    if frozen >= day.and_hms_opt(1, 30, 0).unwrap().and_utc() {
+    if frozen < received || frozen >= day.and_hms_opt(1, 30, 0).unwrap().and_utc() {
         return Err("名单计算越过开盘时间，放弃迟到样本".into());
     }
     let top2: Vec<_> = rows
@@ -569,6 +621,29 @@ mod tests {
             .await;
             assert!(result.is_err(), "{mode}");
         }
+    }
+
+    #[test]
+    fn small_clock_lead_requires_real_recheck_before_open() {
+        let received: DateTime<Utc> = WHEN.parse().unwrap();
+        let end = day().and_hms_opt(1, 30, 0).unwrap().and_utc();
+        let ms = chrono::Duration::milliseconds;
+        let until = |dt: DateTime<Utc>| EvidenceTimestamp::parse_instant(&dt.to_rfc3339()).unwrap();
+        let seen = until(received + ms(735));
+        assert_eq!(clock_check(received, seen, received, end), Ok(false));
+        assert_eq!(
+            clock_check(received, seen, received + ms(735), end),
+            Ok(true)
+        );
+        assert!(clock_check(
+            received,
+            until(received + ms(1001)),
+            received + ms(1500),
+            end
+        )
+        .is_err());
+        assert!(clock_check(end - ms(700), until(end), end - ms(700), end).is_err());
+        assert!(clock_check(end - ms(700), until(end - ms(1)), end, end).is_err());
     }
 
     #[test]

@@ -138,3 +138,27 @@ class SelectionReview(unittest.TestCase):
         self.snap.update(top2=["A", "C"], trend_top2=["A"])
         with self.assertRaises(ValueError):
             self.run_review(self.day)
+
+
+class Inspection(unittest.TestCase):
+    def test_missing_invalid_and_verified_empty_are_distinct(self):
+        from scripts import ticket_ops_check as ops
+        with tempfile.TemporaryDirectory() as tmp:
+            day = dt.date(2026, 12, 11)
+            path = Path(tmp) / "auction_selection/2026-12-11.json"
+            path.parent.mkdir()
+            self.assertFalse(ops.due_at("opening", "auction_selection", 574))
+            self.assertTrue(ops.due_at("opening", "auction_selection", 575))
+            self.assertEqual(ops.auction_status(Path(tmp), day)["state"], "missing")
+            path.write_text("{}")
+            self.assertEqual(ops.auction_status(Path(tmp), day)["state"], "invalid")
+            snapshot = dict(date=str(day), version=2, round_id="id", requested=["600000"],
+                rows=[], verified_empty=True, top2=[], trend_top2=[],
+                received_at="2026-12-11T01:26:00Z", frozen_at="2026-12-11T01:26:00.800Z",
+                parts=[dict(requested=["600000"], verified_empty=True, batch_id="a",
+                            received_at="2026-12-11T01:26:00Z", observed_at="2026-12-11T01:26:00.735Z")])
+            path.write_text(json.dumps(snapshot))
+            self.assertEqual(ops.auction_status(Path(tmp), day)["state"], "verified_empty")
+            snapshot["parts"][0]["observed_at"] = "2026-12-11T01:26:00.801Z"
+            path.write_text(json.dumps(snapshot))
+            self.assertEqual(ops.auction_status(Path(tmp), day)["state"], "invalid")

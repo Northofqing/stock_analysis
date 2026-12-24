@@ -59,11 +59,9 @@ pub fn create_snapshot_schema(conn: &mut SqliteConnection) -> Result<(), diesel:
 
 /// 把当前 `board_member` 全量快照到 `trade_date`（同日可重入：先删后插）。
 /// 返回写入行数。由 `build_from_ranking` 在每次重建后调用。
-pub fn snapshot_members(
-    conn: &mut SqliteConnection,
-    trade_date: &str,
-) -> Result<usize, String> {
-    create_snapshot_schema(conn).map_err(|error| format!("board_member_snapshot 建表失败: {error}"))?;
+pub fn snapshot_members(conn: &mut SqliteConnection, trade_date: &str) -> Result<usize, String> {
+    create_snapshot_schema(conn)
+        .map_err(|error| format!("board_member_snapshot 建表失败: {error}"))?;
     let date = trade_date.to_owned();
     conn.transaction::<usize, diesel::result::Error, _>(|conn| {
         diesel::sql_query("DELETE FROM board_member_snapshot WHERE trade_date = ?1")
@@ -91,7 +89,8 @@ pub fn boards_as_of(
         #[diesel(sql_type = Text)]
         board_name: String,
     }
-    create_snapshot_schema(conn).map_err(|error| format!("board_member_snapshot 建表失败: {error}"))?;
+    create_snapshot_schema(conn)
+        .map_err(|error| format!("board_member_snapshot 建表失败: {error}"))?;
     let rows: Vec<BoardRow> = diesel::sql_query(
         "SELECT board_name FROM board_member_snapshot \
           WHERE instrument_code = ?1 AND trade_date = (\
@@ -195,10 +194,7 @@ pub async fn build(
             }
             Err(error) => {
                 report.failed += batch.len();
-                log::warn!(
-                    "[板块成分] 批次 {index} ({} 只) 失败: {error}",
-                    batch.len()
-                );
+                log::warn!("[板块成分] 批次 {index} ({} 只) 失败: {error}", batch.len());
                 continue;
             }
         }
@@ -345,6 +341,17 @@ pub fn load_ranking_boards(
         .collect())
 }
 
+fn exact_concept<'a>(directory: &[(&str, &'a str, u32)], name: &str) -> Option<(&'a str, u32)> {
+    let mut matches = directory.iter().filter(|entry| entry.0 == name);
+    let &(_, code, count) = matches.next()?;
+    (matches.next().is_none()
+        && count > 0
+        && code.starts_with("BK")
+        && code.len() == 6
+        && code[2..].bytes().all(|c| c.is_ascii_digit()))
+    .then_some((code, count))
+}
+
 /// 按榜单查成分股并落 `board_member`。
 ///
 /// 板块名来自新浪概念榜（`gn_*` 口径），TDX 的板块名不一定一一对应，
@@ -369,6 +376,33 @@ pub async fn build_from_ranking(
     let mut conn = db.get_conn().map_err(|e| e.to_string())?;
     create_schema(&mut conn).map_err(|e| e.to_string())?;
 
+    // 新浪榜没有 BK 编号。只补全同名且唯一、带成分总数的概念，不猜别名。
+    let catalog = if boards.iter().any(|b| b.board_code.starts_with("gn_")) {
+        match bridge_for("BoardDirectory") {
+            Ok(directory) => match directory
+                .board_directory_async(BoardKind::Concept, 4000)
+                .await
+            {
+                Ok(batch) => Some(batch),
+                Err(e) => {
+                    log::warn!("[板块成分] 概念目录不可用 {e}");
+                    None
+                }
+            },
+            Err(e) => {
+                log::warn!("[板块成分] 概念目录未配置 {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let directory: Vec<_> = catalog
+        .iter()
+        .flat_map(|batch| batch.records())
+        .filter(|b| b.kind == BoardKind::Concept)
+        .map(|b| (b.name.as_str(), b.code.as_str(), b.member_count))
+        .collect();
     for board in &boards {
         let mut candidates = Vec::new();
         if board.board_code.starts_with("BK") {
@@ -377,7 +411,15 @@ pub async fn build_from_ranking(
         candidates.push((format!("tdx:concept:{}", board.board_name), "concept"));
         candidates.push((format!("tdx:industry:{}", board.board_name), "industry"));
         let mut landed = None;
-        let mut last_error = String::new();
+        let mapped = if board.board_code.starts_with("gn_") {
+            exact_concept(&directory, &board.board_name)
+        } else {
+            None
+        };
+        if let Some((code, _)) = mapped {
+            candidates.push((code.to_string(), "concept"));
+        }
+        let mut errors = Vec::new();
 
         for (board_code, kind) in candidates {
             let cap = if board_code.starts_with("BK") {
@@ -389,15 +431,31 @@ pub async fn build_from_ranking(
                 .constituents_for_board(
                     &board_code,
                     cap,
-                    board_code
-                        .starts_with("BK")
+                    (board_code.starts_with("BK") && kind == "industry")
                         .then_some(board.board_name.as_str()),
                 )
                 .await
             {
                 Ok(GatewayBatch::Available { records, .. }) if !records.is_empty() => {
+                    if let Some((_, total)) =
+                        mapped.filter(|(code, _)| *code == board_code.as_str())
+                    {
+                        if records.len() != total as usize
+                            || records.iter().any(|r| {
+                                r.board_name != board.board_name
+                                    || r.board_code != board_code
+                                    || r.kind != BoardKind::Concept
+                            })
+                        {
+                            errors.push(format!(
+                                "{board_code} 概念标识或数量不符 {}/{total}",
+                                records.len()
+                            ));
+                            continue;
+                        }
+                    }
                     if records.len() >= cap as usize {
-                        last_error = format!("{board_code} 达到请求上限 {cap}，无法确认完整性");
+                        errors.push(format!("{board_code} 达到请求上限 {cap}，无法确认完整性"));
                         continue;
                     }
                     let codes: std::collections::BTreeSet<_> =
@@ -407,7 +465,7 @@ pub async fn build_from_ranking(
                             .iter()
                             .any(|c| c.len() != 6 || !c.bytes().all(|b| b.is_ascii_digit()))
                     {
-                        last_error = format!("{board_code} 成分重复或代码无效");
+                        errors.push(format!("{board_code} 成分重复或代码无效"));
                         continue;
                     }
                     let codes = serde_json::to_string(&codes).map_err(|e| e.to_string())?;
@@ -432,30 +490,37 @@ pub async fn build_from_ranking(
                     break;
                 }
                 Ok(GatewayBatch::Available { .. }) | Ok(GatewayBatch::VerifiedEmpty(_)) => {
-                    last_error = format!("{board_code} 返回空");
+                    errors.push(format!("{board_code} 返回空"));
                 }
                 Err(error) => {
-                    last_error = format!("{board_code}: {error}");
+                    errors.push(format!("{board_code}: {error}"));
                 }
             }
         }
 
+        if !errors.is_empty() {
+            log::warn!(
+                "[板块成分] {} {} 各渠道失败 {}",
+                board.board_code,
+                board.board_name,
+                errors.join("；")
+            );
+        }
         match landed {
             Some((board_code, count)) => {
                 report.boards_ok += 1;
                 report.rows += count;
-                report.per_board.push((
-                    board.board_name.clone(),
-                    board_code,
-                    count,
-                ));
+                report
+                    .per_board
+                    .push((board.board_name.clone(), board_code, count));
             }
             None => {
                 report.boards_failed += 1;
                 report.failures.push(format!(
-                    "#{} {} → {last_error}",
+                    "#{} {} → {}",
                     board.rank_position + 1,
-                    board.board_name
+                    board.board_name,
+                    errors.join("；")
                 ));
             }
         }
@@ -468,4 +533,19 @@ pub async fn build_from_ranking(
     }
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_fallback_requires_unique_exact_concept_and_complete_count() {
+        let mut directory = vec![("水产品", "BK1234", 11), ("水域改革", "BK2345", 22)];
+        assert_eq!(exact_concept(&directory, "水域改革"), Some(("BK2345", 22)));
+        assert_eq!(exact_concept(&directory, "水域"), None);
+        directory.push(("水域改革", "BK3456", 18));
+        assert_eq!(exact_concept(&directory, "水域改革"), None);
+        assert_eq!(exact_concept(&[("超大盘", "BK1234", 0)], "超大盘"), None);
+    }
 }

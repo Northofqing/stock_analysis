@@ -27,9 +27,21 @@ from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 
 if __package__:
-    from . import winrate_live
+    from . import winrate_live, auction_selection_review
 else:
-    import winrate_live
+    import winrate_live, auction_selection_review
+
+
+def auction_status(data_dir, day):
+    path = data_dir / "auction_selection" / f"{day}.json"
+    if not path.exists():
+        return {"state": "missing"}
+    try:
+        snapshot = auction_selection_review.load_snapshot(path, day)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError) as error:
+        return {"state": "invalid", "error": type(error).__name__}
+    return {"state": "verified_empty" if snapshot["verified_empty"] else "complete",
+            "records": len(snapshot["rows"]), "top2": len(snapshot["top2"])}
 
 
 def scalar(con: sqlite3.Connection, sql: str, params=()):
@@ -100,6 +112,7 @@ def due_at(slot: str, name: str, minute_of_day: int) -> bool:
     thresholds = {
         "PreopenNewsHot": 9 * 60 + 10,
         "auction_raw": 9 * 60 + 35,
+        "auction_selection": 9 * 60 + 35,
         "HoldingPlan": 10 * 60,
         "watch_pool": 15 * 60 + 52,
         "TomorrowWatch": 16 * 60 + 10,
@@ -572,6 +585,9 @@ def main() -> int:
             f"{auction_raw_path} {'存在' if auction_raw_path.is_file() else '缺失'}",
         )
     )
+    frozen = report["auction_selection"] = auction_status(data_dir, check_date)
+    items.append(item("auction_selection", "P-02 竞价终态冻结",
+                      frozen["state"] in ("complete", "verified_empty"), frozen["state"]))
     holding_due = report["open_positions"] > 0
     items.append(
         item(
@@ -628,6 +644,18 @@ def main() -> int:
 
     critical = [f"{entry['key']}:{entry['detail']}" for entry in items if entry["status"] == "missing"]
     warnings = []
+    if is_today:
+        try:
+            banner = json.loads((data_dir / "health/monitor-banner-v2.json").read_text())
+            observed = auction_selection_review.clock(banner["observed_at"])
+            report["market_health"] = {key: banner[key] for key in (
+                "data_mode", "account_mode", "missing_capabilities", "observed_at")}
+            if not 0 <= (now - observed).total_seconds() <= 300:
+                warnings.append("market_health_stale")
+            elif banner["missing_capabilities"] or banner["data_mode"] in ("Degraded", "Unsafe"):
+                warnings.append("market_data_incomplete")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            warnings.append("market_health_unavailable")
     today = now.strftime("%Y-%m-%d")
     if not report["stock_daily"] or report["stock_daily"][0]["rows"] < 1000:
         critical.append("stock_daily_latest_not_full_universe")

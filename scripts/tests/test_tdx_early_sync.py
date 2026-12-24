@@ -79,3 +79,28 @@ class EarlySyncTests(unittest.TestCase):
                 self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertEqual(marker.exists(), expected == 21)
                 self.assertFalse((root / "tdx_lday").exists())
+
+
+class TransferTests(unittest.TestCase):
+    def test_reject_corrupt_wrong_market_truncated_unsafe_and_bad_crc(self):
+        import io
+        import zipfile
+        from scripts import tdx_put_server as upload
+        with TemporaryDirectory() as root:
+            target = Path(root) / "tdx_sh.zip"
+            buf = io.BytesIO()
+            for name in ["lday/sh600519.day", "lday/sz000001.day", "../escape.day"]:
+                buf.seek(0)
+                buf.truncate()
+                with zipfile.ZipFile(buf, "w") as z:
+                    z.writestr(name, b"A"*32)
+                raw = buf.getvalue()
+                if name.startswith("lday/sh"):
+                    upload.receive(target, io.BytesIO(raw), len(raw))
+                    valid = raw
+                    raw = raw.replace(b"A"*32, b"B"*32)
+                for bad in [raw, raw[:-10], b""]:
+                    with self.assertRaises(ValueError):
+                        upload.receive(target, io.BytesIO(bad), len(raw))
+                self.assertEqual(target.read_bytes(), valid)
+                self.assertEqual(list(Path(root).iterdir()), [target])

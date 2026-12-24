@@ -10,7 +10,11 @@ mkdir -p "$R/data/ops_check"
 # 否则 cron 会一直读旧 launchd 日志，coverage/失败原因全部失真。
 LOG="${MONITOR_LOG:-}"
 if [ -z "$LOG" ]; then
-  LOG=$(ls -t "$R"/logs/monitor-*.stderr.log "$R"/logs/monitor-manual-*.log 2>/dev/null | head -n 1)
+  for path in "$R"/logs/monitor-*.stderr.log "$R"/logs/monitor-manual.log "$R"/logs/monitor-manual-*.log; do
+    if [ -f "$path" ] && { [ -z "$LOG" ] || [ "$path" -nt "$LOG" ]; }; then
+      LOG=$path
+    fi
+  done
 fi
 [ -n "$LOG" ] || LOG="$R/logs/monitor-launchd.stderr.log"
 python3 "$REPO/scripts/ticket_ops_check.py" \

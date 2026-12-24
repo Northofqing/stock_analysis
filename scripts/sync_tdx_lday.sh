@@ -79,19 +79,22 @@ if ! kill -0 "$SERVER_PID" 2>/dev/null; then
 fi
 
 log "传输开始 vm=$VM mac=$MAC_IP port=$PORT target=$TARGET"
-if ! prlctl exec "$VM" --current-user cmd /c \
-  "tar -a -c -f %USERPROFILE%\\tdx_sh.zip -C C:\\new_tdx64\\vipdoc\\sh lday & \
-   tar -a -c -f %USERPROFILE%\\tdx_sz.zip -C C:\\new_tdx64\\vipdoc\\sz lday & \
-   curl -s -T %USERPROFILE%\\tdx_sh.zip http://$MAC_IP:$PORT/tdx_sh.zip & \
-   curl -s -T %USERPROFILE%\\tdx_sz.zip http://$MAC_IP:$PORT/tdx_sz.zip" >/dev/null 2>&1; then
-  log "prlctl 执行失败（VM 未运行或无法登录）"
-  exit 21
-fi
-sleep 2
-if [ ! -s "$BASE/incoming/tdx_sh.zip" ] || [ ! -s "$BASE/incoming/tdx_sz.zip" ]; then
-  log "上传未完成：$(ls -l "$BASE/incoming" 2>/dev/null | tail -n +2 | tr '\n' ' ')"
-  exit 21
-fi
+for market in sh sz; do
+  archive="tdx_$market.zip"
+  for attempt in 1 2; do
+    if prlctl exec "$VM" --current-user cmd /c \
+        "tar -a -c -f %USERPROFILE%\\$archive -C C:\\new_tdx64\\vipdoc\\$market lday && curl -fsS --max-time 120 -T %USERPROFILE%\\$archive http://$MAC_IP:$PORT/$archive" \
+        >/dev/null && [ -s "$BASE/incoming/$archive" ]; then
+      break
+    fi
+    log "$market 第 $attempt 次打包、传输或 ZIP 校验失败"
+    if [ "$attempt" -eq 2 ]; then exit 21; fi
+    sleep 2
+  done
+done
+kill "$SERVER_PID" 2>/dev/null
+wait "$SERVER_PID" 2>/dev/null
+trap - EXIT
 
 rm -rf "$BASE/sh_unzip/lday" "$BASE/sz_unzip/lday"
 unzip -q -o "$BASE/incoming/tdx_sh.zip" -d "$BASE/sh_unzip" || { log "sh 解压失败"; exit 21; }
@@ -135,7 +138,7 @@ fi
 # （10-26 实测 5,162/5,217 行为空，因为 15:55 的 MA 任务早于盘后导入）。
 if [ -f "$ROOT/scripts/backfill_daily_ma.py" ]; then
   log "回补当日均线"
-  python3 "$ROOT/scripts/backfill_daily_ma.py" --db "$DB" 2>&1 | sed 's/^/[tdx-sync] /' | tail -3
+  python3 "$ROOT/scripts/backfill_daily_ma.py" --db "$DB" 2>&1 | sed 's/^/[tdx-sync] /' | tail -3 || { log "均线回补失败"; exit 22; }
 fi
 log "完成"
 exit 0

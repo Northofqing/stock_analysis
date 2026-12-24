@@ -37,6 +37,17 @@ pub(super) async fn prepare(db: &DatabaseManager, day: NaiveDate) -> Result<(), 
     let limits = market_regime::refresh_after_close(db, day)?.ok_or("缺少当日收盘涨停池")?;
     let members = board_member::build_from_ranking(db, &date, 10, 10_000).await?;
     members.log();
+    // PIT 表还包括此前缓存的板块。对照试验只能使用本轮明确收齐的板块和数量。
+    let manifest = serde_json::json!({
+        "date": date, "total": members.boards_total, "confirmed": members.per_board,
+        "snapshot_rows": members.snapshot_rows, "failed": members.boards_failed,
+    });
+    if let Err(error) = save(
+        &Path::new("data/board_coverage").join(format!("{date}.json")),
+        manifest.to_string().as_bytes(),
+    ) {
+        log::warn!("[板块成分] 归档失败 date={date} {error}");
+    }
     if members.boards_ok == 0 || members.boards_ok * 100 < members.boards_total * 85 {
         return Err(format!(
             "收盘成分覆盖不足 {}/{}",

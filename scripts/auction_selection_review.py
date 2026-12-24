@@ -21,6 +21,14 @@ GROUPS = ("qualified", "below_threshold", "top2", "rest", "trend_pass", "weak",
 DAY = dt.timedelta(days=1)
 
 
+def evidence_time(value):
+    if value.startswith("unix-ms:"):
+        return dt.datetime.fromtimestamp(int(value[8:]) / 1000, SHANGHAI)
+    if value.isdecimal():
+        return dt.datetime.fromtimestamp(int(value), SHANGHAI)
+    return clock(value)
+
+
 def load_snapshot(path, day):
     snap = json.loads(read_path(path.parent.resolve() / path.name))
     rows = snap["rows"]
@@ -47,6 +55,13 @@ def load_snapshot(path, day):
                        or p["verified_empty"] != snap["verified_empty"] for p in parts)
                 or any(r["batch_id"] != batches[r["code"]] for r in rows)):
             raise ValueError(f"{day} 分片与原生批次不一致")
+        by_code = {r["code"]: r for r in rows}
+        for part, arrival in zip(parts, arrivals):
+            for entry in [part] + [by_code[c] for c in part["requested"] if c in by_code]:
+                if "observed_at" in entry:
+                    seen = evidence_time(entry["observed_at"])
+                    if not start <= seen <= min(arrival + dt.timedelta(seconds=1), frozen):
+                        raise ValueError(f"{day} 观测时钟越界")
     ranked = [r for r in rows if r["rank"] is not None]
     if ([r["rank"] for r in ranked] != list(range(1, len(ranked) + 1))
             or any(not math.isfinite(r["ratio"]) or r["ratio"] < 5 for r in ranked)
