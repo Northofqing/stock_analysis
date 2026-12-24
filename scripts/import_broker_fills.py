@@ -149,11 +149,31 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--text-file")
+    source.add_argument("--register-p02", type=int, help="当日 P-02 推送行 ID，登记已有委托")
+    parser.add_argument("--order-no", help="券商原始委托编号，仅可在成交前登记")
     source.add_argument("--statement", type=Path, help="核对实盘交割费用，使用对账命令导出的完整 CSV")
     parser.add_argument("--db", required=True)
     parser.add_argument("--apply", action="store_true", help="真正写库；默认只打印")
     args = parser.parse_args()
 
+    if args.register_p02 is not None:
+        from auction_selection_review import load_snapshot, clock
+        path = Path(args.db).resolve()
+        try:
+            with closing(sqlite3.connect(path.as_uri() + ("?mode=rw" if args.apply else "?mode=ro"),
+                                         uri=True, timeout=10)) as db:
+                db.execute("BEGIN IMMEDIATE" if args.apply else "BEGIN")
+                day = clock().date()
+                snap = load_snapshot(path.parent / "auction_selection" / f"{day}.json", day)
+                stamp = clock().strftime("%Y-%m-%d %H:%M:%S")
+                winrate_live.register(db, args.register_p02, args.order_no, snap, stamp, args.apply)
+                db.commit()
+                print("登记完成，未下单" if args.apply else "登记预览，未写库")
+        except (ValueError, OSError, sqlite3.Error, TypeError, KeyError) as error:
+            parser.error(str(error))
+        return 0
+    if args.order_no is not None:
+        parser.error("--order-no 只配合 --register-p02 使用")
     if args.statement:
         uri = Path(args.db).resolve().as_uri() + ("?mode=rw" if args.apply else "?mode=ro")
         try:

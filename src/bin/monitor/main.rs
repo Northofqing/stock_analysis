@@ -580,9 +580,9 @@ fn audit_full_market_rankings_unavailable(owner: &str) {
 
 mod auction_input_alerts;
 mod auction_selection;
-mod winrate;
 mod intraday_market;
 mod retained_market_observation;
+mod winrate;
 
 mod durable_delivery_runtime;
 mod g5b_v2;

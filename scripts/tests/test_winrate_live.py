@@ -159,3 +159,86 @@ class ForwardAccount(unittest.TestCase):
         self.assertEqual(r["avg_win_yuan"], "10.00")
         self.assertEqual(r["avg_loss_yuan"], "-20.00")
         self.assertEqual(r["entry_days"], 1)
+
+    def test_verified_old_lot_closes_then_same_symbol_reopens_and_counts_once(self):
+        for i, day, action, qty, amount in [
+            (2, "21", "buy", 100, 900), (3, "22", "sell", 200, 2500),
+            (4, "23", "buy", 100, 1200), (5, "24", "sell", 100, 1100),
+            (6, "25", "buy", 100, 1000),
+        ]:
+            self.fill(i, "2026-12-"+day, action, qty, amount, "000001")
+        self.close_snapshot()
+        r = winrate_live.report(self.db, self.settlement())
+        self.assertEqual(r["blockers"], [])
+        self.assertEqual((r["opened"], r["closed"], r["carry_fills"]), (2,1,2))
+        self.assertEqual((r["wins"], r["net_yuan"]), (0,"-110.00"))
+        self.assertEqual(r["closed_drawdown_yuan"], "110.00")
+        self.assertEqual(r["open_cash_outflow_yuan"], "1005.00")
+        self.assertEqual(r["unlinked_entries"], 2)
+        self.assertIsNone(r["without_best_entry_day_yuan"])
+
+    def test_drop_best_open_day_and_realization_order_drawdown(self):
+        self.fill(2,"2026-12-21","buy",100,1000)
+        self.fill(3,"2026-12-22","buy",100,1000,"600003")
+        self.fill(4,"2026-12-23","sell",100,1060,"600003")
+        self.fill(5,"2026-12-24","sell",100,960)
+        self.fill(6,"2026-12-25","buy",100,1000)
+        self.fill(7,"2026-12-28","sell",100,990)
+        self.close_snapshot()
+        r = winrate_live.report(self.db, self.settlement())
+        self.assertEqual(r["closed_drawdown_yuan"], "70.00")
+        self.assertEqual(r["without_best_entry_day_yuan"], "-70.00")
+        self.assertEqual(r["net_yuan"], "-20.00")
+
+    def test_explicit_prior_registration_requires_frozen_batch_and_exact_order(self):
+        self.db.executescript("""
+            CREATE TABLE pushed_stocks(id,push_time,push_kind,code,push_price,metric_json);
+            INSERT INTO pushed_stocks VALUES(8,'2026-12-21 09:26:01','P-02','600002',10,
+              '{"auction_round_id":"R1","vol_ratio":7,"price_chg_pct":1}');
+        """)
+        snapshot = dict(date="2026-12-21", version=2, round_id="R1", rows=[
+            dict(code="600002", rank=1, price=10, ratio=7, gap_pct=1, reason="qualified")])
+        stamp = "2026-12-21 09:40:00"
+        with self.assertRaises(ValueError):
+            winrate_live.register(self.db, 8, "order1", dict(snapshot,round_id="R2"),stamp,True)
+        winrate_live.register(self.db, 8, "order1", snapshot, stamp, False)
+        self.assertFalse(self.db.execute("SELECT 1 FROM sqlite_master WHERE name='winrate_intent'").fetchone())
+        winrate_live.register(self.db,8,"order1",snapshot,stamp,True)
+        self.fill(2,"2026-12-21","buy",100,1010)
+        self.fill(3,"2026-12-22","sell",100,999)
+        self.close_snapshot()
+        self.assertEqual(winrate_live.report(self.db)["linked_entries"],0)
+        self.db.execute("UPDATE trades SET reason='券商成交；委托编号 order1；成交编号 E1' WHERE id=2")
+        r = winrate_live.report(self.db,self.settlement())
+        self.assertEqual(r["entry_review"][0]["entry_gap_pct"],1.0)
+        self.assertEqual(r["wins"],0)
+        self.db.execute("UPDATE winrate_intent SET registered_at='2026-12-21 10:00:00'")
+        self.assertEqual(winrate_live.report(self.db)["linked_entries"],0)
+
+    def test_shadow_and_live_are_separate_unfilled_is_not_a_loss(self):
+        self.db.execute("CREATE TABLE stock_daily(date,code,close,is_suspended,volume)")
+        self.db.execute("INSERT INTO stock_daily VALUES('2026-12-22','600002',11,0,100)")
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            def arm(name):
+                return dict(arm=name, cash=100000, open={}, closed=[],
+                            equity=100000, max_drawdown_pct=0)
+            state = dict(version="p02-forward-1",day="2026-12-22",round_id=None,
+                         decisions={},books=[arm(k) for k in ('A','B','C','A+5','B+5','C+5')],
+                         attempts=[],session_count=2)
+            state["books"][0].update(closed=[dict(net=10.,stress=5.958,lot=dict(
+                entry="2026-12-21T02:00:00Z",shares=100,price=10.,fee=5.),fee=6.,price=10.21)],
+                cash=100010,equity=100010)
+            (root/"2026-12-21-session.json").write_text(json.dumps(dict(
+                version=state["version"], day="2026-12-21", decisions=dict(
+                    {"600002":dict(price=10.,arms=dict(B=dict(status="rejected",reason="weak")))}))))
+            result = winrate_live.daily(self.db, root, state, ["2026-12-21"])
+            self.assertEqual(result["simulation"]["A"]["net_win_pct"],100.)
+            self.assertEqual(result["simulation"]["A"]["stress_win_pct"],100.)
+            self.assertIsNone(result["simulation"]["B"]["net_win_pct"])
+            self.assertIsNone(result["live"]["net_win_pct"])
+            self.assertEqual(result["filtered_marks"]["D+1"][0]["gross_pct"],10.)
+            self.assertEqual(result["status"],"missing_round")
+            state["books"][0]["cash"] = 1
+            with self.assertRaises(ValueError):
+                winrate_live.daily(self.db, root, state, [])

@@ -119,6 +119,13 @@ class VerifyScopeTest(unittest.TestCase):
             self.touch(f"scripts/{name}.py")
         self.assertEqual(run_plan(self.tmp)[0].count(command), 1)
 
+    def test_input_chain_checks_include_auction_and_transfers(self):
+        self.touch("src/bin/monitor/winrate.rs")
+        self.touch("scripts/sync_tdx_lday.sh")
+        plan, _ = run_plan(self.tmp)
+        self.assertIn("bash -n scripts/sync_tdx_lday.sh",plan)
+        self.assertEqual(sum("test_auction_selection_review" in cmd for cmd in plan),1)
+
     def test_indicator_audit_for_script_and_rust_renderers(self):
         command = "python3 -B -m unittest scripts.tests.test_audit_push_tech_caliber"
         self.touch("scripts/audit_push_tech_caliber.py")

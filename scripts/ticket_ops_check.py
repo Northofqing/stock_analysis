@@ -113,6 +113,9 @@ def due_at(slot: str, name: str, minute_of_day: int) -> bool:
         "PreopenNewsHot": 9 * 60 + 10,
         "auction_raw": 9 * 60 + 35,
         "auction_selection": 9 * 60 + 35,
+        "shadow_review": 15 * 60 + 15,
+        "board_coverage": 21 * 60 + 50,
+        "shadow_final": 22 * 60,
         "HoldingPlan": 10 * 60,
         "watch_pool": 15 * 60 + 52,
         "TomorrowWatch": 16 * 60 + 10,
@@ -490,7 +493,7 @@ def main() -> int:
             key: live[key] for key in (
                 "start", "latest_snapshot", "status", "opened", "closed", "open", "entry_days",
                 "pending_receipts", "wins", "net_win_pct", "stress_win_pct", "wins_needed",
-                "remaining_nonwins", "required_win_pct",
+                "remaining_nonwins", "required_win_pct", "linked_entries", "unlinked_entries",
             ) if key in live
         }
     finally:
@@ -640,6 +643,29 @@ def main() -> int:
             f"stock_daily[{check_text}] {report['stock_daily_today']['rows']} 行（要求 ≥800）",
         )
     )
+    for key, label, relative in [
+        ("shadow_review", "选股对照初报", f"winrate/p02-forward-1/{check_text}-review.json"),
+        ("board_coverage", "收盘板块成分", f"board_coverage/{check_text}.json"),
+        ("shadow_final", "选股对照终报", f"winrate/p02-forward-1/{check_text}-final.json"),
+    ]:
+        ok, detail = False, "缺失"
+        path = data_dir / relative
+        if path.is_file():
+            try:
+                obj = json.loads(path.read_bytes())
+                if key == "board_coverage":
+                    confirmed, total = len(obj["confirmed"]), obj["total"]
+                    ok = (obj["date"] == check_text and total >= 10 and obj["snapshot_rows"] > 0
+                          and total >= confirmed and confirmed*100 >= total*85)
+                    detail = f"确认 {confirmed}/{total}"
+                else:
+                    ok = (obj["version"] == "p02-forward-1" and obj["day"] == check_text
+                          and obj["status"] == "tracked" and set(obj["simulation"]) ==
+                          {"A", "B", "C", "A+5", "B+5", "C+5"})
+                    detail = "完整" if ok else "缺失同轮证据、报价或分组"
+            except (ValueError, TypeError, KeyError, OSError):
+                detail = "归档无效"
+        items.append(item(key, label, ok, detail))
     report["expectations"]["items"] = items
 
     critical = [f"{entry['key']}:{entry['detail']}" for entry in items if entry["status"] == "missing"]

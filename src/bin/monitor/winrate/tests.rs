@@ -119,3 +119,59 @@ fn c_requires_positive_flow_and_room_after_leader_and_market() {
         .iter()
         .any(|r| r == "insufficient_exit_room"));
 }
+
+#[test]
+fn close_runs_embedded_read_only_report_without_inventing_trades() {
+    use diesel::Connection;
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("fixture.db");
+    let conn = diesel::SqliteConnection::establish(db.to_str().unwrap()).unwrap();
+    drop(conn);
+    let dir = root.path().join("winrate").join(VERSION);
+    let s = Experiment::new(day("2026-12-11"));
+    report(&dir, &db, &s, 905).unwrap();
+    report(&dir, &db, &s, 1310).unwrap();
+    for slot in ["review", "final"] {
+        let v: Value = serde_json::from_slice(
+            &std::fs::read(dir.join(format!("2026-12-11-{slot}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["status"], "missing_round");
+        assert_eq!(v["live"]["status"], "待对账");
+        assert!(v["simulation"]["A"]["net_win_pct"].is_null());
+        assert_eq!(v["simulation"].as_object().unwrap().len(), 6);
+    }
+}
+
+#[test]
+fn snapshot_rejects_missing_symbols_and_trend_without_sixty_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("obs.json");
+    let d = day("2026-12-11");
+    let prev = day("2026-12-10");
+    let at: DateTime<Utc> = "2026-12-11T01:26:00Z".parse().unwrap();
+    let mut s = json!({"date":d,"version":2,"round_id":format!("{d}-{}",at.timestamp_micros()),
+        "requested":["600519"],"verified_empty":false,"received_at":at,"frozen_at":at,
+        "parts":[{"batch_id":"a","requested":["600519"],"verified_empty":false,"received_at":at}],
+        "rows":[{"code":"600519","reason":"qualified","rank":1,"ratio":5.0,"gap_pct":1.0,
+            "batch_id":"a","price":10.}]});
+    save(&path, &s).unwrap();
+    assert!(inputs::Snapshot::read(&path, d, prev).is_ok());
+    s["rows"][0]["ma60"] = json!(10.);
+    s["rows"][0]["ma20"] = json!(10.);
+    s["rows"][0]["history"] = json!((0..59)
+        .map(|i| (prev - chrono::Duration::days(i), 10., "updated"))
+        .collect::<Vec<_>>());
+    save(&path, &s).unwrap();
+    assert!(inputs::Snapshot::read(&path, d, prev).is_err());
+    s["rows"][0]["history"].as_array_mut().unwrap().push(json!([
+        prev - chrono::Duration::days(59),
+        10.,
+        "updated"
+    ]));
+    save(&path, &s).unwrap();
+    assert!(inputs::Snapshot::read(&path, d, prev).is_ok());
+    s["rows"] = json!([]);
+    save(&path, &s).unwrap();
+    assert!(inputs::Snapshot::read(&path, d, prev).is_err());
+}

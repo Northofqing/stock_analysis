@@ -58,8 +58,15 @@ cargo_manifest=0
 ticket_pilot=0
 push_caliber=0
 broker_winrate=0
+selection_inputs=0
 
 while IFS= read -r path; do
+    case "$path" in
+        scripts/auction_selection_review.py|scripts/tdx_put_server.py|scripts/sync_tdx_lday.sh|\
+        scripts/tests/test_auction_selection_review.py|scripts/tests/test_tdx_early_sync.py|\
+        scripts/ticket_ops_check_cron.sh|src/bin/monitor/auction_selection.rs|\
+        src/bin/monitor/winrate.rs|src/bin/monitor/winrate/*.rs) selection_inputs=1 ;;
+    esac
     case "$path" in
         scripts/winrate_live.py|scripts/broker_ledger_reconcile.py|scripts/ticket_ops_check.py|\
         scripts/import_broker_fills.py|scripts/import_broker_snapshot.py|\
@@ -131,6 +138,11 @@ fi
 
 if [ "$broker_winrate" -eq 1 ]; then
     plan+=("python3 -B -m unittest scripts.tests.test_winrate_live scripts.tests.test_broker_winrate")
+fi
+
+if [ "$selection_inputs" -eq 1 ]; then
+    plan+=("bash -n scripts/sync_tdx_lday.sh" "bash -n scripts/ticket_ops_check_cron.sh")
+    plan+=("python3 -B -m unittest scripts.tests.test_tdx_early_sync scripts.tests.test_auction_selection_review scripts.tests.test_auction_trade_review")
 fi
 
 if [ "$code" -eq 1 ]; then

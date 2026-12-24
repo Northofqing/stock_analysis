@@ -104,3 +104,48 @@ class TransferTests(unittest.TestCase):
                         upload.receive(target, io.BytesIO(bad), len(raw))
                 self.assertEqual(target.read_bytes(), valid)
                 self.assertEqual(list(Path(root).iterdir()), [target])
+
+    def test_retry_each_market_once_without_importing_an_incomplete_pair(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            script = scripts / "sync_tdx_lday.sh"
+            shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
+            # Isolate this test from the VM and network. The previous test covers the PUT body.
+            (scripts / "tdx_put_server.py").write_text("import time; time.sleep(30)")
+            db = root / "unused.db"
+            db.touch()
+            for file, body in [
+                ("ifconfig", "echo inet 10.211.55.1"),
+                ("lsof", "exit 1"),
+                ("sqlite3", "echo 900"),
+                ("target/release/tdx_day_import", "echo ok >> imported"),
+                ("prlctl", """#!/usr/bin/env python3
+import os, sys, zipfile, struct
+from pathlib import Path
+cmd=sys.argv[-1]
+assert ' && curl -fsS ' in cmd
+market='sh' if '/tdx_sh.zip' in cmd else 'sz'
+count=Path(market)
+count.write_text((count.read_text() if count.exists() else '')+'x')
+if market=='sh' and (count.read_text()=='x' or os.environ['ALWAYS_FAIL']=='1'):
+    sys.exit(22)
+with zipfile.ZipFile(Path.home()/'tdx_lday/incoming'/f'tdx_{market}.zip','w') as z:
+    z.writestr(f'lday/{market}600519.day',struct.pack('<I',20261222)+bytes(28))
+"""),
+            ]:
+                cmd = root / file
+                cmd.parent.mkdir(parents=True, exist_ok=True)
+                cmd.write_text((body if body.startswith("#!") else "#!/bin/sh\n"+body)+"\n")
+                cmd.chmod(0o700)
+            for fail in (True, False):
+                proc = subprocess.run(["bash", str(script)], env=dict(
+                    os.environ, HOME=tmp, PATH=f"{tmp}:/usr/bin:/bin", STOCK_DB=str(db),
+                    SYNC_TARGET_DATE="2026-12-22", ALWAYS_FAIL=str(int(fail))),
+                    text=True, capture_output=True, timeout=25)
+                self.assertEqual(proc.returncode, 21 if fail else 0, proc.stdout+proc.stderr)
+                self.assertEqual((root/"sh").read_text(),"xx")
+                (root/"sh").unlink()
+                self.assertEqual((root/"imported").exists(),not fail)
+                self.assertEqual((root/"sz").exists(),not fail)

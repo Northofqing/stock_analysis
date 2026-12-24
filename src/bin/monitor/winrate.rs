@@ -263,6 +263,9 @@ fn enter(
     risk: &Result<PaperRiskContext>,
     now: DateTime<Utc>,
 ) {
+    if s.decisions.contains_key(&row.code) {
+        return;
+    }
     let price = quote.price;
     let score = VolumeSurgeStrategy
         .score(&StrategyInput {
@@ -326,7 +329,7 @@ fn enter(
         };
         results.insert(book.arm.clone(), result);
     }
-    s.decisions.insert(row.code.clone(),json!({"price":price,"observed_at":quote.observed_at,
+    s.decisions.insert(row.code.clone(),json!({"price":price,"observed_at":quote.observed_at,"batch_id":row.batch_id,
         "decided_at":now,"rank":row.rank,"ratio":row.ratio,"score":score,"trend":trend,
         "ma20":row.ma20,"ma60":row.ma60,"quality":context,"risk":format!("{risk:?}"),"arms":results}));
 }
@@ -353,6 +356,7 @@ fn exit(
                 s.attempts.push(json!({"at":now,"code":code,"arm":b.arm,"timed":timed,"reason":"缺当时报价或日线，继续持有"}));
                 continue;
             };
+            let quote_minute = q.observed_at.hour() * 60 + q.observed_at.minute() + 480;
             let paid = lot.price * f64::from(lot.shares) + lot.fee;
             let sold = q.price * f64::from(lot.shares);
             let pct = ((sold - commission(sold) - sold * 0.001) / paid - 1.) * 100.;
@@ -364,7 +368,9 @@ fn exit(
                 pct,
                 daily,
             )
-            .or_else(|| timed.then(|| "T+5 14:50".to_owned()));
+            .or_else(|| {
+                (timed && (quote_minute >= 890 || minute != 890)).then(|| "T+5 14:50".to_owned())
+            });
             if let Some(why) = reason {
                 let decision = check(b, &code, q, lot.shares, Direction::Sell, risk);
                 s.attempts.push(
@@ -406,6 +412,59 @@ fn fresh(observed: DateTime<Utc>, now: DateTime<Utc>) -> bool {
         && observed.date_naive() == now.date_naive()
         && session(observed.hour() * 60 + observed.minute() + 480)
 }
+fn report(root: &Path, db: &Path, state: &Experiment, minute: u32) -> Result<()> {
+    let day = state.day;
+    let close = root.join(format!("{day}-close.json"));
+    if !close.exists() {
+        save(&root.join("state.json"), state)?;
+        save(&close, state)?;
+    }
+    let slot = if minute >= 1310 { "final" } else { "review" };
+    let path = root.join(format!("{day}-{slot}.json"));
+    if path.exists() {
+        return Ok(());
+    }
+    let prev = calendar::verified_prev_a_share_trading_day(day)?;
+    let mut fifth = prev;
+    for _ in 1..5 {
+        fifth = calendar::verified_prev_a_share_trading_day(fifth)?;
+    }
+    // 固定脚本随二进制构建。只读打开账户，子进程只能经 stdout 返回日报。
+    let output = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../../../scripts/winrate_live.py"),
+            "--db",
+        ])
+        .arg(db)
+        .arg("--daily")
+        .arg(&close)
+        .args(["--sessions", &prev.to_string(), &fifth.to_string()])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "只读日报失败 {} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        ));
+    }
+    let result: Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    save(&path, &result)?;
+    log::info!(
+        "[胜率对照] 日报 {} status={} live={}",
+        path.display(),
+        result["status"],
+        result["live"]["status"]
+    );
+    Ok(())
+}
+
 fn tick() -> Result<()> {
     let start = Local::now();
     let day = start.date_naive();
@@ -419,13 +478,9 @@ fn tick() -> Result<()> {
     let root = Path::new("data/winrate").join(VERSION);
     let mut state = Experiment::load(&root, day)?;
     if minute >= 905 {
-        let path = root.join(format!("{day}-close.json"));
-        if !path.exists() {
-            save(&root.join("state.json"), &state)?;
-            save(&path, &state)?;
-        }
-        return Ok(());
+        return report(&root, Path::new("data/stock_analysis.db"), &state, minute);
     }
+    let previous_round = state.round_id.clone();
     if state
         .last_tick
         .is_some_and(|last| start.timestamp() / 60 <= last.timestamp() / 60)
@@ -473,7 +528,7 @@ fn tick() -> Result<()> {
     let prior = state.last_tick;
     state.last_tick = Some(start.with_timezone(&Utc));
     if codes.is_empty() {
-        if prior.is_none() || !rows.is_empty() {
+        if prior.is_none() || previous_round != state.round_id {
             save(&root.join("state.json"), &state)?;
         }
         return Ok(());
@@ -537,9 +592,22 @@ fn tick() -> Result<()> {
     let now = Utc::now();
     let local = now.with_timezone(&Local);
     if local.date_naive() != day || local.hour() * 60 + local.minute() != minute {
+        state
+            .attempts
+            .push(json!({"at":start,"finished":now,"error":"crossed_minute"}));
+        save(&root.join("state.json"), &state)?;
         return Err("取数跨分钟，丢弃过期决策".into());
     }
     quotes.retain(|_, q| fresh(q.observed_at, now));
+    let missed: Vec<_> = codes
+        .iter()
+        .filter(|code| !quotes.contains_key(*code))
+        .collect();
+    if !missed.is_empty() {
+        state
+            .attempts
+            .push(json!({"at":now,"missing_or_stale":missed}));
+    }
     exit(&mut state, &quotes, &bars, &risk, now, minute)?;
     for row in rows {
         let Some(q) = quotes.get(&row.code) else {

@@ -331,3 +331,68 @@ pub(super) fn previous_bars(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn six_independent_books_at_rank_three_and_no_rechasing() {
+        use stock_analysis::{monitor::data_mode::DataMode, risk::action_gate::AccountMode};
+        let risk = Ok(PaperRiskContext::new(AccountMode::Normal, DataMode::Full));
+        let at: DateTime<Utc> = "2026-12-11T01:35:00Z".parse().unwrap();
+        let q = ExecutionQuote {
+            price: 10.,
+            limit_down_price: 9.,
+            limit_up_price: 11.,
+            observed_at: at,
+        };
+        let mut row: Row =
+            serde_json::from_value(json!({"code":"TEST_CODE_600001","name":"fixture",
+            "rank":3,"reason":"qualified","batch_id":"native","price":10.,"ratio":6.,
+            "gap_pct":1.,"ma20":9.8,"ma60":10.1}))
+            .unwrap();
+        let context = |inflow: f64| {
+            let mut facts = Quality {
+                eligible: true,
+                suggested: 0.1,
+                cap: 0.095,
+                phase: Some("repair".into()),
+                board: Some(Board {
+                    name: "fixture".into(),
+                    strength: 2.,
+                    change_pct: 3.,
+                    position: 2,
+                    total: 10,
+                }),
+                entry: Some((9.8, 10.1)),
+                stop: Some(9.),
+                target: Some(12.),
+                ..Quality::default()
+            };
+            facts.evaluate(q.price, Some((inflow, at, "flow".into())));
+            facts
+        };
+        let mut s = Experiment::new(at.date_naive());
+        enter(&mut s, &row, &q, context(1.), &risk, at);
+        assert_eq!(
+            s.books.iter().map(|b| b.open.len()).collect::<Vec<_>>(),
+            [1, 0, 0, 1, 0, 0]
+        );
+        row.ma20 = Some(10.1);
+        enter(&mut s, &row, &q, context(1.), &risk, at);
+        assert!(s.books[1].open.is_empty());
+        row.code = "TEST_CODE_600002".into();
+        enter(&mut s, &row, &q, context(-1.), &risk, at);
+        assert_eq!(
+            s.books.iter().map(|b| b.open.len()).collect::<Vec<_>>(),
+            [2, 1, 0, 2, 1, 0]
+        );
+        row.code = "TEST_CODE_600003".into();
+        enter(&mut s, &row, &q, context(1.), &risk, at);
+        assert_eq!(
+            s.books.iter().map(|b| b.open.len()).collect::<Vec<_>>(),
+            [3, 2, 1, 3, 2, 1]
+        );
+        assert!(s.books[0].cash < s.books[1].cash && s.books[1].cash < s.books[2].cash);
+    }
+}
