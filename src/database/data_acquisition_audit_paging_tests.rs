@@ -155,3 +155,52 @@ fn paging_orders_by_key_not_fixture_insertion_order() {
         tail
     );
 }
+
+#[test]
+fn startup_publishes_only_the_snapshot_it_validated_during_wal_append() {
+    use diesel::connection::InstrumentationEvent;
+    for incremental in [false, true] {
+        let (_root, path, tail) = fixture(&[1, 2, 3]);
+        let mut writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        let mut reader = open(&path);
+        if incremental {
+            let first = load_chain_page(&mut reader, None, 1).unwrap();
+            write_audit_validation_checkpoint(&mut reader, 1, &first[0].record_hash, 1).unwrap();
+        }
+        // 在主表计数后、链表计数前，让真实的第二个连接提交一行。
+        let mut appended = false;
+        reader.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+            if let InstrumentationEvent::StartQuery { query, .. } = event {
+                if !appended
+                    && query
+                        .to_string()
+                        .contains("COUNT(*) AS count FROM data_acquisition_audit_chain")
+                {
+                    let tx = writer.transaction().unwrap();
+                    append_acquisition_in_transaction(
+                        &tx,
+                        &record("available", Some("TEST_CODE_during_startup")),
+                    )
+                    .unwrap();
+                    tx.commit().unwrap();
+                    appended = true;
+                }
+            }
+        });
+        let validated = validate_data_acquisition_audit_chain_for_startup(&mut reader).unwrap();
+        let published = load_audit_validation_checkpoint(&mut reader)
+            .unwrap()
+            .unwrap();
+        assert_eq!(validated, tail, "incremental={incremental}");
+        assert_eq!((published.audit_id, published.audit_count), (3, 3));
+        assert_eq!(published.record_hash, validated);
+        let next = validate_data_acquisition_audit_chain_for_startup(&mut reader).unwrap();
+        assert_ne!(next, tail);
+        let updated = load_audit_validation_checkpoint(&mut reader)
+            .unwrap()
+            .unwrap();
+        assert_eq!((updated.audit_id, updated.audit_count), (4, 4));
+        assert_eq!(updated.record_hash, next);
+    }
+}

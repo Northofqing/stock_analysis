@@ -75,6 +75,20 @@ fn check_perf_24h() -> bool {
     stock_analysis::performance::snapshot::has_current_snapshot(target).unwrap_or(false)
 }
 
+/// 仅补当天已收盘的交易日。跨日不拿当前账本倒填昨天。
+pub(super) fn due_performance_date(
+    now: chrono::DateTime<chrono::Utc>,
+    last_success: Option<chrono::NaiveDate>,
+) -> Result<Option<chrono::NaiveDate>, String> {
+    let today = now
+        .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+        .date_naive();
+    if last_success == Some(today) {
+        return Ok(None);
+    }
+    Ok((required_snapshot_date(now)? == today).then_some(today))
+}
+
 fn required_snapshot_date(now: chrono::DateTime<chrono::Utc>) -> Result<chrono::NaiveDate, String> {
     let now = now.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap());
     let today = now.date_naive();
@@ -148,5 +162,18 @@ mod tests {
                 .with_timezone(&chrono::Utc);
             assert_eq!(required_snapshot_date(at).unwrap().to_string(), expected);
         }
+    }
+
+    #[test]
+    fn performance_recovers_late_ticks_only_on_the_current_verified_session() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let due = |utc: &str, last| due_performance_date(utc.parse().unwrap(), last);
+        assert_eq!(due("2026-12-23T07:04:59Z", None).unwrap(), None);
+        assert_eq!(due("2026-12-23T07:05:00Z", None).unwrap(), Some(date));
+        assert_eq!(due("2026-12-23T10:10:00Z", None).unwrap(), Some(date));
+        assert_eq!(due("2026-12-23T10:11:00Z", Some(date)).unwrap(), None);
+        assert_eq!(due("2026-12-23T16:00:00Z", None).unwrap(), None);
+        assert_eq!(due("2026-12-20T07:05:00Z", None).unwrap(), None);
+        assert!(due("2099-12-23T10:00:00Z", None).is_err());
     }
 }

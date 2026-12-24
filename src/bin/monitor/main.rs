@@ -10802,6 +10802,7 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
         use stock_analysis::decision::intraday_monitor::{evening_review, IntradayMonitor};
         let monitor = IntradayMonitor;
         let mut last_paper_refresh = None;
+        let mut last_performance_date = None;
         loop {
             // Existing Unit recovery/finalization is independent of market,
             // provider and Quiet/Halted source scheduling. Fresh acquisition
@@ -11244,8 +11245,6 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                     ),
                 }
             }
-            // Fix 4 (review): PerformanceEngine 15:05 cron 接入 (写 paper_performance_snapshot)
-            // 用 OnceLock<NaiveDate> 防当日重复, 失败可重试
             // v17.4 §5.2 (BR-083): 13:00 午盘虚拟仓快照 (AC38) — 当日一次, 13:00-13:05 首个 tick 触发
             if now.hour() == 13 && now.minute() < 5 {
                 static NOON_SNAP_LAST: std::sync::Mutex<Option<chrono::NaiveDate>> =
@@ -11269,18 +11268,11 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                     }
                 }
             }
-            if now.hour() == 15 && now.minute() == 5 {
-                use stock_analysis::performance::PerformanceEngine;
-                static PERF_LAST_RUN: std::sync::Mutex<Option<chrono::NaiveDate>> =
-                    std::sync::Mutex::new(None);
-                let today = now.date_naive();
-                let already_run = PERF_LAST_RUN
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .map(|d| d == today)
-                    .unwrap_or(false);
-                if !already_run {
-                    if let Ok(snap) = PerformanceEngine::daily_settlement() {
+            // 15:05 后首个可用 tick 结算，失败保留重试资格，重启由账本幂等去重。
+            match health::due_performance_date(chrono::Utc::now(), last_performance_date) {
+                Ok(Some(date)) => match stock_analysis::performance::compute_snapshot(date) {
+                    Ok(snap) => {
+                        last_performance_date = Some(date);
                         let win_rate = snap
                             .win_rate
                             .map(|value| format!("{value:.2}"))
@@ -11290,18 +11282,16 @@ async fn monitor_loop(paper_scans: &PaperScanSession) {
                             .map(|value| format!("{value:.2}"))
                             .unwrap_or_else(|| "暂无".to_string());
                         log::info!(
-                            "[v16.4] PerformanceEngine 15:05 跑完: total_pnl={} win_rate={} sharpe={}",
+                            "[v16.4] PerformanceEngine {date} 结算完成 total_pnl={} win_rate={} sharpe={}",
                             snap.total_pnl,
                             win_rate,
                             sharpe
                         );
-                        *PERF_LAST_RUN.lock().unwrap_or_else(|e| e.into_inner()) = Some(today);
-                    } else {
-                        log::warn!(
-                            "[v16.4] PerformanceEngine.daily_settlement 失败 (允许 30s 后重试)"
-                        );
                     }
-                }
+                    Err(error) => log::warn!("[v16.4] {date} 绩效结算失败，下个周期重试 {error}"),
+                },
+                Ok(None) => {}
+                Err(error) => log::warn!("[v16.4] 无法确认绩效交易日 {error}"),
             }
             // 2026-12-11: 周五收盘虚拟盘周报。必须等 15:35 的 paper close 结算出
             // 当日收盘权益后再读；15:40 后全天可重试，成功才写归档 marker。

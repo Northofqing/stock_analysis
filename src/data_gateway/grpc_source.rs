@@ -3665,25 +3665,28 @@ impl GrpcSource {
                 {
                     return Err(invalid());
                 }
-                if !quote {
-                    let instrument = &value["instrument"];
-                    let code = instrument["code"].as_str().ok_or_else(invalid)?;
-                    if provider != ProviderId::Tencent
-                        || record.schema != "magic.market.order_book"
-                        || record.schema_version != 1
-                        || record.content_type != "application/json; charset=utf-8"
-                        || value["status"] != "Available"
-                        || value["observed_at"] != result.observed_at
-                        || code.len() != 6
-                        || !code.bytes().all(|c| c.is_ascii_digit())
-                        || serde_json::from_value::<crate::market_domain::InstrumentId>(
-                            instrument.clone(),
-                        )
-                        .map_err(|_| invalid())?
-                            != convert::instrument_for(code, CAPABILITY)?
-                    {
-                        return Err(invalid());
-                    }
+                let instrument = &value["instrument"];
+                let code = instrument["code"].as_str().ok_or_else(invalid)?;
+                let expected_schema = if quote {
+                    "magic.market.quote"
+                } else {
+                    "magic.market.order_book"
+                };
+                if provider != ProviderId::Tencent
+                    || record.schema != expected_schema
+                    || record.schema_version != 1
+                    || record.content_type != "application/json; charset=utf-8"
+                    || value["status"] != "Available"
+                    || value["observed_at"] != result.observed_at
+                    || code.len() != 6
+                    || !code.bytes().all(|c| c.is_ascii_digit())
+                    || serde_json::from_value::<crate::market_domain::InstrumentId>(
+                        instrument.clone(),
+                    )
+                    .map_err(|_| invalid())?
+                        != convert::instrument_for(code, CAPABILITY)?
+                {
+                    return Err(invalid());
                 }
             }
             let code = value
@@ -3711,6 +3714,7 @@ impl GrpcSource {
                 }
                 let change_percent = value
                     .get("change_pct")
+                    .filter(|_| fallback_now.is_none())
                     .cloned()
                     .or_else(|| {
                         value
@@ -3896,11 +3900,17 @@ impl GrpcSource {
         &self,
         codes: &[String],
     ) -> RealtimeQuoteIsolation {
+        self.isolate_quotes(codes, crate::calendar::can_trade_now())
+            .await
+    }
+
+    async fn isolate_quotes(&self, codes: &[String], trading: bool) -> RealtimeQuoteIsolation {
         const MAX_REQUESTS: usize = 64;
         const PAGE_SIZE: usize = 50;
         let mut result = RealtimeQuoteIsolation::default();
-        let mut queue: std::collections::VecDeque<_> = codes.chunks(PAGE_SIZE).collect();
-        while let Some(chunk) = queue.pop_front() {
+        let mut queue: std::collections::VecDeque<_> =
+            codes.chunks(PAGE_SIZE).map(|page| (page, true)).collect();
+        while let Some((chunk, original)) = queue.pop_front() {
             if result.requests >= MAX_REQUESTS {
                 result.isolated.extend_from_slice(chunk);
                 continue;
@@ -3912,12 +3922,35 @@ impl GrpcSource {
                 Err(error) => {
                     result.failed_requests += 1;
                     result.last_failure = Some(error.reason_code());
+                    // 只为原始页尝试一次完整替代，保留尚未访问的本地页预算。
+                    // 二分出的子页不再访问 Windows，两端报价从不拼成一个批次。
+                    if original
+                        && result.requests + queue.len() < MAX_REQUESTS
+                        && trading
+                        && !self.quote_book_external
+                        && self.external_bundle.is_some()
+                        && error.retryable()
+                        && error.reason_code() == "no_verified_batch"
+                    {
+                        result.requests += 1;
+                        match self.external_quote_page(chunk).await {
+                            Ok(GatewayBatch::Available { records, .. }) => {
+                                result.quotes.extend(records);
+                                continue;
+                            }
+                            Ok(GatewayBatch::VerifiedEmpty(_)) => {}
+                            Err(fallback) => {
+                                result.failed_requests += 1;
+                                result.last_failure = Some(fallback.reason_code());
+                            }
+                        }
+                    }
                     if chunk.len() == 1 {
                         result.isolated.extend_from_slice(chunk);
                     } else {
                         let (left, right) = chunk.split_at(chunk.len() / 2);
-                        queue.push_back(left);
-                        queue.push_back(right);
+                        queue.push_back((left, false));
+                        queue.push_back((right, false));
                     }
                 }
             }
@@ -3953,16 +3986,23 @@ impl GrpcSource {
                     "[行情] 本地整批不可用，尝试 ExternalV1 count={} reason={error}",
                     codes.len()
                 );
-                let q = self
-                    .query_external_native_op(
-                        ExternalOperation::RealtimeQuotes,
-                        crate::grpc_contract::params::instruments_for(codes),
-                    )
-                    .await?;
-                Self::fresh_external_quote_batch(codes, &q, chrono::Utc::now())
+                self.external_quote_page(codes).await
             }
             Err(error) => Err(error),
         }
+    }
+
+    async fn external_quote_page(
+        &self,
+        codes: &[String],
+    ) -> Result<GatewayBatch<RealtimeMarketQuote>, GatewayError> {
+        let q = self
+            .query_external_native_op(
+                ExternalOperation::RealtimeQuotes,
+                crate::grpc_contract::params::instruments_for(codes),
+            )
+            .await?;
+        Self::fresh_external_quote_batch(codes, &q, chrono::Utc::now())
     }
 
     fn fresh_external_quote_batch(
@@ -4585,25 +4625,33 @@ impl GrpcSource {
                 serde_json::json!({ "codes": [code] }),
             )
             .await?;
-        convert::board_constituents(&q)
+        let batch = convert::board_constituents(&q)?;
+        if batch
+            .records()
+            .iter()
+            .any(|row| row.instrument_code != code)
+        {
+            return Err(GatewayError::invalid_evidence(
+                "BoardConstituents",
+                Some(batch.evidence().provider),
+                "板块归属返回了其他证券",
+            ));
+        }
+        Ok(batch)
     }
 
-    /// 板块成分归属: 批量。
-    ///
-    /// 底层 op 收 `codes` 数组，单只包装只是为了对齐调用方语义。
-    /// 反向建 `board_member` 时要跑全市场，逐只调用每只约 16 秒（TDX block 文件），
-    /// 1265 只要 5 小时；批量一次 50 只可压到分钟级。
+    /// BR-238 兼容入口。每只股票有独立的归属批次，不能共用一个批次身份。
     pub async fn board_constituents_many_async(
         &self,
         codes: &[String],
     ) -> Result<GatewayBatch<BoardMembershipRecord>, GatewayError> {
-        let q = self
-            .query_op(
-                Operation::BoardConstituents,
-                serde_json::json!({ "codes": codes }),
-            )
-            .await?;
-        convert::board_constituents(&q)
+        let [code] = codes else {
+            return Err(GatewayError::invalid_request(
+                "BoardConstituents",
+                "请逐只调用 board_constituents_async",
+            ));
+        };
+        self.board_constituents_async(code).await
     }
 
     /// 板块成分归属: 按板块代码查成分股（真方向）。
@@ -7096,6 +7144,132 @@ mod tests {
         let error = opening_route("RealtimeQuotes", "LocalBridgeV1", &future_source, true)
             .expect_err("source_at later than observed_at must fail closed");
         assert_eq!(error.reason_code(), "invalid_evidence");
+    }
+
+    #[test]
+    fn fallback_quote_requires_available_canonical_instrument_and_schema() {
+        let now = "2026-08-17T01:30:01Z".parse().unwrap();
+        let row = serde_json::json!({
+            "instrument":{"code":"600519","exchange":"Shanghai","asset_class":"Equity"},
+            "provider":"Tencent","batch_id":"TEST_CODE_OPENING_BATCH","status":"Available",
+            "observed_at":"2026-08-17T01:30:00.250Z","source_at":"2026-08-17T01:30:00Z",
+            "name":"TEST_CODE","price":10.0,"previous_close":10.0,
+            "change_percent":{"value":0.0,"unit":"Percent"}
+        });
+        let normalize = |schema, value| {
+            let mut q = br238_query(schema, 1, value);
+            q.selected_provider = "Tencent".into();
+            GrpcSource::normalize_external_quote_book_records(
+                &mut q,
+                ExternalOperation::RealtimeQuotes,
+                Some(now),
+            )
+        };
+        assert!(normalize("magic.market.quote", row.clone()).is_ok());
+        assert!(normalize("magic.market.order_book", row.clone()).is_err());
+        for (path, wrong) in [
+            ("/status", "Suspended"),
+            ("/instrument/exchange", "Shenzhen"),
+            ("/change_percent/unit", "Ratio"),
+            ("/source_at", "2026-08-17T01:29:53Z"),
+            ("/batch_id", "TEST_CODE_other"),
+        ] {
+            let mut bad = row.clone();
+            *bad.pointer_mut(path).unwrap() = wrong.into();
+            assert!(normalize("magic.market.quote", bad).is_err(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_quotes_recover_a_complete_failed_page_only_once() {
+        let _guard = test_grpc_env_guard();
+        std::env::set_var("GRPC_MARKET_CLIENT_BUNDLE", "TEST_CODE_bundle");
+        let bridge = bridge_for("RealtimeQuotes").unwrap();
+        let codes = ["600519".to_owned(), "000001".to_owned()];
+        let failure = || {
+            Err(GrpcError::Unavailable {
+                details: Box::default(),
+            })
+        };
+        let fresh = |codes: &[String]| {
+            let rows: Vec<_> = codes
+                .iter()
+                .map(|code| {
+                    serde_json::json!({
+                        "code":code, "name":"TEST_CODE", "price":10.0,
+                        "change_pct":0.0,"previous_close":10.0
+                    })
+                })
+                .collect();
+            let mut q = br238_query("market.realtime_quotes", 1, rows.into());
+            q.source_at = chrono::Utc::now().to_rfc3339();
+            q.observed_at = q.source_at.clone();
+            q.selected_provider = "Tencent".into();
+            q.batch_id = "TEST_CODE_recovered".into();
+            q.provenance =
+                crate::grpc_client::envelope::AcquisitionProvenance::ExternalMtlsAuthority(
+                    "grpc-mtls:test".into(),
+                );
+            Ok(q)
+        };
+        set_test_query_responses(vec![failure(), fresh(&codes)]);
+        let recovered = bridge.isolate_quotes(&codes, true).await;
+        assert_eq!((recovered.requests, recovered.failed_requests), (2, 1));
+        assert_eq!(recovered.quotes.len(), 2);
+        assert!(recovered
+            .quotes
+            .iter()
+            .all(|q| q.batch_id == "TEST_CODE_recovered"));
+        assert!(recovered.isolated.is_empty());
+
+        set_test_query_responses(vec![failure(), fresh(&codes[..1]), failure(), failure()]);
+        let partial = bridge.isolate_quotes(&codes, true).await;
+        assert_eq!((partial.requests, partial.failed_requests), (4, 4));
+        assert!(partial.quotes.is_empty());
+        assert_eq!(partial.isolated, codes);
+        set_test_query_responses(vec![failure()]);
+        assert_eq!(bridge.isolate_quotes(&codes[..1], false).await.requests, 1);
+        set_test_query_responses(vec![Err(GrpcError::PermissionDenied {
+            details: Box::default(),
+        })]);
+        assert_eq!(bridge.isolate_quotes(&codes[..1], true).await.requests, 1);
+
+        let codes: Vec<_> = (600000..600050).map(|i| i.to_string()).collect();
+        set_test_query_responses((0..64).map(|_| failure()).collect());
+        let exhausted = bridge.isolate_quotes(&codes, true).await;
+        assert_eq!((exhausted.requests, exhausted.failed_requests), (64, 64));
+        assert_eq!(exhausted.isolated.len(), codes.len());
+        assert!(exhausted.quotes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn board_membership_never_combines_independent_instruments() {
+        let _guard = test_grpc_env_guard();
+        let bridge = bridge_for("BoardConstituents").unwrap();
+        let codes = ["600519".to_owned(), "000001".to_owned()];
+        set_test_query_responses(vec![]);
+        assert!(bridge.board_constituents_many_async(&codes).await.is_err());
+        let reply = || {
+            br238_query(
+                "market.board_constituents",
+                1,
+                serde_json::json!([{
+                    "instrument_code":"000001","board_code":"TEST_CODE_1",
+                    "board_name":"TEST_CODE","kind":"Concept"
+                }]),
+            )
+        };
+        set_test_query_responses(vec![Ok(reply()), Ok(reply())]);
+        assert!(bridge.board_constituents_async(&codes[0]).await.is_err());
+        assert_eq!(
+            bridge
+                .board_constituents_async(&codes[1])
+                .await
+                .unwrap()
+                .records()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

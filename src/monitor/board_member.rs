@@ -2,9 +2,8 @@
 //!
 //! ## 为什么需要它
 //!
-//! 数据源只提供「票 → 板块」（`BoardConstituents` / `BoardMemberships` 都是这个方向），
-//! 没有「板块 → 成分股」。但 P5 板块轮动要做「识别到接力的板块 → 找出该板块的票」，
-//! 需要反方向查。所以把全市场每只票的正向归属拉一遍，反向建成一张表。
+//! 按股票查归属时，每只股票有独立批次。按榜单查成分时则使用板块编号。
+//! 两个方向的返回范围不同，反查表不能证明榜单成分完整。
 //!
 //! ## 数据来源
 //!
@@ -140,8 +139,7 @@ impl BuildReport {
 ///
 /// 幂等：同一 `(board_code, instrument_code)` 覆盖 `board_name` / `kind` / `updated_at`。
 ///
-/// 按 `chunk` 分批调用——底层 op 收 codes 数组，逐只调用每只约 16 秒
-/// （每次重读 TDX block 文件），全市场 1265 只逐只跑要 5 小时。
+/// `chunk` 仅为进度分组。BR-238 要求单票请求，最多并行两只。
 pub async fn build(
     db: &DatabaseManager,
     codes: &[String],
@@ -161,41 +159,44 @@ pub async fn build(
     let bridge = bridge_for("BoardConstituents").map_err(|e| e.to_string())?;
     let chunk = chunk.max(1);
 
+    use futures::{stream, StreamExt};
+    let bridge = bridge.as_ref();
     for (index, batch) in codes.chunks(chunk).enumerate() {
         let started = std::time::Instant::now();
-        match bridge.board_constituents_many_async(batch).await {
-            Ok(GatewayBatch::Available { records, .. }) => {
-                let mut covered = std::collections::HashSet::new();
-                for record in &records {
-                    covered.insert(record.instrument_code.clone());
-                    let kind = kind_label(record.kind);
-                    diesel::sql_query(
-                        "INSERT INTO board_member \
-                          (board_code, board_name, kind, instrument_code) \
-                         VALUES (?, ?, ?, ?) \
-                         ON CONFLICT(board_code, instrument_code) DO UPDATE SET \
-                           board_name = excluded.board_name, \
-                           kind = excluded.kind, \
-                           updated_at = CURRENT_TIMESTAMP",
-                    )
-                    .bind::<Text, _>(record.board_code.clone())
-                    .bind::<Text, _>(record.board_name.clone())
-                    .bind::<Text, _>(kind.to_owned())
-                    .bind::<Text, _>(record.instrument_code.clone())
-                    .execute(&mut conn)
-                    .map_err(|e| format!("写入 {} 失败: {e}", record.board_code))?;
-                    report.rows += 1;
+        let mut pending = stream::iter(batch)
+            .map(|code| async move { (code, bridge.board_constituents_async(code).await) })
+            .buffered(2);
+        while let Some((code, response)) = pending.next().await {
+            match response {
+                Ok(GatewayBatch::Available { records, .. }) => {
+                    let written = conn
+                        .transaction::<_, diesel::result::Error, _>(|conn| {
+                            for record in &records {
+                                diesel::sql_query(
+                                    "INSERT INTO board_member \
+                                     (board_code, board_name, kind, instrument_code) \
+                                     VALUES (?, ?, ?, ?) \
+                                     ON CONFLICT(board_code, instrument_code) DO UPDATE SET \
+                                       board_name = excluded.board_name, kind = excluded.kind, \
+                                       updated_at = CURRENT_TIMESTAMP",
+                                )
+                                .bind::<Text, _>(&record.board_code)
+                                .bind::<Text, _>(&record.board_name)
+                                .bind::<Text, _>(kind_label(record.kind))
+                                .bind::<Text, _>(code)
+                                .execute(conn)?;
+                            }
+                            Ok(records.len())
+                        })
+                        .map_err(|error| format!("写入 {code} 归属失败: {error}"))?;
+                    report.rows += written;
+                    report.fetched += 1;
                 }
-                report.fetched += covered.len();
-                report.empty += batch.len().saturating_sub(covered.len());
-            }
-            Ok(GatewayBatch::VerifiedEmpty(_)) => {
-                report.empty += batch.len();
-            }
-            Err(error) => {
-                report.failed += batch.len();
-                log::warn!("[板块成分] 批次 {index} ({} 只) 失败: {error}", batch.len());
-                continue;
+                Ok(GatewayBatch::VerifiedEmpty(_)) => report.empty += 1,
+                Err(error) => {
+                    report.failed += 1;
+                    log::warn!("[板块成分] 批次 {index} 证券 {code} 失败: {error}");
+                }
             }
         }
         log::info!(
@@ -213,9 +214,9 @@ pub async fn build(
         n: i64,
     }
     report.boards = diesel::sql_query("SELECT COUNT(DISTINCT board_code) AS n FROM board_member")
-        .load::<CountRow>(&mut conn)
-        .map(|rows| rows.into_iter().next().map(|r| r.n).unwrap_or(0))
-        .unwrap_or(0) as usize;
+        .get_result::<CountRow>(&mut conn)
+        .map_err(|error| format!("板块计数失败: {error}"))?
+        .n as usize;
 
     Ok(report)
 }
