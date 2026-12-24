@@ -161,7 +161,7 @@ pub fn drain_buy_notices() -> Vec<PaperBuyNotice> {
 }
 
 /// 旧推送独立计算仓位。有效期内已触发的可执行决策归 Ticket，拒单后也不绕路重买。
-fn ticket_owns_buy(
+pub fn ticket_owns_buy(
     conn: &mut diesel::SqliteConnection,
     code: &str,
     date: &str,

@@ -175,6 +175,7 @@ struct Candidate<'a> {
     ma60: Option<f64>,
     trend: &'static str,
     selected: bool,
+    history: Vec<(String, f64, String)>,
 }
 
 fn select<'a>(
@@ -227,6 +228,7 @@ fn select<'a>(
             ma60: None,
             trend: "not_evaluated",
             selected: false,
+            history: Vec::new(),
         });
     }
     // 此时还没有推送 ID。原始量比不封顶，同值以代码打破平局。先定排名，趋势否决后不递补。
@@ -253,6 +255,7 @@ fn select<'a>(
             // 保留原始排名，不混用查询中断前后的均线。
             log::warn!("[竞价选股] 均线不可用，保留量比名单: {e}");
             for row in eligible {
+                row.history.clear();
                 row.ma20 = None;
                 row.ma60 = None;
                 row.trend = "history_unavailable";
@@ -274,10 +277,12 @@ fn evaluate_trend(
         date: String,
         #[diesel(sql_type=Double)]
         close: f64,
+        #[diesel(sql_type=Text)]
+        updated_at: String,
     }
     for (i, row) in eligible.iter_mut().enumerate() {
         let bars = diesel::sql_query(
-            "SELECT date,close FROM stock_daily WHERE code=? AND date<=?
+            "SELECT date,close,updated_at FROM stock_daily WHERE code=? AND date<=?
              AND is_suspended=0 AND volume>0 AND close>0 ORDER BY date DESC LIMIT 60",
         )
         .bind::<Text, _>(row.code)
@@ -290,6 +295,10 @@ fn evaluate_trend(
         }
         let ma20 = bars[..20].iter().map(|b| b.close).sum::<f64>() / 20.0;
         let ma60 = bars.iter().map(|b| b.close).sum::<f64>() / 60.0;
+        row.history = bars
+            .into_iter()
+            .map(|b| (b.date, b.close, b.updated_at))
+            .collect();
         row.ma20 = Some(ma20);
         row.ma60 = Some(ma60);
         // 只评价盘前名单。此价格不是开盘后的可执行报价。
@@ -673,7 +682,7 @@ mod tests {
             INSERT INTO stock_daily SELECT '600002',date('2026-12-18','-'||i||' days'),
             CASE WHEN i<20 THEN 9.0 ELSE 12.0 END, 100,0 FROM n;
             INSERT INTO stock_daily VALUES ('600002','2026-12-21',5000,100,0),
-                ('600001','2026-12-18',10,100,0);"
+                ('600001','2026-12-18',10,100,0); ALTER TABLE stock_daily ADD COLUMN updated_at TEXT DEFAULT '2026-12-18';"
         ).unwrap();
         let mut rows = vec![
             obs("600003", Some(5.0)),
@@ -753,7 +762,7 @@ mod tests {
             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<59)
             INSERT INTO stock_daily SELECT '600001',date('2026-12-18','-'||i||' days'),
                 CASE WHEN i<20 THEN 8.0 ELSE 9.5 END,100,0 FROM n;
-            INSERT INTO stock_daily VALUES ('600001','2026-12-21',5000,100,0);"
+            INSERT INTO stock_daily VALUES ('600001','2026-12-21',5000,100,0); ALTER TABLE stock_daily ADD COLUMN updated_at TEXT DEFAULT '2026-12-18';"
         ).unwrap();
         let b = batch(vec![obs("600001", Some(5.0))]);
         let rows = select(day(), WHEN.parse().unwrap(), &b, Some(&mut conn)).unwrap();

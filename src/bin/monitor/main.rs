@@ -580,6 +580,7 @@ fn audit_full_market_rankings_unavailable(owner: &str) {
 
 mod auction_input_alerts;
 mod auction_selection;
+mod winrate;
 mod intraday_market;
 mod retained_market_observation;
 
@@ -7275,6 +7276,7 @@ async fn main() {
                 "intraday_selection",
                 tokio::spawn(intraday_selection::scheduler()),
             ),
+            ("winrate_shadow", tokio::spawn(winrate::scheduler())),
             ("post_close_news", post_close_news),
             ("social_holdings_push", social_holdings_push),
             ("post_session_review", post_session_review),

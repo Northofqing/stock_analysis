@@ -141,6 +141,44 @@ fn atr_percent_for_entry(atr_cny: Option<f64>, entry_price: f64) -> Option<f64> 
         .filter(|pct| pct.is_finite())
 }
 
+fn daily_indicators(code: &str, records: &[KlineData]) -> Indicators {
+    let trend = StockTrendAnalyzer::new().analyze_with_kline(records, code);
+    Indicators {
+        ma5: (trend.ma5 > 0.0).then_some(trend.ma5),
+        ma20: (trend.ma20 > 0.0).then_some(trend.ma20),
+        ma60: (trend.ma60 > 0.0).then_some(trend.ma60),
+        atr: atr14(records),
+        boll_macd: detect_boll_macd_signal(records),
+    }
+}
+
+/// 独立对照账户只读判定。绝不进入真实账本缓存、扫描或委托接口。
+pub fn shadow_exit_reason(
+    code: &str,
+    name: &str,
+    buy: (chrono::NaiveDate, f64, u32),
+    now: (chrono::NaiveDate, f64),
+    net_pct: f64,
+    settled: &[KlineData],
+) -> Option<String> {
+    let indicators = daily_indicators(code, settled);
+    let eval = SellEvaluation {
+        code,
+        name,
+        buy_date: buy.0,
+        buy_price: buy.1,
+        quantity: u64::from(buy.2),
+        today: now.0,
+        current_price: now.1,
+        ma5: indicators.ma5,
+        ma20: indicators.ma20,
+        ma60: indicators.ma60,
+        atr: atr_percent_for_entry(indicators.atr, buy.1),
+        boll_macd: Some(&indicators.boll_macd),
+    };
+    evaluate_sell_rules_with_net_return(&eval, net_pct)
+}
+
 /// 拉取并缓存日K指标（MA5/20/60、ATR14、布林+MACD）。
 /// 失败出声（warn 在调用方），本 tick 跳过该只（fail-closed）。
 fn fetch_indicators(code: &str, io: &impl PaperSellReadIo) -> Result<Indicators, String> {
@@ -151,14 +189,7 @@ fn fetch_indicators(code: &str, io: &impl PaperSellReadIo) -> Result<Indicators,
     if records.is_empty() {
         return Err(format!("{code} 日K为空"));
     }
-    let trend = StockTrendAnalyzer::new().analyze_with_kline(&records, code);
-    let indicators = Indicators {
-        ma5: (trend.ma5 > 0.0).then_some(trend.ma5),
-        ma20: (trend.ma20 > 0.0).then_some(trend.ma20),
-        ma60: (trend.ma60 > 0.0).then_some(trend.ma60),
-        atr: atr14(&records),
-        boll_macd: detect_boll_macd_signal(&records),
-    };
+    let indicators = daily_indicators(code, &records);
     store_indicators(code, indicators.clone());
     Ok(indicators)
 }
