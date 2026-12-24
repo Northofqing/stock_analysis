@@ -57,8 +57,16 @@ selection_touched=0
 cargo_manifest=0
 ticket_pilot=0
 push_caliber=0
+broker_winrate=0
 
 while IFS= read -r path; do
+    case "$path" in
+        scripts/winrate_live.py|scripts/broker_ledger_reconcile.py|scripts/ticket_ops_check.py|\
+        scripts/import_broker_fills.py|scripts/import_broker_snapshot.py|\
+        scripts/tests/test_winrate_live.py|scripts/tests/test_broker_winrate.py|\
+        src/bin/import_user_position_snapshot.rs|src/bin/import_user_account_summary.rs|\
+        src/monitor/trade_ledger.rs) broker_winrate=1 ;;
+    esac
     case "$path" in
         scripts/audit_push_tech_caliber.py|scripts/tests/test_audit_push_tech_caliber.py|\
         src/monitor/ticket_card.rs|src/monitor/ticket_auction_price.rs|\
@@ -119,6 +127,10 @@ fi
 
 if [ "$push_caliber" -eq 1 ]; then
     plan+=("python3 -B -m unittest scripts.tests.test_audit_push_tech_caliber")
+fi
+
+if [ "$broker_winrate" -eq 1 ]; then
+    plan+=("python3 -B -m unittest scripts.tests.test_winrate_live scripts.tests.test_broker_winrate")
 fi
 
 if [ "$code" -eq 1 ]; then

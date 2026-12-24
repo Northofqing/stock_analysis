@@ -13,6 +13,12 @@
 import argparse
 import sqlite3
 import sys
+from pathlib import Path
+
+if __package__:
+    from . import winrate_live
+else:
+    import winrate_live
 
 QUERY = """
 WITH ledger AS (
@@ -46,11 +52,19 @@ ORDER BY ABS(COALESCE(l.net, 0) - COALESCE(h.quantity, 0)) DESC, a.code
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--db", required=True)
+    ap.add_argument("--db", type=Path, default=Path.home() /
+                    ".local/share/stock-analysis-runtime/data/stock_analysis.db")
+    ap.add_argument("--template", action="store_true", help="仅导出实盘交割单核对表 CSV")
     args = ap.parse_args()
     conn = None
     try:
-        conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True, timeout=10)
+        conn = sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        if args.template:
+            winrate_live.template(conn, sys.stdout)
+            return 0
+        live = winrate_live.current(conn)
         rows = conn.execute(QUERY).fetchall()
         total = conn.execute(
             "SELECT COUNT(*) FROM trades WHERE source='manual_broker' "
@@ -59,13 +73,14 @@ def main() -> int:
         snap = conn.execute(
             "SELECT id, effective_at FROM user_position_snapshot ORDER BY id DESC LIMIT 1"
         ).fetchone()
-    except sqlite3.Error as error:
+    except (sqlite3.Error, ValueError) as error:
         print(f"读取失败: {error}", file=sys.stderr)
         return 2
     finally:
         if conn is not None:
             conn.close()
 
+    print(winrate_live.summary(live))
     print(f"真实成交 {total} 笔｜快照 id={snap[0] if snap else '-'} effective_at={snap[1] if snap else '-'}")
     print(f"{'代码':<8}{'快照':>7}{'台账净额':>9}{'差额':>7}{'期初应为':>9}{'最早成交':>12}{'笔数':>5}")
     bad = 0

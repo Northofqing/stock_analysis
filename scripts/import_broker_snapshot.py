@@ -20,6 +20,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+if __package__:
+    from . import winrate_live
+else:
+    import winrate_live
+
 ROOT = Path(__file__).resolve().parent.parent
 IMPORTER_SNAP = ROOT / "target/release/import_user_position_snapshot"
 IMPORTER_SUM = ROOT / "target/release/import_user_account_summary"
@@ -306,6 +311,7 @@ def main() -> int:
             print((result.stdout or result.stderr).strip()[-400:])
             if result.returncode != 0:
                 return result.returncode
+    winrate_live.show_after_import(args.db)
     return 0
 
 

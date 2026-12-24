@@ -13,18 +13,21 @@
         --db <运行根>/data/stock_analysis.db [--apply]
 
 费用：按东财默认口径估算（佣金 max(5, 0.025%) ＋ 过户费 0.001%，卖出加印花税 0.05%）。
-只写 trades，不碰 user_position_snapshot / paper_*。
+成交明细只写 trades。--statement 核对实际交割费用，只追加 broker_fill_settlement。
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import re
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from import_broker_snapshot import parse_orders  # noqa: E402
+import winrate_live  # noqa: E402
 
 DATE8 = re.compile(r"\d{8}")
 CLOCK = re.compile(r"\d{2}:\d{2}:\d{2}")
@@ -144,10 +147,30 @@ def existing_count(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--text-file", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--text-file")
+    source.add_argument("--statement", type=Path, help="核对实盘交割费用，使用对账命令导出的完整 CSV")
     parser.add_argument("--db", required=True)
     parser.add_argument("--apply", action="store_true", help="真正写库；默认只打印")
     args = parser.parse_args()
+
+    if args.statement:
+        uri = Path(args.db).resolve().as_uri() + ("?mode=rw" if args.apply else "?mode=ro")
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("BEGIN IMMEDIATE" if args.apply else "BEGIN")
+                with args.statement.open(encoding="utf-8-sig", newline="") as statement:
+                    count = winrate_live.import_statement(db, statement, args.apply)
+                if args.apply:
+                    db.commit()
+                    print(f"新增核对 {count} 条")
+                    winrate_live.show_after_import(args.db)
+                else:
+                    print(f"预览，将新增核对 {count} 条，未写库")
+        except (ValueError, OSError, sqlite3.Error, csv.Error) as error:
+            parser.error(str(error))
+        return 0
 
     text = Path(args.text_file).read_text()
     orders = parse_orders(text)
@@ -231,6 +254,7 @@ def main() -> int:
         if args.apply:
             conn.commit()
             print(f"\n写入 {inserted} 笔，跳过已存在 {already} 笔（source=manual_broker）")
+            winrate_live.show_after_import(args.db)
         else:
             print(f"\ndry-run：未写库（将写入 {len(rows) - already} 笔，已存在 {already} 笔）")
     finally:

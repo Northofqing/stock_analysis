@@ -18,12 +18,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import subprocess
 from collections import deque
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
+
+if __package__:
+    from . import winrate_live
+else:
+    import winrate_live
 
 
 def scalar(con: sqlite3.Connection, sql: str, params=()):
@@ -165,6 +171,30 @@ def push_deliveries(con: sqlite3.Connection, check_date: str) -> dict[str, dict]
     return {
         row[0]: {"count": row[1], "last_at": row[2]} for row in rows
     }
+
+
+def p02_volume(db: sqlite3.Connection, day: str):
+    """按首次推送检查榜内量比覆盖，不据此推断同批次、可交易性或实盘归因。"""
+    if not scalar(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pushed_stocks'"):
+        return None
+    seen = set()
+    valid = passed = 0
+    for code, raw in db.execute("""SELECT code,metric_json FROM pushed_stocks
+        WHERE push_kind='P-02' AND push_time>=? AND push_time<? ORDER BY push_time,id""",
+        (day + " 09:25", day + " 09:30")):
+        if code in seen:
+            continue
+        seen.add(code)
+        try:
+            metrics = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        ratio = metrics.get("vol_ratio") if isinstance(metrics, dict) else None
+        if type(ratio) in (int, float) and math.isfinite(ratio) and ratio > 0:
+            valid += 1
+            passed += int(ratio >= 5)
+    return dict(date=day, observations=len(seen), valid=valid, unavailable=len(seen)-valid,
+                valid_pct=round(100 * valid / len(seen), 2) if seen else None, at_least_five=passed)
 
 
 def build_alert(report: dict, missing: list[dict]) -> str:
@@ -437,6 +467,18 @@ def main() -> int:
             "latest_date": paper_latest,
             "latest_marks": paper_marks,
             "dates": dict(sorted(paper_dates.items())[-5:]),
+        }
+        # 账户最新进度独立于历史巡检日期和到期告警。金额、成交凭证仅供本地对账。
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        report["p02_volume"] = p02_volume(db, check_text)
+        live = winrate_live.current(db)
+        report["live_winrate"] = {
+            key: live[key] for key in (
+                "start", "latest_snapshot", "status", "opened", "closed", "open", "entry_days",
+                "pending_receipts", "wins", "net_win_pct", "stress_win_pct", "wins_needed",
+                "remaining_nonwins", "required_win_pct",
+            ) if key in live
         }
     finally:
         db.close()

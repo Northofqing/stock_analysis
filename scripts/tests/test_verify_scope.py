@@ -110,6 +110,15 @@ class VerifyScopeTest(unittest.TestCase):
             "git diff --check", "python3 -B -m unittest scripts.tests.test_ticket_paper_pilot"
         ])
 
+    def test_real_account_import_reconcile_and_ops_run_shared_tests_once(self):
+        command = ("python3 -B -m unittest scripts.tests.test_winrate_live "
+                   "scripts.tests.test_broker_winrate")
+        self.touch("scripts/ticket_ops_check.py")
+        self.assertEqual(run_plan(self.tmp)[0], ["git diff --check", command])
+        for name in ("import_broker_fills", "import_broker_snapshot", "broker_ledger_reconcile", "winrate_live"):
+            self.touch(f"scripts/{name}.py")
+        self.assertEqual(run_plan(self.tmp)[0].count(command), 1)
+
     def test_indicator_audit_for_script_and_rust_renderers(self):
         command = "python3 -B -m unittest scripts.tests.test_audit_push_tech_caliber"
         self.touch("scripts/audit_push_tech_caliber.py")
