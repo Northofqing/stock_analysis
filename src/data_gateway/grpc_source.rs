@@ -4640,7 +4640,7 @@ impl GrpcSource {
         Ok(batch)
     }
 
-    /// BR-238 兼容入口。每只股票有独立的归属批次，不能共用一个批次身份。
+    /// BR-238 每次只查一只。同一份源快照可以产生多个独立响应，禁止拼接响应。
     pub async fn board_constituents_many_async(
         &self,
         codes: &[String],

@@ -19,7 +19,7 @@ pub mod service;
 pub mod source;
 mod sync;
 pub use block::TdxBlockClient;
-pub use board_provider::{TdxBoardProvider, TdxBoardSource};
+pub use board_provider::{TdxBoardProvider, TdxBoardSource, TdxMembershipSnapshot};
 pub use fund::client::TdxHqFundClient;
 pub use fund::types::{FundBar, FundInfo, FundQuote};
 pub use net::async_client::AsyncTdxHqClient;

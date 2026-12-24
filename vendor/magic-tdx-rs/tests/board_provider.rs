@@ -202,3 +202,27 @@ fn empty_source_and_unmatched_reverse_lookup_are_explicit_errors() {
     let unknown = InstrumentId::new(Exchange::Shanghai, "600999", AssetClass::Equity).unwrap();
     assert!(provider.board_memberships(&[unknown]).is_err());
 }
+
+#[test]
+fn membership_snapshot_preserves_evidence_and_never_leaks_other_instruments() {
+    let provider = TdxBoardProvider::with_source(FixtureSource::new());
+    let snapshot = provider.membership_snapshot().unwrap();
+    let a = InstrumentId::new(Exchange::Shenzhen, "002230", AssetClass::Equity).unwrap();
+    let b = InstrumentId::new(Exchange::Shanghai, "600000", AssetClass::Equity).unwrap();
+    let first = snapshot.membership_for(&a).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let second = snapshot.membership_for(&b).unwrap();
+    assert_eq!(first.records().len(), 2);
+    assert_eq!(second.records().len(), 2);
+    assert!(first.records().iter().all(|row| row.instrument == a));
+    assert!(second.records().iter().all(|row| row.instrument == b));
+    assert_eq!(first.provenance(), second.provenance());
+    assert_eq!(first.records()[0].evidence, second.records()[0].evidence);
+    let absent = InstrumentId::new(Exchange::Shanghai, "600519", AssetClass::Equity).unwrap();
+    assert!(snapshot.membership_for(&absent).is_err());
+    let mut broken = FixtureSource::new();
+    broken.concept.clear();
+    assert!(TdxBoardProvider::with_source(broken)
+        .membership_snapshot()
+        .is_err());
+}

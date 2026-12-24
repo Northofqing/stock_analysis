@@ -12,7 +12,7 @@ use magic_eastmoney_rs::{EastmoneyClient, EastmoneyError};
 #[cfg(feature = "magic-gateway")]
 use magic_market_core::{
     BoardCategory, BoardConstituentProvider, BoardConstituentRequest, BoardDirectoryProvider,
-    BoardDirectoryRequest, BoardFlows, BoardMembership, BoardMembershipProvider,
+    BoardDirectoryRequest, BoardFlows, BoardMembership,
 };
 #[cfg(feature = "magic-gateway")]
 use magic_tdx_rs::{TdxBoardProvider, TdxError, TdxHqClient};
@@ -540,9 +540,44 @@ fn fetch_memberships(
     gateway: BoardDataGateway,
     instrument: InstrumentId,
 ) -> Result<GatewayBatch<BoardMembershipRecord>, GatewayError> {
-    let provider = gateway.connected_tdx_board_provider(MEMBERSHIP_CAPABILITY)?;
-    let batch = provider
-        .board_memberships(std::slice::from_ref(&instrument))
+    // 本地服务按票应答，每次都下载两份全市场文件会让 L2 在 120s 内只完成少量证券。
+    // 只保留通过校验的同一批原始记录和观测时刻。过期刷新失败时绝不返回旧数据。
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    type Snapshot = (
+        Instant,
+        chrono::NaiveDate,
+        Arc<magic_tdx_rs::TdxMembershipSnapshot>,
+    );
+    static SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
+    let snapshot = {
+        let mut slot = SNAPSHOT.lock().map_err(|_| {
+            GatewayError::unavailable(
+                MEMBERSHIP_CAPABILITY,
+                Some(ProviderId::Tdx),
+                false,
+                "TDX membership cache lock poisoned",
+            )
+        })?;
+        let today = chrono::Local::now().date_naive();
+        if let Some((_, _, value)) = slot
+            .as_ref()
+            .filter(|(at, day, _)| *day == today && at.elapsed() < Duration::from_secs(60))
+        {
+            Arc::clone(value)
+        } else {
+            let value = Arc::new(
+                gateway
+                    .connected_tdx_board_provider(MEMBERSHIP_CAPABILITY)?
+                    .membership_snapshot()
+                    .map_err(|error| tdx_gateway_error(MEMBERSHIP_CAPABILITY, error))?,
+            );
+            *slot = Some((Instant::now(), today, Arc::clone(&value)));
+            value
+        }
+    };
+    let batch = snapshot
+        .membership_for(&instrument)
         .map_err(|error| tdx_gateway_error(MEMBERSHIP_CAPABILITY, error))?;
     ensure_complete(
         MEMBERSHIP_CAPABILITY,

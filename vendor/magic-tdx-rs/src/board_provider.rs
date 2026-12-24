@@ -165,6 +165,19 @@ impl BoardMembershipProvider for TdxBoardProvider {
             requested_by_code.insert(instrument.code().to_owned(), instrument.clone());
         }
 
+        self.membership_snapshot()?.select(&requested_by_code)
+    }
+}
+
+/// The validated source files and their original observation. Projecting a
+/// second instrument must not mint a new observation or a new source batch.
+pub struct TdxMembershipSnapshot {
+    boards: [(BoardCategory, Vec<(String, String)>); 2],
+    context: OperationContext,
+}
+
+impl TdxBoardProvider {
+    pub fn membership_snapshot(&self) -> Result<TdxMembershipSnapshot, TdxError> {
         let industry = validate_records(
             BoardCategory::Industry,
             self.source.records(BlockType::Industry)?,
@@ -173,34 +186,48 @@ impl BoardMembershipProvider for TdxBoardProvider {
             BoardCategory::Concept,
             self.source.records(BlockType::Concept)?,
         )?;
-        let context = OperationContext::new("memberships")?;
-        let records = [
-            (BoardCategory::Industry, industry),
-            (BoardCategory::Concept, concept),
-        ]
-        .into_iter()
-        .flat_map(|(category, records)| {
-            records
-                .into_iter()
-                .map(move |(name, code)| (category, name, code))
+        Ok(TdxMembershipSnapshot {
+            boards: [
+                (BoardCategory::Industry, industry),
+                (BoardCategory::Concept, concept),
+            ],
+            context: OperationContext::new("memberships")?,
         })
-        .filter_map(|(category, name, code)| {
-            requested_by_code
-                .get(&code)
-                .cloned()
-                .map(|instrument| (category, name, instrument))
-        })
-        .map(|(category, name, instrument)| {
-            Ok(BoardMembership {
-                instrument,
-                board_code: NonEmptyText::new(board_code(category, &name)?)?,
-                board_name: NonEmptyText::new(name)?,
-                category,
-                evidence: context.evidence()?,
-            })
-        })
-        .collect::<Result<Vec<_>, TdxError>>()?;
-        context.finish(records)
+    }
+}
+
+impl TdxMembershipSnapshot {
+    pub fn membership_for(
+        &self,
+        instrument: &InstrumentId,
+    ) -> Result<DataBatch<BoardMembership>, TdxError> {
+        validate_requested_instrument(instrument)?;
+        self.select(&HashMap::from([(
+            instrument.code().to_owned(),
+            instrument.clone(),
+        )]))
+    }
+
+    fn select(
+        &self,
+        requested: &HashMap<String, InstrumentId>,
+    ) -> Result<DataBatch<BoardMembership>, TdxError> {
+        let mut records = Vec::new();
+        for (category, boards) in &self.boards {
+            for (name, code) in boards {
+                let Some(instrument) = requested.get(code) else {
+                    continue;
+                };
+                records.push(BoardMembership {
+                    instrument: instrument.clone(),
+                    board_code: NonEmptyText::new(board_code(*category, name)?)?,
+                    board_name: NonEmptyText::new(name.clone())?,
+                    category: *category,
+                    evidence: self.context.evidence()?,
+                });
+            }
+        }
+        self.context.finish(records)
     }
 }
 
