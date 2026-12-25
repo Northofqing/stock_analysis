@@ -7,15 +7,10 @@
 //!
 //! ## 数据来源
 //!
-//! `board_constituents_async(code)`，Mac LocalBridge 实测可用：
-//! `batch=tdx-block-files:memberships:unix-ms:...`，单票返回 8-26 条归属。
-//!
-//! ## 边界
-//!
-//! - 这是**反向索引**，不是权威成分。数据源更新后要重跑（`--codes` 可增量）。
-//! - `kind` 区分 Industry / Concept / Region；板块榜用的是概念板块，
-//!   所以查成分时按 `kind='concept'` 过滤。
-//! - 一只票可能同时属于几十个板块，行数会是票数的 10-30 倍，属正常。
+//! 配置 Windows 客户端包后，按股票调用 BoardMemberships，按榜单调用
+//! BoardDirectory 和 BoardConstituents。独立 LocalBridge 保留原来的载荷。
+//! 榜单只有名称可对照时，先核对目录的唯一匹配，再按实际分类和编号取成分。
+//! 股票反查只更新已返回的关系，不能用于证明一整个板块已经更新。
 
 use diesel::prelude::*;
 use diesel::sql_types::Text;
@@ -355,9 +350,8 @@ fn exact_concept<'a>(directory: &[(&str, &'a str, u32)], name: &str) -> Option<(
 
 /// 按榜单查成分股并落 `board_member`。
 ///
-/// 板块名来自新浪概念榜（`gn_*` 口径），TDX 的板块名不一定一一对应，
-/// 且概念/行业分类可能不同——所以每个名字先试 `tdx:concept:`，失败再试
-/// `tdx:industry:`。两者都失败就记进 `failures`，不静默跳过。
+/// Windows TDX 只按目录中唯一的精确名称取成分，不能用相似名称推测编号。
+/// 已有 BK 编号的榜单保持东财口径，禁止用其他分类体系的同名板块填补。
 pub async fn build_from_ranking(
     db: &DatabaseManager,
     trade_date: &str,
@@ -377,50 +371,60 @@ pub async fn build_from_ranking(
     let mut conn = db.get_conn().map_err(|e| e.to_string())?;
     create_schema(&mut conn).map_err(|e| e.to_string())?;
 
-    // 新浪榜没有 BK 编号。只补全同名且唯一、带成分总数的概念，不猜别名。
-    let catalog = if boards.iter().any(|b| b.board_code.starts_with("gn_")) {
-        match bridge_for("BoardDirectory") {
-            Ok(directory) => match directory
-                .board_directory_async(BoardKind::Concept, 4000)
-                .await
-            {
-                Ok(batch) => Some(batch),
-                Err(e) => {
-                    log::warn!("[板块成分] 概念目录不可用 {e}");
-                    None
+    let mut directory = Vec::new();
+    let mut catalog_errors = Vec::new();
+    if boards.iter().any(|b| b.board_code.starts_with("gn_")) {
+        let kinds = if bridge.external_boards() {
+            &[BoardKind::Concept, BoardKind::Industry][..]
+        } else {
+            &[BoardKind::Concept][..]
+        };
+        for &kind in kinds {
+            match bridge.board_directory_async(kind, 4000).await {
+                Ok(GatewayBatch::Available { records, .. }) if records.len() < 4000 => {
+                    directory.extend(records)
                 }
-            },
-            Err(e) => {
-                log::warn!("[板块成分] 概念目录未配置 {e}");
-                None
+                Ok(_) => catalog_errors.push(format!("{kind:?} 目录为空或达到上限")),
+                Err(e) => catalog_errors.push(format!("{kind:?} 目录不可用 {e}")),
             }
         }
-    } else {
-        None
-    };
-    let directory: Vec<_> = catalog
+    }
+    let concepts: Vec<_> = directory
         .iter()
-        .flat_map(|batch| batch.records())
         .filter(|b| b.kind == BoardKind::Concept)
         .map(|b| (b.name.as_str(), b.code.as_str(), b.member_count))
         .collect();
     for board in &boards {
         let mut candidates = Vec::new();
+        let mut landed = None;
+        let mut errors = Vec::new();
+        let mut expected = None;
         if board.board_code.starts_with("BK") {
             candidates.push((board.board_code.clone(), "industry"));
-        }
-        candidates.push((format!("tdx:concept:{}", board.board_name), "concept"));
-        candidates.push((format!("tdx:industry:{}", board.board_name), "industry"));
-        let mut landed = None;
-        let mapped = if board.board_code.starts_with("gn_") {
-            exact_concept(&directory, &board.board_name)
+        } else if bridge.external_boards() && board.board_code.starts_with("gn_") {
+            if !catalog_errors.is_empty() {
+                errors.extend(catalog_errors.iter().cloned());
+            } else {
+                let mut matching = directory.iter().filter(|r| r.name == board.board_name);
+                match (matching.next(), matching.next()) {
+                    (Some(row), None) => {
+                        expected = Some((row.code.as_str(), row.member_count, row.kind));
+                        candidates.push((row.code.clone(), kind_label(row.kind)));
+                    }
+                    (None, _) => errors.push("Windows TDX 目录无同名板块".to_owned()),
+                    _ => errors.push("Windows TDX 目录同名板块不唯一".to_owned()),
+                }
+            }
+        } else if !bridge.external_boards() {
+            candidates.push((format!("tdx:concept:{}", board.board_name), "concept"));
+            candidates.push((format!("tdx:industry:{}", board.board_name), "industry"));
+            if let Some((code, count)) = exact_concept(&concepts, &board.board_name) {
+                expected = Some((code, count, BoardKind::Concept));
+                candidates.push((code.to_owned(), "concept"));
+            }
         } else {
-            None
-        };
-        if let Some((code, _)) = mapped {
-            candidates.push((code.to_string(), "concept"));
+            errors.push(format!("未识别的板块编号 {}", board.board_code));
         }
-        let mut errors = Vec::new();
 
         for (board_code, kind) in candidates {
             let cap = if board_code.starts_with("BK") {
@@ -438,18 +442,18 @@ pub async fn build_from_ranking(
                 .await
             {
                 Ok(GatewayBatch::Available { records, .. }) if !records.is_empty() => {
-                    if let Some((_, total)) =
-                        mapped.filter(|(code, _)| *code == board_code.as_str())
+                    if let Some((_, total, expected_kind)) =
+                        expected.filter(|(code, _, _)| *code == board_code.as_str())
                     {
                         if records.len() != total as usize
                             || records.iter().any(|r| {
                                 r.board_name != board.board_name
                                     || r.board_code != board_code
-                                    || r.kind != BoardKind::Concept
+                                    || r.kind != expected_kind
                             })
                         {
                             errors.push(format!(
-                                "{board_code} 概念标识或数量不符 {}/{total}",
+                                "{board_code} 板块标识或数量不符 {}/{total}",
                                 records.len()
                             ));
                             continue;

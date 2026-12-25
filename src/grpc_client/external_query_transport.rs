@@ -71,6 +71,8 @@ pub(crate) enum ExternalQueryMethod {
     RealtimeQuotes,
     #[serde(rename = "OPERATION_ORDER_BOOKS")]
     OrderBooks,
+    #[serde(rename = "OPERATION_BOARD_DIRECTORY")]
+    BoardDirectory,
     /// 2026-10-19: Windows e2319f5 给 BoardMemberships 加了 Eastmoney provider
     /// （preferred_provider=Eastmoney → eastmoney:industry:<名称>，与 BoardFlows
     /// 的 board_name 同源）。之前不在 ExternalV1 路由表里，客户端直接本地
@@ -117,6 +119,7 @@ impl ExternalQueryMethod {
             Self::QualifiedTradingFacts => "QualifiedTradingFacts",
             Self::RealtimeQuotes => "RealtimeQuotes",
             Self::OrderBooks => "OrderBooks",
+            Self::BoardDirectory => "BoardDirectory",
             Self::BoardMemberships => "BoardMemberships",
             Self::BoardConstituents => "BoardConstituents",
             Self::FinancialStatements => "FinancialStatements",
@@ -150,6 +153,7 @@ impl ExternalQueryMethod {
             }
             Self::RealtimeQuotes => "/magic.market.v1.MarketDataService/RealtimeQuotes",
             Self::OrderBooks => "/magic.market.v1.MarketDataService/OrderBooks",
+            Self::BoardDirectory => "/magic.market.v1.MarketDataService/BoardDirectory",
             Self::BoardMemberships => "/magic.market.v1.MarketDataService/BoardMemberships",
             Self::BoardConstituents => "/magic.market.v1.MarketDataService/BoardConstituents",
             Self::FinancialStatements => "/magic.market.v1.MarketDataService/FinancialStatements",
@@ -197,6 +201,8 @@ impl ExternalQueryMethod {
             Operation::QualifiedTradingFacts => Some(Self::QualifiedTradingFacts),
             Operation::RealtimeQuotes => Some(Self::RealtimeQuotes),
             Operation::OrderBooks => Some(Self::OrderBooks),
+            Operation::BoardDirectory => Some(Self::BoardDirectory),
+            Operation::BoardConstituents => Some(Self::BoardConstituents),
             Operation::BoardMemberships => Some(Self::BoardMemberships),
             Operation::FinancialStatements => Some(Self::FinancialStatements),
             Operation::Announcements => Some(Self::Announcements),
@@ -498,6 +504,7 @@ impl ExternalQueryTransport {
                 }
                 ExternalQueryMethod::RealtimeQuotes => client.realtime_quotes(request).await,
                 ExternalQueryMethod::OrderBooks => client.order_books(request).await,
+                ExternalQueryMethod::BoardDirectory => client.board_directory(request).await,
                 ExternalQueryMethod::BoardMemberships => client.board_memberships(request).await,
                 ExternalQueryMethod::BoardConstituents => client.board_constituents(request).await,
                 ExternalQueryMethod::FinancialStatements => {
@@ -1208,6 +1215,23 @@ mod stored_window_limit_tests {
             assert_eq!(
                 preflight_window_stored(WindowStoredMessage::HealthResponse, &raw).is_ok(),
                 length == 16384
+            );
+        }
+    }
+
+    #[test]
+    fn windows_tdx_board_methods_keep_their_native_rpc_paths() {
+        use crate::grpc_client::external_pb::magic::market::v1::Operation;
+        for (op, name) in [
+            (Operation::BoardDirectory, "BoardDirectory"),
+            (Operation::BoardMemberships, "BoardMemberships"),
+            (Operation::BoardConstituents, "BoardConstituents"),
+        ] {
+            let method = ExternalQueryMethod::from_external_operation(op).unwrap();
+            assert_eq!(method.generated_method(), name);
+            assert_eq!(
+                method.path(),
+                format!("/magic.market.v1.MarketDataService/{name}")
             );
         }
     }

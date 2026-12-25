@@ -1,6 +1,6 @@
 //! 板块成分反查表构建。
 //!
-//!     STOCK_DB=<path> GRPC_MARKET_ADDR=http://127.0.0.1:18082 \
+//!     STOCK_DB=<path> GRPC_MARKET_CLIENT_BUNDLE=<绝对目录> \
 //!       board_member_build                 # 全市场（stock_concepts 里的 6 位代码）
 //!     ... board_member_build --codes 600396,000338
 //!     ... board_member_build --limit 100    # 先跑一小批验证
@@ -75,6 +75,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for failure in &report.failures {
                     println!("  ! {failure}");
                 }
+                if !report.failures.is_empty() {
+                    return Err(format!("榜单构建有 {} 项失败", report.failures.len()).into());
+                }
             }
             Err(error) => {
                 eprintln!("[板块成分] 榜单模式失败: {error}");
@@ -137,6 +140,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 report.rows,
                 report.boards
             );
+            if report.failed > 0 {
+                return Err(format!("{} 只证券取数失败", report.failed).into());
+            }
         }
         Err(error) => {
             eprintln!("[板块成分] 失败: {error}");

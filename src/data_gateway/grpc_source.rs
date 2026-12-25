@@ -1078,13 +1078,7 @@ const STATIC_OPENING_CAPABILITY_FAMILIES: &[(&str, &[ExternalOperation])] = &[
             ExternalOperation::MarketAnnouncements,
         ],
     ),
-    (
-        "BoardMemberships",
-        &[
-            ExternalOperation::BoardConstituents,
-            ExternalOperation::BoardMemberships,
-        ],
-    ),
+    ("BoardMemberships", &[ExternalOperation::BoardMemberships]),
     (
         "UpperLimitReview",
         &[
@@ -1630,8 +1624,10 @@ fn require_external_static_readiness(report: &OpeningReadinessReport) -> Result<
                 route.route
             )));
         }
-        let expected_profile = if matches!(route.route, "SecurityMetadata" | "InstrumentNews")
-            || route.route.starts_with("GlobalNews-")
+        let expected_profile = if matches!(
+            route.route,
+            "SecurityMetadata" | "InstrumentNews" | "BoardConstituents"
+        ) || route.route.starts_with("GlobalNews-")
         {
             "ExternalV1"
         } else {
@@ -2335,9 +2331,9 @@ pub async fn external_static_opening_diagnostics() -> Result<OpeningDiagnosticRe
     report.record_result("Announcements", announcements);
 
     let memberships = match required_opening_bridge("BoardConstituents") {
-        Ok(bridge) => match bridge.board_constituents_async(CANARY_CODE).await {
+        Ok(bridge) => match bridge.tdx_memberships_async(CANARY_CODE).await {
             Ok(batch) => exact_membership_canary(CANARY_CODE, &batch)
-                .and_then(|()| opening_route("BoardConstituents", "LocalBridgeV1", &batch, true)),
+                .and_then(|()| opening_route("BoardConstituents", "ExternalV1", &batch, true)),
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
@@ -2436,12 +2432,12 @@ pub async fn external_static_opening_readiness() -> Result<OpeningReadinessRepor
     )?);
 
     let memberships = required_opening_bridge("BoardConstituents")?
-        .board_constituents_async(CANARY_CODE)
+        .tdx_memberships_async(CANARY_CODE)
         .await?;
     exact_membership_canary(CANARY_CODE, &memberships)?;
     routes.push(opening_route(
         "BoardConstituents",
-        "LocalBridgeV1",
+        "ExternalV1",
         &memberships,
         true,
     )?);
@@ -4599,12 +4595,27 @@ impl GrpcSource {
         convert::consensus(&q)
     }
 
+    /// 配置 Windows 客户端包后，TDX 查询只允许 ExternalV1。
+    /// 未配置客户端包的独立 LocalBridgeV1 实例保留原协议。
+    pub(crate) fn external_boards(&self) -> bool {
+        self.external_bundle.is_some()
+    }
+
     /// 板块目录: kind + limit (与本地 BoardDataGateway::directory 对齐)。
     pub async fn board_directory_async(
         &self,
         kind: BoardKind,
         limit: u32,
     ) -> Result<GatewayBatch<BoardDirectoryFact>, GatewayError> {
+        if self.external_boards() {
+            let q = self
+                .query_external_native_op(
+                    ExternalOperation::BoardDirectory,
+                    serde_json::json!({"category":format!("{kind:?}"),"limit":limit}),
+                )
+                .await?;
+            return convert::tdx_directory(&q, kind, limit);
+        }
         let q = self
             .query_op(
                 Operation::BoardDirectory,
@@ -4619,6 +4630,9 @@ impl GrpcSource {
         &self,
         code: &str,
     ) -> Result<GatewayBatch<BoardMembershipRecord>, GatewayError> {
+        if self.external_boards() {
+            return self.tdx_memberships_async(code).await;
+        }
         let q = self
             .query_op(
                 Operation::BoardConstituents,
@@ -4638,6 +4652,20 @@ impl GrpcSource {
             ));
         }
         Ok(batch)
+    }
+
+    async fn tdx_memberships_async(
+        &self,
+        code: &str,
+    ) -> Result<GatewayBatch<BoardMembershipRecord>, GatewayError> {
+        let instrument = convert::instrument_for(code, "BoardMemberships")?;
+        let q = self
+            .query_external_native_op(
+                ExternalOperation::BoardMemberships,
+                serde_json::json!({"instruments":[instrument]}),
+            )
+            .await?;
+        convert::tdx_memberships(&q, convert::TdxLookup::Stock(code))
     }
 
     /// BR-238 每次只查一只。同一份源快照可以产生多个独立响应，禁止拼接响应。
@@ -4675,6 +4703,12 @@ impl GrpcSource {
         industry_name: Option<&str>,
     ) -> Result<GatewayBatch<BoardMembershipRecord>, GatewayError> {
         let mut params = serde_json::json!({ "board_code": board_code, "limit": limit });
+        if self.external_boards() && board_code.starts_with("tdx:") {
+            let q = self
+                .query_external_native_op(ExternalOperation::BoardConstituents, params)
+                .await?;
+            return convert::tdx_memberships(&q, convert::TdxLookup::Board(board_code, limit));
+        }
         let op = Operation::BoardConstituents;
         match self.query_op(op, params.clone()).await {
             Ok(q) => convert::board_constituents(&q),
@@ -8264,8 +8298,10 @@ mod tests {
     fn br238_ready_route(route: &'static str, provider: ProviderId) -> OpeningRouteReadiness {
         OpeningRouteReadiness {
             route,
-            profile: if matches!(route, "SecurityMetadata" | "InstrumentNews")
-                || route.starts_with("GlobalNews-")
+            profile: if matches!(
+                route,
+                "SecurityMetadata" | "InstrumentNews" | "BoardConstituents"
+            ) || route.starts_with("GlobalNews-")
             {
                 "ExternalV1"
             } else {
@@ -8311,6 +8347,15 @@ mod tests {
         };
         require_external_static_readiness(&report)
             .expect("five exact non-news routes plus two news providers must be ready");
+
+        let mut local = report.clone();
+        local
+            .routes
+            .iter_mut()
+            .find(|r| r.route == "BoardConstituents")
+            .unwrap()
+            .profile = "LocalBridgeV1";
+        assert!(require_external_static_readiness(&local).is_err());
 
         let mut legacy = report.clone();
         legacy

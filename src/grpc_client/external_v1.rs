@@ -376,6 +376,55 @@ pub fn build_external_native_query_request(
     params: Value,
 ) -> Result<QueryRequest, ExternalContractError> {
     let (schema, schema_version, preferred_provider, data) = match operation {
+        // ExternalV1 的三种 TDX 查询与本地桥的 codes 数组合同分开。
+        ExternalOperation::BoardDirectory | ExternalOperation::BoardConstituents => {
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .filter(|n| (1..=10_000).contains(n))
+                .ok_or(ExternalContractError::InvalidParameters)?;
+            let (schema, data) = if operation == ExternalOperation::BoardDirectory {
+                ensure_only_keys(&params, &["category", "limit"])?;
+                let category = params
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .filter(|s| matches!(*s, "Industry" | "Concept"))
+                    .ok_or(ExternalContractError::InvalidParameters)?;
+                (
+                    "magic.market.board_directory.request",
+                    serde_json::json!({"category":category,"limit":limit}),
+                )
+            } else {
+                ensure_only_keys(&params, &["board_code", "limit"])?;
+                let code = params
+                    .get("board_code")
+                    .and_then(Value::as_str)
+                    .filter(|s| {
+                        s.strip_prefix("tdx:concept:")
+                            .or_else(|| s.strip_prefix("tdx:industry:"))
+                            .is_some_and(|name| !name.is_empty() && name.trim() == name)
+                    })
+                    .ok_or(ExternalContractError::InvalidParameters)?;
+                (
+                    "magic.market.board_constituents.request",
+                    serde_json::json!({"board_code":code,"limit":limit}),
+                )
+            };
+            (schema, 1, "Tdx".to_owned(), data)
+        }
+        ExternalOperation::BoardMemberships => {
+            ensure_only_keys(&params, &["instruments"])?;
+            let instruments = required_instruments(&params)?;
+            if instruments.len() != 1 {
+                return Err(ExternalContractError::InvalidParameters);
+            }
+            (
+                "magic.market.board_memberships.request",
+                1,
+                "Tdx".to_owned(),
+                serde_json::json!({"instruments":instruments}),
+            )
+        }
         ExternalOperation::FuturesDelivery => {
             ensure_only_keys(&params, &["year", "month"])?;
             let year = params
@@ -741,6 +790,66 @@ mod tests {
         let payload = request.payload.expect("external request payload");
         let data = serde_json::from_slice(&payload.data).expect("external request JSON");
         (payload.schema, data, request.allow_unadmitted)
+    }
+
+    #[test]
+    fn native_tdx_board_queries_pin_provider_and_preserve_direction() {
+        let eq = json!({"exchange":"Shanghai","code":"600519","asset_class":"Equity"});
+        for (op, schema, params) in [
+            (
+                ExternalOperation::BoardDirectory,
+                "board_directory",
+                json!({"category":"Concept","limit":4000}),
+            ),
+            (
+                ExternalOperation::BoardConstituents,
+                "board_constituents",
+                json!({"board_code":"tdx:industry:融资融券","limit":4000}),
+            ),
+            (
+                ExternalOperation::BoardMemberships,
+                "board_memberships",
+                json!({"instruments":[eq]}),
+            ),
+        ] {
+            let r = build_external_native_query_request(op, params.clone()).unwrap();
+            assert_eq!(r.preferred_provider, "Tdx");
+            assert_eq!(
+                payload_json(r),
+                (format!("magic.market.{schema}.request"), params, false)
+            );
+        }
+        for (op, params) in [
+            (
+                ExternalOperation::BoardDirectory,
+                json!({"category":"Region","limit":5}),
+            ),
+            (
+                ExternalOperation::BoardConstituents,
+                json!({"board_code":"BK1512","limit":5}),
+            ),
+            (
+                ExternalOperation::BoardConstituents,
+                json!({"board_code":"tdx:industry:","limit":3}),
+            ),
+            (
+                ExternalOperation::BoardDirectory,
+                json!({"category":"Concept","limit":0}),
+            ),
+            (
+                ExternalOperation::BoardMemberships,
+                json!({"instruments":[eq,eq]}),
+            ),
+            (
+                ExternalOperation::BoardMemberships,
+                json!({"instruments":[eq],"preferred_provider":"Eastmoney"}),
+            ),
+        ] {
+            assert_eq!(
+                build_external_native_query_request(op, params).unwrap_err(),
+                ExternalContractError::InvalidParameters
+            );
+        }
     }
 
     #[test]

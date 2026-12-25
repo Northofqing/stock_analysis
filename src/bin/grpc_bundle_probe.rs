@@ -40,13 +40,7 @@ const STATIC_OPENING_CAPABILITY_FAMILIES: &[(&str, &[ExternalOperation])] = &[
             ExternalOperation::Announcements,
         ],
     ),
-    (
-        "BoardMemberships",
-        &[
-            ExternalOperation::BoardMemberships,
-            ExternalOperation::BoardConstituents,
-        ],
-    ),
+    ("BoardMemberships", &[ExternalOperation::BoardMemberships]),
     (
         "LimitPools",
         &[
@@ -434,6 +428,7 @@ async fn run_market_announcements(
 fn capability_ready(capabilities: &[ExternalCapability], operation: ExternalOperation) -> bool {
     capabilities.iter().any(|capability| {
         capability.operation == operation as i32
+            && (operation != ExternalOperation::BoardMemberships || capability.provider == "Tdx")
             && capability.repository_admission == ExternalAdmissionState::Admitted as i32
             && capability.runtime_available
     })
@@ -938,10 +933,7 @@ mod tests {
             ),
             (
                 ExternalOperation::BoardMemberships,
-                &[
-                    ExternalOperation::BoardMemberships,
-                    ExternalOperation::BoardConstituents,
-                ][..],
+                &[ExternalOperation::BoardMemberships][..],
             ),
             (
                 ExternalOperation::LimitPools,
@@ -951,9 +943,37 @@ mod tests {
                 ][..],
             ),
         ] {
-            let rows = vec![capability(selected, ExternalAdmissionState::Admitted, true)];
-            assert!(capability_family_ready(&rows, family));
+            let mut row = capability(selected, ExternalAdmissionState::Admitted, true);
+            if selected == ExternalOperation::BoardMemberships {
+                row.provider = "Tdx".into();
+            }
+            assert!(capability_family_ready(&[row], family));
         }
+    }
+
+    #[test]
+    fn opening_requires_the_tdx_stock_to_board_direction() {
+        let (_, operations) = STATIC_OPENING_CAPABILITY_FAMILIES
+            .iter()
+            .find(|(family, _)| *family == "BoardMemberships")
+            .unwrap();
+        let mut row = capability(
+            ExternalOperation::BoardConstituents,
+            ExternalAdmissionState::Admitted,
+            true,
+        );
+        row.provider = "Tdx".into();
+        assert!(!capability_family_ready(
+            std::slice::from_ref(&row),
+            operations
+        ));
+        row.operation = ExternalOperation::BoardMemberships as i32;
+        assert!(capability_family_ready(
+            std::slice::from_ref(&row),
+            operations
+        ));
+        row.provider = "Eastmoney".into();
+        assert!(!capability_family_ready(&[row], operations));
     }
 
     #[test]

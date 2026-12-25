@@ -2329,6 +2329,139 @@ pub fn consensus(q: &QueryResult) -> Result<GatewayBatch<ConsensusData>, Gateway
     })
 }
 
+/// Windows TDX 每行携带独立证据。只接受与已认证批次一致的记录。
+fn tdx_board_rows(
+    q: &QueryResult,
+    schema: &str,
+    limit: usize,
+    cap: &'static str,
+) -> Result<(Vec<Value>, BatchEvidence), GatewayError> {
+    let ev = evidence_of(q, cap)?;
+    if !q.complete
+        || q.records.is_empty()
+        || q.records.len() > limit
+        || ev.provider != ProviderId::Tdx
+        || !matches!(&q.provenance,
+            crate::grpc_client::envelope::AcquisitionProvenance::ExternalMtlsAuthority(authority)
+                if authority.strip_prefix("grpc-mtls:").is_some_and(|host| !host.is_empty()))
+    {
+        return Err(err(cap, "TDX 板块批次来源、完整性或数量不符"));
+    }
+    let expected = record_evidence(&ev, q)?;
+    let mut rows = Vec::with_capacity(q.records.len());
+    for record in &q.records {
+        if record.schema != schema
+            || record.schema_version != 1
+            || record.content_type != CANONICAL_JSON_CONTENT_TYPE
+        {
+            return Err(err(cap, "TDX 板块记录 schema 不符"));
+        }
+        let row: Value =
+            serde_json::from_slice(&record.data).map_err(|e| err(cap, e.to_string()))?;
+        let evidence: SourceEvidence = serde::Deserialize::deserialize(&row["evidence"])
+            .map_err(|e| err(cap, e.to_string()))?;
+        if evidence != expected {
+            return Err(err(cap, "TDX 板块行与批次证据不一致"));
+        }
+        rows.push(row);
+    }
+    Ok((rows, ev))
+}
+
+fn tdx_board_identity(
+    row: &Value,
+    cap: &'static str,
+) -> Result<(BoardKind, String, String), GatewayError> {
+    let kind = parse_board_kind(&as_str(row, "category", cap)?, cap)?;
+    let name = as_str(row, "board_name", cap)?;
+    let code = as_str(row, "board_code", cap)?;
+    let prefix = match kind {
+        BoardKind::Concept => "tdx:concept:",
+        BoardKind::Industry => "tdx:industry:",
+        _ => return Err(err(cap, "TDX 板块分类不支持")),
+    };
+    if name.trim().is_empty()
+        || name.trim() != name
+        || code.strip_prefix(prefix) != Some(name.as_str())
+    {
+        return Err(err(cap, "TDX 板块编号、名称或分类不一致"));
+    }
+    Ok((kind, code, name))
+}
+
+pub(super) fn tdx_directory(
+    q: &QueryResult,
+    requested: BoardKind,
+    limit: u32,
+) -> Result<GatewayBatch<BoardDirectoryFact>, GatewayError> {
+    const CAP: &str = "BoardDirectory";
+    let (rows, evidence) = tdx_board_rows(q, "magic.market.board_definition", limit as usize, CAP)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut records = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (kind, code, name) = tdx_board_identity(&row, CAP)?;
+        let member_count = u32::try_from(as_u64(&row, "member_count", CAP)?)
+            .map_err(|_| err(CAP, "板块人数越界"))?;
+        if kind != requested || member_count == 0 || !seen.insert(code.clone()) {
+            return Err(err(CAP, "TDX 目录分类、人数或唯一性不符"));
+        }
+        records.push(BoardDirectoryFact {
+            code,
+            name,
+            kind,
+            member_count,
+            evidence: directory_evidence(&evidence, CAP)?,
+        });
+    }
+    Ok(GatewayBatch::Available { records, evidence })
+}
+
+pub(super) enum TdxLookup<'a> {
+    Stock(&'a str),
+    Board(&'a str, u32),
+}
+
+pub(super) fn tdx_memberships(
+    q: &QueryResult,
+    lookup: TdxLookup<'_>,
+) -> Result<GatewayBatch<BoardMembershipRecord>, GatewayError> {
+    let (cap, limit) = match lookup {
+        TdxLookup::Stock(_) => ("BoardMemberships", usize::MAX),
+        TdxLookup::Board(_, limit) => ("BoardConstituents", limit as usize),
+    };
+    let (rows, evidence) = tdx_board_rows(q, "magic.market.board_membership", limit, cap)?;
+    let mut records = Vec::with_capacity(rows.len());
+    let mut seen = std::collections::HashSet::new();
+    for row in rows {
+        let (kind, board_code, board_name) = tdx_board_identity(&row, cap)?;
+        let instrument: InstrumentId = serde::Deserialize::deserialize(&row["instrument"])
+            .map_err(|e| err(cap, e.to_string()))?;
+        let code = instrument.code();
+        if code.len() != 6
+            || !code.bytes().all(|b| b.is_ascii_digit())
+            || instrument_for(code, cap)? != instrument
+        {
+            return Err(err(cap, "TDX 板块成分证券身份不符"));
+        }
+        let valid = match lookup {
+            TdxLookup::Stock(requested) => requested == code && seen.insert(board_code.clone()),
+            TdxLookup::Board(requested, _) => {
+                requested == board_code && seen.insert(code.to_owned())
+            }
+        };
+        if !valid {
+            return Err(err(cap, "TDX 归属重复或与请求不符"));
+        }
+        records.push(BoardMembershipRecord {
+            instrument_code: code.to_owned(),
+            board_code,
+            board_name,
+            kind,
+        });
+    }
+    Ok(GatewayBatch::Available { records, evidence })
+}
+
 pub fn board_directory(q: &QueryResult) -> Result<GatewayBatch<BoardDirectoryFact>, GatewayError> {
     let capability = "BoardDirectory";
     let (parsed, ev) = parse_records_parts(q, capability)?;
@@ -6392,6 +6525,75 @@ mod tests {
         let mut diagnostic = mk_q(data, "Tdx", "tdx");
         diagnostic.diagnostic_blocker = "TEST_CODE_runtime_blocker".to_string();
         assert!(realtime_quotes(&diagnostic).is_err());
+    }
+
+    #[test]
+    fn windows_tdx_memberships_bind_both_directions_and_each_record_to_the_batch() {
+        let mut q = mk_q("[]", "Tdx", "");
+        q.source_at.clear();
+        let member = |exchange: &str, batch: &str| CanonicalRecord {
+            schema: "magic.market.board_membership".into(),
+            schema_version: 1,
+            content_type: CANONICAL_JSON_CONTENT_TYPE.into(),
+            data: serde_json::to_vec(&serde_json::json!({
+                "board_code":"tdx:concept:白酒概念", "board_name":"白酒概念", "category":"Concept",
+                "instrument":{"exchange":exchange,"code":"600519","asset_class":"Equity"},
+                "evidence":{"provider":"Tdx","source_at":null,
+                    "observed_at":"2026-08-15T10:00:00+08:00","batch_id":batch}
+            }))
+            .unwrap(),
+        };
+        let read = |q: &QueryResult| tdx_memberships(q, TdxLookup::Stock("600519"));
+        q.records = vec![member("Shanghai", "b-1")];
+        assert!(read(&q).is_err());
+        q.provenance = AcquisitionProvenance::ExternalMtlsAuthority("grpc-mtls:test".into());
+        let batch = read(&q).unwrap();
+        assert_eq!(batch.evidence().source_at, None);
+        assert_eq!(batch.records()[0].kind, BoardKind::Concept);
+        let board =
+            |q: &QueryResult| tdx_memberships(q, TdxLookup::Board("tdx:concept:白酒概念", 100));
+        assert_eq!(board(&q).unwrap().records()[0].instrument_code, "600519");
+        assert!(tdx_memberships(&q, TdxLookup::Stock("000001")).is_err());
+        assert!(tdx_memberships(&q, TdxLookup::Board("tdx:industry:白酒概念", 100)).is_err());
+        q.records.push(member("Shanghai", "b-1"));
+        assert!(read(&q).is_err() && board(&q).is_err());
+        q.records = vec![member("Shenzhen", "b-1")];
+        assert!(read(&q).is_err());
+        q.records = vec![member("Shanghai", "other")];
+        assert!(read(&q).is_err());
+        q.records = vec![member("Shanghai", "b-1")];
+        q.complete = false;
+        assert!(read(&q).is_err());
+        q.complete = true;
+        q.selected_provider = "Eastmoney".into();
+        assert!(read(&q).is_err());
+    }
+
+    #[test]
+    fn windows_tdx_directory_requires_exact_kind_identity_and_positive_counts() {
+        let mut q = mk_q("[]", "Tdx", "");
+        q.provenance = AcquisitionProvenance::ExternalMtlsAuthority("grpc-mtls:test".into());
+        q.source_at.clear();
+        q.records[0].schema = "magic.market.board_definition".into();
+        let data = |name: &str, n: u32| {
+            serde_json::to_vec(&serde_json::json!({
+            "board_code":"tdx:concept:白酒概念","board_name":name,"category":"Concept","member_count":n,
+            "evidence":{"provider":"Tdx","source_at":null,
+                "observed_at":"2026-08-15T10:00:00+08:00","batch_id":"b-1"}
+        })).unwrap()
+        };
+        let read = |q: &QueryResult| tdx_directory(q, BoardKind::Concept, 4000);
+        q.records[0].data = data("白酒概念", 49);
+        assert_eq!(read(&q).unwrap().records()[0].member_count, 49);
+        assert!(tdx_directory(&q, BoardKind::Industry, 4000).is_err());
+        assert!(tdx_directory(&q, BoardKind::Concept, 0).is_err());
+        q.records.push(q.records[0].clone());
+        assert!(read(&q).is_err());
+        q.records.pop();
+        q.records[0].data = data("白酒概念", 0);
+        assert!(read(&q).is_err());
+        q.records[0].data = data("白酒", 49);
+        assert!(read(&q).is_err());
     }
 
     #[test]
