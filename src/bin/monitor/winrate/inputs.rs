@@ -158,14 +158,18 @@ fn boards(
         "WITH confirmed AS (
             SELECT json_extract(value,'$[0]') name,json_extract(value,'$[1]') id,
                    json_extract(value,'$[2]') expected FROM json_each(?1)
-         ), peers AS MATERIALIZED (
-            SELECT c.name,c.id,c.expected,m.instrument_code,d.pct_chg,
-                COUNT(*) OVER (PARTITION BY c.id) total,
-                RANK() OVER (PARTITION BY c.id ORDER BY d.pct_chg DESC) position
+         ), members AS MATERIALIZED (
+            SELECT c.name,c.id,c.expected,m.instrument_code,
+                   COUNT(*) OVER (PARTITION BY c.id) recorded
             FROM confirmed c CROSS JOIN board_member_snapshot m ON m.board_code=c.id
                 AND m.board_name=c.name AND m.trade_date=?2
-            CROSS JOIN stock_daily d ON d.date=?2 AND d.code=m.instrument_code
-            WHERE d.is_suspended=0 AND d.volume>0 AND d.pct_chg IS NOT NULL)
+         ), peers AS MATERIALIZED (
+            SELECT m.name,m.id,m.expected,m.instrument_code,d.pct_chg,
+                COUNT(*) OVER (PARTITION BY m.id) total,
+                RANK() OVER (PARTITION BY m.id ORDER BY d.pct_chg DESC) position
+            FROM members m CROSS JOIN stock_daily d ON d.date=?2 AND d.code=m.instrument_code
+            WHERE m.recorded=m.expected
+              AND d.is_suspended=0 AND d.volume>0 AND d.pct_chg IS NOT NULL)
          SELECT p.instrument_code,p.name,r.change_pct strength,p.pct_chg change_pct,p.position,p.total
          FROM peers p JOIN board_ranking_daily r ON r.trade_date=?2 AND r.board_name=p.name
          WHERE p.instrument_code IN (SELECT value FROM json_each(?3))
@@ -416,6 +420,13 @@ mod tests {
             assert_eq!((row.strength, row.change_pct), (2., 3.));
         }
         assert!(boards(&mut db, "2026-12-24", &codes, file.path()).is_err());
+
+        // 多出的成分即使停牌也说明快照与本轮清单不一致，只排除该板块。
+        db.batch_execute("INSERT INTO board_member_snapshot VALUES('BK1','一','2026-12-25','D')")
+            .unwrap();
+        let found = boards(&mut db, day, &codes, file.path()).unwrap();
+        assert_eq!(found["A"].name, "二");
+        assert!(!found.contains_key("C"));
     }
 
     #[test]

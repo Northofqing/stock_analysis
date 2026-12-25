@@ -21,7 +21,7 @@ ACCEPTANCE = REPO / "scripts" / "ticket_acceptance_check.py"
 
 
 def recent_trading_dates(db: Path, count: int) -> list[str]:
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
     try:
         rows = con.execute(
             "SELECT DISTINCT date FROM stock_daily ORDER BY date DESC LIMIT ?",
@@ -32,12 +32,48 @@ def recent_trading_dates(db: Path, count: int) -> list[str]:
     return [row[0] for row in rows]
 
 
+def summarize(proc: subprocess.CompletedProcess) -> dict:
+    """逐日检查只有在全部步骤结束后才输出 JSON。崩溃、参数错误和结果矛盾均阻断验收。"""
+    try:
+        rows = json.loads(proc.stdout)
+    except ValueError:
+        rows = []
+    if not isinstance(rows, list) or not all(
+        isinstance(row, dict) and row.get("status") in ("PASS", "FAIL", "PENDING")
+        and isinstance(row.get("name"), str) and isinstance(row.get("detail"), str)
+        for row in rows
+    ):
+        rows = []
+
+    def line(row):
+        return f"{row['status']:7} {row['name']}: {row['detail']}"
+
+    failed = [row for row in rows if row["status"] == "FAIL"]
+    external = [line(row) for row in failed if row.get("external") is True]
+    completed = bool(rows) and proc.returncode == int(bool(failed))
+    tail = [line(row) for row in rows] if rows else proc.stdout.splitlines()
+    tail.extend(proc.stderr.splitlines())
+    if not completed:
+        tail.append(f"逐日检查未正常完成（退出码 {proc.returncode}）")
+    return {
+        "passed": completed and not failed,
+        "local_passed": completed and len(failed) == len(external),
+        "external": external,
+        "pass": sum(row["status"] == "PASS" for row in rows),
+        "fail": len(failed),
+        "pending": sum(row["status"] == "PENDING" for row in rows),
+        "tail": tail[-8:],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True, help="运行根")
     parser.add_argument("--days", type=int, default=3)
-    parser.add_argument("--date", default=None, help="只跑指定日期（可重复用 --days）")
+    parser.add_argument("--date", default=None, help="仅检查指定日期，忽略天数")
     args = parser.parse_args()
+    if args.days < 1:
+        parser.error("--days 必须大于零")
 
     root = Path(args.root).expanduser().resolve()
     db = root / "data" / "stock_analysis.db"
@@ -51,51 +87,30 @@ def main() -> int:
         return 2
 
     results = []
-    all_pass = True
+    requested = 1 if args.date else args.days
+    all_pass = len(dates) == requested
+    if not all_pass:
+        print(f"交易日不足：实际 {len(dates)}，要求 {requested}", file=sys.stderr)
     for date in dates:
         proc = subprocess.run(
-            [sys.executable, str(ACCEPTANCE), "--root", str(root), "--date", date],
+            [sys.executable, str(ACCEPTANCE), "--root", str(root), "--date", date, "--json"],
             text=True,
             capture_output=True,
         )
-        output = (proc.stdout or "") + (proc.stderr or "")
-        statuses = [
-            line.split()[0]
-            for line in output.splitlines()
-            if line.startswith(("PASS", "FAIL", "PENDING"))
-        ]
-        fail_lines = [line for line in output.splitlines() if line.startswith("FAIL")]
-        external = [
-            line
-            for line in fail_lines
-            if any(marker in line for marker in ("OrderBook", "provider=", "GrpcBridge data gateway failed"))
-        ]
-        local_fail = len(fail_lines) - len(external)
-        passed = proc.returncode == 0
-        local_passed = local_fail == 0
-        all_pass = all_pass and local_passed
-        results.append(
-            {
-                "date": date,
-                "passed": passed,
-                "local_passed": local_passed,
-                "external": external,
-                "pass": statuses.count("PASS"),
-                "fail": len(fail_lines),
-                "pending": statuses.count("PENDING"),
-                "tail": output.strip().splitlines()[-8:],
-            }
-        )
-        label = "PASS" if passed else ("EXTERNAL" if local_passed else "FAIL")
+        result = summarize(proc)
+        results.append({"date": date, **result})
+        all_pass = all_pass and result["local_passed"]
+        label = "PASS" if result["passed"] else ("EXTERNAL" if result["local_passed"] else "FAIL")
         print(
-            f"{date} {label} "
-            f"(pass={statuses.count('PASS')} fail={len(fail_lines)} "
-            f"external={len(external)} pending={statuses.count('PENDING')})"
+            f"{date} {label} (pass={result['pass']} fail={result['fail']} "
+            f"external={len(result['external'])} pending={result['pending']})"
         )
+        if not result["local_passed"] and not result["fail"]:
+            print("\n".join(result["tail"]), file=sys.stderr)
 
     record = {
         "checked_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "days": args.days,
+        "days": requested,
         "all_pass": all_pass,
         "results": results,
     }

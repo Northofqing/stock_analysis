@@ -18,6 +18,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -32,7 +33,7 @@ DB = RUNTIME / "data" / "stock_analysis.db"
 
 
 def db_ro() -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    return sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)
 
 
 def prev_trading_date(conn: sqlite3.Connection, date: str) -> str | None:
@@ -40,12 +41,6 @@ def prev_trading_date(conn: sqlite3.Connection, date: str) -> str | None:
         "SELECT MAX(date) FROM stock_daily WHERE date < ?", (date,)
     ).fetchone()
     return row[0] if row and row[0] else None
-
-
-def check(name: str, ok: bool | None, detail: str) -> str:
-    status = "PASS" if ok is True else ("FAIL" if ok is False else "PENDING")
-    print(f"{status:7} {name}: {detail}")
-    return status
 
 
 def bundle_counts(date: str) -> dict[str, int]:
@@ -91,10 +86,7 @@ def push_bodies(date: str) -> dict[str, list[str]]:
     """按推送正文归类。注意：push_log 目录名是**推送日期**，不是业务日——
     明日计划/明日观察池这类收盘后才生成的消息可能落在次日目录，因此同时扫 T 和 T+1。
     """
-    try:
-        next_day = (datetime.strptime(date, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
-    except ValueError:
-        next_day = date
+    next_day = (datetime.fromisoformat(date) + timedelta(days=1)).date().isoformat()
     grouped: dict[str, list[str]] = {}
     for day in (date, next_day):
         base = RUNTIME / "data" / "push_log" / day
@@ -111,7 +103,7 @@ def push_bodies(date: str) -> dict[str, list[str]]:
             # 首行若写了日期，就必须是本次业务日：push_log 目录是推送日，
             # 明日计划等跨日消息会落在次日目录，不能按目录日期归属。
             first_line_dates = re.findall(r"\d{4}-\d{2}-\d{2}", lines[0])
-            if first_line_dates and date not in first_line_dates:
+            if (day != date or first_line_dates) and date not in first_line_dates:
                 continue
             grouped.setdefault(classify_push(lines[0]), []).append(text)
     return grouped
@@ -134,38 +126,26 @@ def durable_bodies(date: str, marker: str) -> list[str]:
     return bodies
 
 
-def delivery_presence(push_kind: str, date: str) -> int:
-    """durable_delivery 里某类推送当日的决策条数（正文不落库，只能证明投递发生过）。"""
-    path = RUNTIME / "data" / "durable_delivery.sqlite3"
-    if not path.exists():
-        return -1
-    try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        row = conn.execute(
-            "SELECT COUNT(*) FROM delivery_decisions WHERE push_kind=? AND business_date=?",
-            (push_kind, date),
-        ).fetchone()
-        conn.close()
-        return int(row[0]) if row else 0
-    except sqlite3.Error:
-        return -1
+def delivery_evidence(kind: str, date: str, template: str | None = None) -> str:
+    """渲染、决策与确认送达不能相互替代。缺库或未知 schema 无法证明零条。"""
+    def count(filename: str, sql: str, key: str) -> str:
+        path = RUNTIME / "data" / filename
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                return f" {db.execute(sql, (key, date)).fetchone()[0]} 条"
+        except sqlite3.Error as error:
+            print(f"{filename} 无法读取: {error}", file=sys.stderr)
+            return "未知"
 
-
-def analytics_presence(template_id: str, date: str) -> int:
-    """push_analytics 里某模板当日的渲染条数（含 rendered_len，可看正文长度是否变化）。"""
-    path = RUNTIME / "data" / "push_analytics.db"
-    if not path.exists():
-        return -1
-    try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        row = conn.execute(
-            "SELECT COUNT(*) FROM push_analytics WHERE template_id=? AND substr(ts,1,10)=?",
-            (template_id, date),
-        ).fetchone()
-        conn.close()
-        return int(row[0]) if row else 0
-    except sqlite3.Error:
-        return -1
+    sent = count("durable_delivery.sqlite3",
+                 "SELECT COUNT(*) FROM delivery_decisions "
+                 "WHERE push_kind=? AND business_date=? AND state='Delivered'", kind)
+    if not template:
+        return f"{kind} 确认送达{sent}"
+    renders = count("push_analytics.db",
+                    "SELECT COUNT(*) FROM push_analytics WHERE template_id=? AND substr(ts,1,10)=?",
+                    template)
+    return f"{template} 渲染{renders}，确认送达{sent}"
 
 
 def main() -> int:
@@ -174,6 +154,7 @@ def main() -> int:
     parser.add_argument("--date", default=None)
     parser.add_argument("--phase", choices=["open", "close", "all"], default="all")
     parser.add_argument("--root", type=Path, default=RUNTIME)
+    parser.add_argument("--json", action="store_true", help="仅在检查完成后输出逐项 JSON 结果")
     args = parser.parse_args()
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     today = now.date().isoformat()
@@ -185,20 +166,27 @@ def main() -> int:
         parser.error("--date 需要有效日期 YYYY-MM-DD")
     if day.isoformat() != args.date:
         parser.error("--date 请使用 YYYY-MM-DD")
-    RUNTIME = args.root
+    RUNTIME = args.root.expanduser().resolve()
     DB = RUNTIME / "data" / "stock_analysis.db"
     if not DB.exists():
-        print(f"FAIL    主库不存在: {DB}")
+        print(f"FAIL    主库不存在: {DB}", file=sys.stderr if args.json else sys.stdout)
         return 1
 
-    statuses: list[str] = []
+    checks = []
+
+    def check(name: str, ok: bool | None, detail: str, *, external: bool = False) -> None:
+        status = "PASS" if ok is True else ("FAIL" if ok is False else "PENDING")
+        checks.append({"status": status, "name": name, "detail": detail, "external": external})
+        if not args.json:
+            print(f"{status:7} {name}: {detail}")
+
     future = args.date > today
     # 非交易日（周末，或过去某日没有日线）→ 所有按时间表检查一律 PENDING，
     # 避免把“周末没有竞价/没有日线”报成 FAIL。
     if day.weekday() >= 5:
         non_trading = True
     elif args.date < today:
-        probe = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+        probe = db_ro()
         try:
             rows = probe.execute(
                 "SELECT COUNT(*) FROM stock_daily WHERE date=?", (args.date,)
@@ -222,7 +210,7 @@ def main() -> int:
             capture_output=True,
             text=True,
         ).stdout.strip()
-        statuses.append(check("monitor 进程", bool(running), f"pid={running or '无'}"))
+        check("monitor 进程", bool(running), f"pid={running or '无'}")
 
         # 2) 证据包（按 occurrence 分类）
         counts = bundle_counts(args.date)
@@ -230,38 +218,32 @@ def main() -> int:
         evidence_ok: bool | None = (
             True if total > 0 else (None if (future or pending_before("1500")) else False)
         )
-        statuses.append(
-            check(
-                "6.3 证据包",
-                evidence_ok,
-                f"P01={counts['01_p01']} 竞价={counts['02_auction']} 触发={counts['03_trigger']} 其他={counts['other']}",
-            )
+        check(
+            "6.3 证据包",
+            evidence_ok,
+            f"P01={counts['01_p01']} 竞价={counts['02_auction']} 触发={counts['03_trigger']} 其他={counts['other']}",
         )
 
         # 3) 09:25 竞价推送 marker
         marker = RUNTIME / "data" / "auction_price" / args.date
         detail = marker.read_text(encoding="utf-8").strip() if marker.exists() else "无 marker"
-        statuses.append(
-            check(
-                "09:25 竞价推送",
-                marker.exists() if not pending_before("0926") else None,
-                detail[:160],
-            )
+        check(
+            "09:25 竞价推送",
+            marker.exists() if not pending_before("0926") else None,
+            detail[:160],
         )
 
         # 4) 15:40 补跑（上一交易日 marker）
         prev = prev_trading_date(conn, args.date)
         if prev is None:
-            statuses.append(check("淘汰补跑", None, "找不到上一交易日"))
+            check("淘汰补跑", None, "找不到上一交易日")
         else:
             evict = RUNTIME / "data" / "ticket_eviction" / prev
             detail = evict.read_text(encoding="utf-8").strip() if evict.exists() else f"无 {prev} marker"
-            statuses.append(
-                check(
-                    "淘汰补跑（上一交易日）",
-                    evict.exists(),
-                    detail,
-                )
+            check(
+                "淘汰补跑（上一交易日）",
+                evict.exists(),
+                detail,
             )
 
         # 5) 当日淘汰事件数
@@ -269,24 +251,20 @@ def main() -> int:
             "SELECT COUNT(*) FROM ticket_event WHERE event_kind='evicted' AND date(event_at)=date(?)",
             (args.date,),
         ).fetchone()[0]
-        statuses.append(
-            check(
-                "当日淘汰事件",
-                evicted > 0 if not pending_before("2145") else None,
-                f"evicted={evicted}",
-            )
+        check(
+            "当日淘汰事件",
+            evicted > 0 if not pending_before("2145") else None,
+            f"evicted={evicted}",
         )
 
         # 6) 日线覆盖
         daily = conn.execute(
             "SELECT COUNT(*) FROM stock_daily WHERE date=?", (args.date,)
         ).fetchone()[0]
-        statuses.append(
-            check(
-                "当日日线覆盖",
-                daily >= 800 if not pending_before("2300") else None,
-                f"{daily} 行（阈值 800）",
-            )
+        check(
+            "当日日线覆盖",
+            daily >= 800 if not pending_before("2300") else None,
+            f"{daily} 行（阈值 800）",
         )
 
         # 7) 11-16 新增验收点：push_log 正文（带日期，最可靠）+ 日志 + marker
@@ -297,10 +275,11 @@ def main() -> int:
 
         def report(name: str, texts: list[str], predicate, detail_ok: str, detail_bad: str) -> None:
             if not texts:
-                statuses.append(check(name, None, "当日无该类推送"))
+                check(name, None, "当日无该类推送")
                 return
-            ok = predicate("\n".join(texts))
-            statuses.append(check(name, ok, f"{len(texts)} 条：{detail_ok if ok else detail_bad}"))
+            bad = sum(not predicate(text) for text in texts)
+            detail = f"{bad} 条{detail_bad}" if bad else detail_ok
+            check(name, bad == 0, f"{len(texts)} 条：{detail}")
 
         report(
             "09:25 竞价参考价正文",
@@ -310,16 +289,14 @@ def main() -> int:
             "缺参考价或 T+1 提示",
         )
         trend = bodies.get("auction_trend", [])
-        auction_text = "\n".join(bodies.get("auction_0925", []))
-        if "趋势型" in auction_text and "只读复核" in auction_text:
-            statuses.append(check("09:25 趋势型只读复核", True, "竞价正文含趋势型只读复核段"))
+        auctions = bodies.get("auction_0925", [])
+        if any("趋势型" in text and "只读复核" in text for text in auctions):
+            check("09:25 趋势型只读复核", True, "竞价正文含趋势型只读复核段")
         else:
-            statuses.append(
-                check(
-                    "09:25 趋势型只读复核",
-                    True if trend else None,
-                    f"独立段 {len(trend)} 条；竞价正文含只读复核={'只读复核' in auction_text}",
-                )
+            check(
+                "09:25 趋势型只读复核",
+                True if trend else None,
+                f"独立推送 {len(trend)} 条，竞价正文未含完整复核段",
             )
         if bodies.get("holding_plan"):
             report(
@@ -330,14 +307,10 @@ def main() -> int:
                 "缺技术退出参考行",
             )
         else:
-            delivered = max(analytics_presence("holding_plan", args.date),
-                            delivery_presence("HoldingPlan", args.date))
-            statuses.append(
-                check(
-                    "持仓技术退出参考（投递侧）",
-                    None,
-                    f"holding_plan 模板当日投递 {delivered} 条；正文不写 push_log，文案需看飞书",
-                )
+            check(
+                "持仓技术退出参考（投递侧）",
+                None,
+                delivery_evidence("HoldingPlan", args.date, "holding_plan") + "；无本地正文，文案需看飞书",
             )
         volume = bodies.get("auction_volume", [])
         if not volume and log_is_current:
@@ -345,29 +318,21 @@ def main() -> int:
             volume = durable_bodies(args.date, "竞价热点量能")
         if volume:
             zone_lines = sum(t.count("└ 观察池参考区间") for t in volume)
-            statuses.append(
-                check(
-                    "P-02 观察池参考区间",
-                    True if zone_lines else None,
-                    f"{len(volume)} 条量能推送；区间行={zone_lines}（榜内无观察池票则为 0）",
-                )
+            check(
+                "P-02 观察池参考区间",
+                True if zone_lines else None,
+                f"{len(volume)} 条量能推送；区间行={zone_lines}（榜内无观察池票则为 0）",
             )
         else:
             failed = re.findall(r"\[竞价\]\[P-02\].*未投递.*", log)
-            delivered = max(analytics_presence("auction_volume", args.date),
-                            delivery_presence("AuctionVolume", args.date))
             if failed and log_is_current:
-                statuses.append(
-                    check("P-02 观察池参考区间", False, f"今日 P-02 未投递：{failed[-1][:120]}")
-                )
+                check("P-02 观察池参考区间", False, f"今日 P-02 未投递：{failed[-1][:120]}")
             else:
-                statuses.append(
-                    check(
-                        "P-02 观察池参考区间",
-                        None,
-                        f"无 push_log 正文；auction_volume 模板当日渲染 {delivered} 条，"
-                        + ("区间行需看飞书" if log_is_current else "日志无日期，历史日不判"),
-                    )
+                check(
+                    "P-02 观察池参考区间",
+                    None,
+                    delivery_evidence("AuctionVolume", args.date, "auction_volume") + "；无本地正文，"
+                    + ("区间行需看飞书" if log_is_current else "日志无日期，历史日不判"),
                 )
         report(
             "明日计划参考语义",
@@ -387,20 +352,21 @@ def main() -> int:
                 "缺指标行",
             )
         else:
-            delivered = delivery_presence("TomorrowWatch", args.date)
-            statuses.append(
-                check(
-                    "R-07 日线指标行（投递侧）",
-                    None,
-                    f"TomorrowWatch 当日决策 {delivered} 条；正文不写 push_log",
-                )
+            check(
+                "R-07 日线指标行（投递侧）",
+                None,
+                delivery_evidence("TomorrowWatch", args.date) + "；无本地正文",
             )
         report(
             "突破确认参考语义",
             bodies.get("candidate_triggered", []),
-            lambda t: "参考区间" in t and "非自动买入" in t,
-            "含参考区间与非自动买入",
-            "缺参考语义",
+            # TriggerHit::range_label 在区间收窄为单价时使用提案参考价或回踩触发位。
+            # “站上触发位”仅描述突破条件，本身不能代替提案参考。
+            lambda t: "非自动买入" in t and (
+                "参考区间" in t or re.search(r"(?:提案参考价|(?:进入|高于|低于)触发位) \d+\.\d{2}", t)
+            ),
+            "含区间或单价参考与非自动买入提示",
+            "缺价格参考或非自动买入提示",
         )
         intraday = bodies.get("intraday_watch", [])
         if intraday:
@@ -410,15 +376,13 @@ def main() -> int:
                 for code in set(rx_code.findall(text)):
                     per_code[code] = per_code.get(code, 0) + 1
             worst = max(per_code.items(), key=lambda kv: kv[1]) if per_code else ("-", 0)
-            statuses.append(
-                check(
-                    "定向监控每日上限",
-                    worst[1] <= 4,
-                    f"单票最多 {worst[0]}={worst[1]} 条（上限 4）",
-                )
+            check(
+                "定向监控每日上限",
+                worst[1] <= 4,
+                f"单票最多 {worst[0]}={worst[1]} 条（上限 4）",
             )
         else:
-            statuses.append(check("定向监控每日上限", None, "当日无定向监控推送"))
+            check("定向监控每日上限", None, "当日无定向监控推送")
 
         minute_dir = RUNTIME / "data" / "minute_review"
         markers = sorted(minute_dir.glob(f"{args.date}-*.done")) if minute_dir.is_dir() else []
@@ -429,15 +393,13 @@ def main() -> int:
             text for texts in bodies.values() for text in texts if "多周期只读" in text
         ]
         zero_signal = re.search(r"\[多周期\].*(?:无共振信号|有信号=0\b)", log) is not None
-        statuses.append(
-            check(
-                "7.4 盘中多周期槽位",
-                True
-                if multi_push or (markers and zero_signal)
-                else (None if pending_before("1430") else False),
-                f"marker={[m.name for m in markers]} 日志={slot_logs} 条 投递={len(multi_push)} 条"
-                + ("（零信号）" if zero_signal and markers else ""),
-            )
+        check(
+            "7.4 盘中多周期槽位",
+            True
+            if multi_push or (markers and zero_signal)
+            else (None if pending_before("1430") else False),
+            f"marker={[m.name for m in markers]} 日志={slot_logs} 条 投递={len(multi_push)} 条"
+            + ("（零信号）" if zero_signal and markers else ""),
         )
 
         fundamental = RUNTIME / "data" / "fundamentals" / args.date
@@ -445,20 +407,18 @@ def main() -> int:
         active = conn.execute(
             "SELECT COUNT(*) FROM ticket_lifecycle WHERE close_date IS NULL"
         ).fetchone()[0]
-        statuses.append(
-            check(
-                "6.6 财务预取缓存",
-                cached > 0 if not pending_before("1700") else None,
-                f"缓存 {cached} 只 / 活跃票 {active} 只",
-            )
+        check(
+            "6.6 财务预取缓存",
+            cached > 0 if not pending_before("1700") else None,
+            f"缓存 {cached} 只 / 活跃票 {active} 只",
         )
 
         board_ok, board_detail = ticket_readiness.board_coverage(RUNTIME / "data", args.date)
-        statuses.append(check(
+        check(
             "B2 收盘板块成分",
             None if pending_before("2150") else board_ok,
             board_detail,
-        ))
+        )
 
         news = conn.execute(
             "SELECT COUNT(*) FROM news_ai_assessment WHERE date(created_at)=? "
@@ -474,21 +434,17 @@ def main() -> int:
             if cand
             else ""
         )
-        statuses.append(
-            check(
-                "B1 新闻股票级评估",
-                news > 0 if not pending_before("1500") else None,
-                f"target_code 非空 {news} 条{cand_note}",
-            )
+        check(
+            "B1 新闻股票级评估",
+            news > 0 if not pending_before("1500") else None,
+            f"target_code 非空 {news} 条{cand_note}",
         )
 
         dual = len(re.findall(r"\[票状态\]\[dual\]", log))
-        statuses.append(
-            check(
-                "12.4.7 双读日志已移除",
-                (dual == 0) if log_is_current else None,
-                f"出现 {dual} 次" if log_is_current else "日志无日期，历史日不判",
-            )
+        check(
+            "12.4.7 双读日志已移除",
+            (dual == 0) if log else None,
+            f"出现 {dual} 次" if log else "缺少可归属当日的日志",
         )
 
         providers = re.findall(r"\[盘口\] 09:25 验证 provider=(\S+)", log)
@@ -504,17 +460,17 @@ def main() -> int:
             book_ok = providers[-1].lower().startswith("tencent")
         else:
             book_ok = bridge_ok > 0
-        statuses.append(
-            check(
-                "09:25 OrderBook 五档验证",
-                book_ok,
-                f"provider={providers[-1] if providers else '无 09:25 成功行'}"
-                + (f"；连续竞价成功 {bridge_ok} 次" if bridge_ok else "")
-                + (f"；09:25 失败={book_fail[-1]}" if book_fail else ""),
-            )
+        check(
+            "09:25 OrderBook 五档验证",
+            book_ok,
+            f"provider={providers[-1] if providers else '无 09:25 成功行'}"
+            + (f"；连续竞价成功 {bridge_ok} 次" if bridge_ok else "")
+            + (f"；09:25 失败={book_fail[-1]}" if book_fail else ""),
+            # 缺日志无法归因，只有取得 provider 响应或明确失败行时才标记外部问题。
+            external=book_ok is False and bool(providers or book_fail),
         )
 
-        # 8) 审计脚本（有包才跑）
+        # 8) 无包时不对审计结论作判定
         audit = subprocess.run(
             [sys.executable, str(Path(__file__).resolve().parent / "ticket_decision_evidence_audit.py"),
              "--root", str(RUNTIME), "--date", args.date, "--no-report"],
@@ -523,19 +479,17 @@ def main() -> int:
         )
         audit_ok = audit.returncode == 0
         tail = (audit.stdout or audit.stderr).strip().splitlines()
-        statuses.append(
-            check(
-                "6.9 证据审计",
-                audit_ok if (not future and total > 0) else None,
-                tail[-1] if tail else "无输出",
-            )
+        check(
+            "6.9 证据审计",
+            audit_ok if (not future and total > 0) else None,
+            tail[-1] if tail else "无输出",
         )
     finally:
         conn.close()
 
-    if "FAIL" in statuses:
-        return 1
-    return 0
+    if args.json:
+        print(json.dumps(checks, ensure_ascii=False))
+    return int(any(item["status"] == "FAIL" for item in checks))
 
 
 if __name__ == "__main__":
