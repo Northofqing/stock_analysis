@@ -168,16 +168,6 @@ def analytics_presence(template_id: str, date: str) -> int:
         return -1
 
 
-def log_tail(limit_mb: int = 64) -> str:
-    path = RUNTIME / "logs" / "monitor-launchd.stderr.log"
-    if not path.exists():
-        return ""
-    size = path.stat().st_size
-    with path.open("rb") as handle:
-        handle.seek(max(0, size - limit_mb * 1024 * 1024))
-        return handle.read().decode("utf-8", "replace")
-
-
 def main() -> int:
     global RUNTIME, DB
     parser = argparse.ArgumentParser()
@@ -301,8 +291,9 @@ def main() -> int:
 
         # 7) 11-16 新增验收点：push_log 正文（带日期，最可靠）+ 日志 + marker
         bodies = push_bodies(args.date)
-        log = log_tail()
         log_is_current = args.date == today
+        log = (ticket_readiness.today_evidence(ticket_readiness.monitor_log(RUNTIME), day)
+               if log_is_current else "")
 
         def report(name: str, texts: list[str], predicate, detail_ok: str, detail_bad: str) -> None:
             if not texts:
@@ -437,9 +428,7 @@ def main() -> int:
         multi_push = [
             text for texts in bodies.values() for text in texts if "多周期只读" in text
         ]
-        zero_signal = any(
-            marker in log for marker in ("无共振信号", "有信号=0", "有信号=0，")
-        )
+        zero_signal = re.search(r"\[多周期\].*(?:无共振信号|有信号=0\b)", log) is not None
         statuses.append(
             check(
                 "7.4 盘中多周期槽位",
@@ -506,27 +495,15 @@ def main() -> int:
         book_fail = re.findall(r"\[盘口\] 09:25 验证失败: (.{0,80})", log)
         # 09:25 是集合竞价刚结束，腾讯五档尚未生成，失败属时点问题；
         # 连续竞价（09:30 后）的桥审计成功同样能证明 capability 可用。
-        bridge_ok = 0
-        bridge_log = RUNTIME / "logs" / "grpc-market-server.stderr.log"
-        if bridge_log.is_file():
-            bridge_ok = sum(
-                1
-                for line in bridge_log.read_text(encoding="utf8", errors="replace").splitlines()
-                if args.date in line
-                and "MarketOrderBooks" in line
-                and "outcome=available" in line
-                and "provider=Tencent" in line
-            )
+        bridge_ok = ticket_readiness.book_observations(
+            RUNTIME / "logs" / "grpc-market-server.stderr.log", day
+        )
         if not log_is_current or pending_before("0926"):
             book_ok: bool | None = None
         elif providers:
             book_ok = providers[-1].lower().startswith("tencent")
-        elif bridge_ok > 0:
-            book_ok = True
-        elif book_fail:
-            book_ok = False
         else:
-            book_ok = False
+            book_ok = bridge_ok > 0
         statuses.append(
             check(
                 "09:25 OrderBook 五档验证",

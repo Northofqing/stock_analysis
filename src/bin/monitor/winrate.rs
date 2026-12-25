@@ -533,9 +533,9 @@ fn tick() -> Result<()> {
         }
         return Ok(());
     }
-    let mut info = HashMap::new();
+    let requested: Vec<_> = rows.iter().map(|r| r.code.clone()).collect();
     let mut bars = HashMap::new();
-    {
+    let mut info = {
         let mut db = DatabaseManager::try_get()
             .ok_or("DB not initialized")?
             .get_conn()
@@ -548,16 +548,10 @@ fn tick() -> Result<()> {
                 Err(e) => log::warn!("[胜率对照] {code} {e}"),
             }
         }
-        for r in &rows {
-            info.insert(
-                r.code.clone(),
-                inputs::Quality::load(&mut db, day, &prev_date, &r.code),
-            );
-        }
-    }
+        inputs::Quality::load_batch(&mut db, day, &prev_date, &requested)
+    };
     let mut flows = HashMap::new();
-    if !rows.is_empty() {
-        let requested: Vec<_> = rows.iter().map(|r| r.code.clone()).collect();
+    if !requested.is_empty() {
         match stock_analysis::data_gateway::grpc_source::bridge_for("MoneyFlows")
             .and_then(|b| b.money_flows(&requested))
         {

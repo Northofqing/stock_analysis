@@ -135,35 +135,55 @@ pub(super) struct Board {
     #[diesel(sql_type=BigInt)]
     total: i64,
 }
-fn board(db: &mut SqliteConnection, prev: &str, code: &str) -> Result<Option<Board>> {
-    let path = format!("data/board_coverage/{prev}.json");
+
+fn boards(
+    db: &mut SqliteConnection,
+    prev: &str,
+    codes: &[String],
+    path: &Path,
+) -> Result<HashMap<String, Board>> {
+    #[derive(QueryableByName)]
+    struct Ranked {
+        #[diesel(sql_type = Text)]
+        instrument_code: String,
+        #[diesel(embed)]
+        board: Board,
+    }
+
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let cov: Coverage = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
     cov.require_ready(prev)?;
-    diesel::sql_query(
+    // 先按已确认的板块查全体同业。物化一次排名，再筛候选，避免对每个榜单行重算窗口。
+    let rows: Vec<Ranked> = diesel::sql_query(
         "WITH confirmed AS (
             SELECT json_extract(value,'$[0]') name,json_extract(value,'$[1]') id,
                    json_extract(value,'$[2]') expected FROM json_each(?1)
-         ), peers AS (
+         ), peers AS MATERIALIZED (
             SELECT c.name,c.id,c.expected,m.instrument_code,d.pct_chg,
                 COUNT(*) OVER (PARTITION BY c.id) total,
                 RANK() OVER (PARTITION BY c.id ORDER BY d.pct_chg DESC) position
-            FROM confirmed c JOIN board_member_snapshot m ON m.board_code=c.id
+            FROM confirmed c CROSS JOIN board_member_snapshot m ON m.board_code=c.id
                 AND m.board_name=c.name AND m.trade_date=?2
-            JOIN stock_daily d ON d.date=?2 AND d.code=m.instrument_code
+            CROSS JOIN stock_daily d ON d.date=?2 AND d.code=m.instrument_code
             WHERE d.is_suspended=0 AND d.volume>0 AND d.pct_chg IS NOT NULL)
-         SELECT p.name,r.change_pct strength,p.pct_chg change_pct,p.position,p.total
+         SELECT p.instrument_code,p.name,r.change_pct strength,p.pct_chg change_pct,p.position,p.total
          FROM peers p JOIN board_ranking_daily r ON r.trade_date=?2 AND r.board_name=p.name
-         WHERE p.instrument_code=?3 AND r.rank_fid='f3' AND r.rank_position<10
+         WHERE p.instrument_code IN (SELECT value FROM json_each(?3))
+           AND r.rank_fid='f3' AND r.rank_position<10
            AND r.change_pct IS NOT NULL AND p.total*100>=p.expected*85
-         ORDER BY r.rank_position,p.name LIMIT 1",
+         ORDER BY r.rank_position,p.name",
     )
-    .bind::<Text, _>(json!(cov.confirmed).to_string())
+    .bind::<Text, _>(serde_json::to_string(&cov.confirmed).map_err(|e| e.to_string())?)
     .bind::<Text, _>(prev)
-    .bind::<Text, _>(code)
-    .get_result(db)
-    .optional()
-    .map_err(|e| e.to_string())
+    .bind::<Text, _>(serde_json::to_string(codes).map_err(|e| e.to_string())?)
+    .load(db)
+    .map_err(|e| e.to_string())?;
+    let mut best = HashMap::new();
+    for r in rows {
+        // 与逐只 ORDER BY ... LIMIT 1 的优先级一致。
+        best.entry(r.instrument_code).or_insert(r.board);
+    }
+    Ok(best)
 }
 
 #[derive(Serialize, Default)]
@@ -183,7 +203,36 @@ pub(super) struct Quality {
     basis: String,
 }
 impl Quality {
-    pub fn load(db: &mut SqliteConnection, day: NaiveDate, prev: &str, code: &str) -> Result<Self> {
+    pub(super) fn load_batch(
+        db: &mut SqliteConnection,
+        day: NaiveDate,
+        prev: &str,
+        codes: &[String],
+    ) -> HashMap<String, Result<Self>> {
+        let mut info = HashMap::with_capacity(codes.len());
+        if codes.is_empty() {
+            return info;
+        }
+        let path = Path::new("data/board_coverage").join(format!("{prev}.json"));
+        let mut ranked = boards(db, prev, codes, &path);
+        let phase = market_regime::phase_with_source_on(db, prev)
+            .filter(|(_, date)| date == prev)
+            .map(|(phase, _)| phase.code().to_string());
+        for code in codes {
+            let quality = Self::load(db, day, prev, code).map(|mut q| {
+                q.phase = phase.clone();
+                match &mut ranked {
+                    Ok(by_code) => q.board = by_code.remove(code),
+                    Err(error) => q.board_error = Some(error.clone()),
+                }
+                q
+            });
+            info.insert(code.clone(), quality);
+        }
+        info
+    }
+
+    fn load(db: &mut SqliteConnection, day: NaiveDate, prev: &str, code: &str) -> Result<Self> {
         let mut q = Self {
             ticket_owned: ticket_owns_buy(db, code, &day.to_string())?,
             ..Self::default()
@@ -197,13 +246,6 @@ impl Quality {
             q.cap = advice.max_pct.min(*risk_adapter::MAX_POSITION_PCT / 100.) * 0.95;
             q.eligible = q.suggested > 0. && !zone.adjustment_gap;
             q.basis = advice.basis;
-        }
-        q.phase = market_regime::phase_with_source_on(db, prev)
-            .filter(|(_, date)| date == prev)
-            .map(|(phase, _)| phase.code().to_string());
-        match board(db, prev, code) {
-            Ok(info) => q.board = info,
-            Err(e) => q.board_error = Some(e),
         }
         Ok(q)
     }
@@ -323,6 +365,59 @@ pub(super) fn previous_bars(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rank_full_board_before_filtering_candidates_and_keep_best_board() {
+        use diesel::connection::SimpleConnection;
+        let mut db = SqliteConnection::establish(":memory:").unwrap();
+        db.batch_execute(
+            "CREATE TABLE board_member_snapshot(board_code,board_name,trade_date,instrument_code);
+             CREATE TABLE stock_daily(date,code,pct_chg,volume,is_suspended);
+             CREATE TABLE board_ranking_daily(trade_date,board_name,rank_fid,rank_position,change_pct);
+             INSERT INTO stock_daily VALUES
+                ('2026-12-25','A',3.,1,0),('2026-12-25','B',5.,1,0),
+                ('2026-12-25','C',3.,1,0),('2026-12-25','D',7.,1,1),
+                ('2026-12-26','A',8.,1,0);
+             INSERT INTO board_member_snapshot VALUES
+                ('BK1','一','2026-12-25','A'),('BK1','一','2026-12-25','B'),
+                ('BK1','一','2026-12-25','C'),('BK2','二','2026-12-25','A'),
+                ('BK3','三','2026-12-25','D');
+             INSERT INTO board_ranking_daily VALUES
+                ('2026-12-25','二','f3',1,9.),('2026-12-25','一','f3',0,2.);",
+        )
+        .unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut confirmed = vec![("一", "BK1", 3), ("二", "BK2", 1), ("三", "BK3", 1)];
+        for (name, id) in [
+            ("四", "BK4"),
+            ("五", "BK5"),
+            ("六", "BK6"),
+            ("七", "BK7"),
+            ("八", "BK8"),
+            ("九", "BK9"),
+        ] {
+            confirmed.push((name, id, 1));
+            diesel::sql_query("INSERT INTO board_member_snapshot VALUES(?1,?2,'2026-12-25','B')")
+                .bind::<Text, _>(id)
+                .bind::<Text, _>(name)
+                .execute(&mut db)
+                .unwrap();
+        }
+        let day = "2026-12-25";
+        let manifest = json!({"date": day, "confirmed": confirmed, "total": 10,
+                              "failed": 1, "snapshot_rows": 11});
+        std::fs::write(file.path(), manifest.to_string()).unwrap();
+        let codes = ["A", "C", "D", "missing"].map(str::to_owned);
+        let found = boards(&mut db, day, &codes, file.path()).unwrap();
+        assert_eq!(found.len(), 2);
+        for code in ["A", "C"] {
+            let row = &found[code];
+            assert_eq!(row.name, "一");
+            assert_eq!((row.position, row.total), (2, 3));
+            assert_eq!((row.strength, row.change_pct), (2., 3.));
+        }
+        assert!(boards(&mut db, "2026-12-24", &codes, file.path()).is_err());
+    }
+
     #[test]
     fn six_independent_books_at_rank_three_and_no_rechasing() {
         use stock_analysis::{monitor::data_mode::DataMode, risk::action_gate::AccountMode};

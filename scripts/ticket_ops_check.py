@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 import subprocess
@@ -167,14 +168,12 @@ def last_log_reason(log_path: Path, pattern: str, tail_bytes: int = 96_000_000) 
     """在当前日志尾部找最后一次匹配，返回匹配组；找不到返回 None。"""
     if not log_path.is_file():
         return None
-    with log_path.open("rb") as handle:
-        handle.seek(0, 2)
-        size = handle.tell()
-        handle.seek(max(0, size - tail_bytes))
-        text = handle.read().decode("utf-8", errors="ignore")
+    rx = re.compile(pattern)
     found = None
-    for match in re.finditer(pattern, text, re.MULTILINE):
-        found = match.group(1)
+    for line in ticket_readiness.tail_lines(log_path, tail_bytes):
+        match = rx.search(line.decode("utf-8", "ignore"))
+        if match:
+            found = match.group(1)
     return found[:400] if found else None
 
 
@@ -334,7 +333,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", required=True)
     parser.add_argument("--delivery-db", required=True)
-    parser.add_argument("--log", required=True)
+    parser.add_argument("--log", default=os.environ.get("MONITOR_LOG"))
     parser.add_argument("--out", required=True)
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--expect-date", default=None)
@@ -500,40 +499,33 @@ def main() -> int:
         db.close()
         delivery.close()
 
-    log_path = Path(args.log)
+    log_path = Path(args.log) if args.log else ticket_readiness.monitor_log(data_dir.parent)
     coverage = {"total": 0, "available": 0, "partial": 0, "unavailable": 0, "last": []}
     if log_path.is_file():
-        # 只读尾部，避免历史日志把内存吃满。
-        with log_path.open("rb") as handle:
-            handle.seek(0, 2)
-            size = handle.tell()
-            handle.seek(max(0, size - 8_000_000))
-            text = handle.read().decode("utf-8", errors="ignore")
-        # 只看当前进程启动后的日志；否则重启前的失败会被当成“现在还在失败”。
-        anchor = text.rfind("[monitor] bound root")
-        current = text[anchor:] if anchor >= 0 else text
         last = deque(maxlen=5)
-        for line in current.splitlines():
-            match = re.search(
-                r"\[观察池\]\[coverage\].*scope=(\S+).*health=(\w+)", line
-            )
-            if not match:
-                continue
-            coverage["total"] += 1
-            health = match.group(2).lower()
-            if health in ("available", "partial", "unavailable"):
-                coverage[health] += 1
-            last.append({"scope": match.group(1), "health": health})
-        coverage["last"] = list(last)
-        selection_lines = []
-        for line in current.splitlines():
+        selected = {"lines": 0, "last": None}
+        line = ""
+        for raw in ticket_readiness.tail_lines(log_path, 8_000_000):
+            line = raw.decode("utf-8", "ignore").rstrip("\r\n")
+            if "[monitor] bound root" in line:
+                coverage.update(total=0, available=0, partial=0, unavailable=0)
+                selected.update(lines=0, last=None)
+                last.clear()
             if "[入场参考][selection]" in line:
-                selection_lines.append(line[:500])
-        report["selection_log"] = {
-            "lines": len(selection_lines),
-            "last": selection_lines[-1] if selection_lines else None,
-        }
-        report["last_log_line"] = text.splitlines()[-1][:300] if text.splitlines() else ""
+                selected["lines"] += 1
+                selected["last"] = line[:500]
+            if "[观察池][coverage]" not in line:
+                continue
+            match = re.search(r"\[观察池\]\[coverage\].*scope=(\S+).*health=(\w+)", line)
+            if match:
+                coverage["total"] += 1
+                health = match.group(2).lower()
+                if health in ("available", "partial", "unavailable"):
+                    coverage[health] += 1
+                last.append({"scope": match.group(1), "health": health})
+        coverage["last"] = list(last)
+        report["selection_log"] = selected
+        report["last_log_line"] = line[:300]
     report["coverage"] = coverage
     report["log_path"] = str(log_path)
     report["key_pushes"] = {

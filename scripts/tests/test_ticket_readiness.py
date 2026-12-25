@@ -68,3 +68,43 @@ class DailyCheck(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertNotIn("Traceback", result.stderr)
+
+    def test_historical_evidence_excludes_undated_monitor_and_other_day_quotes(self):
+        logs = self.root / "logs"
+        logs.mkdir()
+        (logs / "monitor-launchd.stderr.log").write_text(
+            "[09:25:05 INFO] [盘口] 09:25 验证 provider=Stale\n"
+            "[10:30:00 INFO] [多周期] 无共振信号\n")
+        (logs / "grpc-market-server.stderr.log").write_text(
+            f"[{DAY}T01:37:00Z] [MarketOrderBooks] outcome=available provider=Tencent "
+            "source_at=2026-12-24T09:36:59+08:00\n"
+            f"[{DAY}T01:38:00Z] [MarketOrderBooks] outcome=available provider=Tencent "
+            f"source_at={DAY}T09:37:59+08:00\n")
+        (self.data / "minute_review").mkdir()
+        (self.data / "minute_review" / f"{DAY}-1030.done").touch()
+        result = self.run_daily()
+        self.assertNotIn("Stale", result.stdout)
+        self.assertIn("连续竞价成功 1 次", result.stdout)
+        self.assertIn("FAIL    7.4 盘中多周期槽位", result.stdout)
+
+    def test_current_manual_log_discards_previous_day_and_ignores_obsolete_launchd(self):
+        from scripts import ticket_readiness
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        import os
+        logs = self.root / "logs"
+        logs.mkdir()
+        old = logs / "monitor-launchd.stderr.log"
+        old.write_text("[09:25:01 INFO] [盘口] 09:25 验证 provider=Old\n")
+        os.utime(old, (1,1))
+        current = logs / "monitor-manual.log"
+        current.write_text("[09:25:06 INFO] [盘口] 09:25 验证 provider=Yesterday\n"
+                           "[23:59:58 INFO] heartbeat\n[00:00:04 INFO] heartbeat\n"
+                           "[09:25:06 INFO] [盘口] 09:25 验证 provider=Tencent\n")
+        now = datetime.now(ZoneInfo("Asia/Shanghai"))
+        self.assertEqual(ticket_readiness.monitor_log(self.root), current)
+        text = ticket_readiness.today_evidence(current, now.date())
+        self.assertIn("Tencent", text)
+        self.assertNotIn("Yesterday", text)
+        os.utime(current, (1, 1))
+        self.assertEqual(ticket_readiness.today_evidence(current, now.date()), "")
