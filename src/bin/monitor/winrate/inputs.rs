@@ -1,5 +1,6 @@
 //! 仅使用开盘前冻结的排名、上一交易日已落地数据和本次报价。
 use super::*;
+use crate::board_coverage::Coverage;
 use diesel::{
     prelude::*,
     sql_types::{BigInt, Double, Text},
@@ -121,13 +122,6 @@ impl Snapshot {
     }
 }
 
-#[derive(Deserialize)]
-struct Coverage {
-    date: NaiveDate,
-    total: usize,
-    snapshot_rows: usize,
-    confirmed: Vec<(String, String, usize)>,
-}
 #[derive(QueryableByName, Serialize)]
 pub(super) struct Board {
     #[diesel(sql_type=Text)]
@@ -145,13 +139,7 @@ fn board(db: &mut SqliteConnection, prev: &str, code: &str) -> Result<Option<Boa
     let path = format!("data/board_coverage/{prev}.json");
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let cov: Coverage = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-    if cov.date.to_string() != prev
-        || cov.snapshot_rows == 0
-        || cov.total < 10
-        || cov.confirmed.len() * 100 < cov.total * 85
-    {
-        return Err("板块覆盖不足".into());
-    }
+    cov.require_ready(prev)?;
     diesel::sql_query(
         "WITH confirmed AS (
             SELECT json_extract(value,'$[0]') name,json_extract(value,'$[1]') id,

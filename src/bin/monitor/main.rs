@@ -131,6 +131,7 @@ impl Drop for TestEnvGuard {
     }
 }
 
+mod board_coverage;
 mod close_selection;
 mod intraday_selection;
 mod notify;

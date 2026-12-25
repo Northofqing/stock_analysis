@@ -114,7 +114,9 @@ class VerifyScopeTest(unittest.TestCase):
         command = ("python3 -B -m unittest scripts.tests.test_winrate_live "
                    "scripts.tests.test_broker_winrate")
         self.touch("scripts/ticket_ops_check.py")
-        self.assertEqual(run_plan(self.tmp)[0], ["git diff --check", command])
+        self.assertEqual(run_plan(self.tmp)[0], [
+            "git diff --check", command, "python3 -B -m unittest scripts.tests.test_ticket_readiness"
+        ])
         for name in ("import_broker_fills", "import_broker_snapshot", "broker_ledger_reconcile", "winrate_live"):
             self.touch(f"scripts/{name}.py")
         self.assertEqual(run_plan(self.tmp)[0].count(command), 1)
@@ -141,6 +143,14 @@ class VerifyScopeTest(unittest.TestCase):
         plan, _ = run_plan(self.tmp)
         self.assertIn("cargo test --bin monitor", plan)
         self.assertFalse(any(cmd.startswith("cargo test --lib") for cmd in plan))
+
+    def test_ticket_readiness_and_producer_share_the_same_checks(self):
+        command = "python3 -B -m unittest scripts.tests.test_ticket_readiness"
+        self.touch("scripts/ticket_acceptance_check.py")
+        self.assertIn(command, run_plan(self.tmp)[0])
+        self.touch("scripts/ticket_readiness.py")
+        self.touch("src/bin/monitor/board_coverage.rs")
+        self.assertEqual(run_plan(self.tmp)[0].count(command), 1)
 
     def test_single_file_binary_uses_cargo_name(self):
         self.touch("src/bin/board_member_build.rs")

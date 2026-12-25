@@ -27,9 +27,9 @@ from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 
 if __package__:
-    from . import winrate_live, auction_selection_review
+    from . import winrate_live, auction_selection_review, ticket_readiness
 else:
-    import winrate_live, auction_selection_review
+    import winrate_live, auction_selection_review, ticket_readiness
 
 
 def auction_status(data_dir, day):
@@ -650,19 +650,15 @@ def main() -> int:
     ]:
         ok, detail = False, "缺失"
         path = data_dir / relative
-        if path.is_file():
+        if key == "board_coverage":
+            ok, detail = ticket_readiness.board_coverage(data_dir, check_text)
+        elif path.is_file():
             try:
                 obj = json.loads(path.read_bytes())
-                if key == "board_coverage":
-                    confirmed, total = len(obj["confirmed"]), obj["total"]
-                    ok = (obj["date"] == check_text and total >= 10 and obj["snapshot_rows"] > 0
-                          and total >= confirmed and confirmed*100 >= total*85)
-                    detail = f"确认 {confirmed}/{total}"
-                else:
-                    ok = (obj["version"] == "p02-forward-1" and obj["day"] == check_text
-                          and obj["status"] == "tracked" and set(obj["simulation"]) ==
-                          {"A", "B", "C", "A+5", "B+5", "C+5"})
-                    detail = "完整" if ok else "缺失同轮证据、报价或分组"
+                ok = (obj["version"] == "p02-forward-1" and obj["day"] == check_text
+                      and obj["status"] == "tracked" and set(obj["simulation"]) ==
+                      {"A", "B", "C", "A+5", "B+5", "C+5"})
+                detail = "完整" if ok else "缺失同轮证据、报价或分组"
             except (ValueError, TypeError, KeyError, OSError):
                 detail = "归档无效"
         items.append(item(key, label, ok, detail))

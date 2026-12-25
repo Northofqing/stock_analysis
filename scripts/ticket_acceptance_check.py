@@ -22,6 +22,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+if __package__:
+    from . import ticket_readiness
+else:
+    import ticket_readiness
+
 RUNTIME = Path.home() / ".local/share/stock-analysis-runtime"
 DB = RUNTIME / "data" / "stock_analysis.db"
 
@@ -180,8 +185,16 @@ def main() -> int:
     parser.add_argument("--phase", choices=["open", "close", "all"], default="all")
     parser.add_argument("--root", type=Path, default=RUNTIME)
     args = parser.parse_args()
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    today = now.date().isoformat()
     if args.date is None:
-        args.date = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        args.date = today
+    try:
+        day = datetime.strptime(args.date, "%Y-%m-%d").date()
+    except ValueError:
+        parser.error("--date 需要有效日期 YYYY-MM-DD")
+    if day.isoformat() != args.date:
+        parser.error("--date 请使用 YYYY-MM-DD")
     RUNTIME = args.root
     DB = RUNTIME / "data" / "stock_analysis.db"
     if not DB.exists():
@@ -189,16 +202,10 @@ def main() -> int:
         return 1
 
     statuses: list[str] = []
-    today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-    now = datetime.now(ZoneInfo("Asia/Shanghai"))
     future = args.date > today
     # 非交易日（周末，或过去某日没有日线）→ 所有按时间表检查一律 PENDING，
     # 避免把“周末没有竞价/没有日线”报成 FAIL。
-    try:
-        weekday = datetime.strptime(args.date, "%Y-%m-%d").weekday()
-    except ValueError:
-        weekday = 0
-    if weekday >= 5:
+    if day.weekday() >= 5:
         non_trading = True
     elif args.date < today:
         probe = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
@@ -220,7 +227,6 @@ def main() -> int:
     conn = db_ro()
     try:
         # 1) 进程与启动（每次运行都查）
-        pid_file = RUNTIME / "logs" / "monitor-launchd.stderr.log"
         running = subprocess.run(
             ["pgrep", "-f", str(RUNTIME / "target/release/monitor")],
             capture_output=True,
@@ -458,17 +464,12 @@ def main() -> int:
             )
         )
 
-        members = re.findall(r"东财板块成分 (\d+) 个板块", log)
-        if members and log_is_current and not pending_before("1540"):
-            statuses.append(
-                check(
-                    "B2 东财板块成分",
-                    int(members[-1]) > 0,
-                    f"最近一次观察池成分板块={members[-1]}",
-                )
-            )
-        else:
-            statuses.append(check("B2 东财板块成分", None, "当日日志无观察池成分记录"))
+        board_ok, board_detail = ticket_readiness.board_coverage(RUNTIME / "data", args.date)
+        statuses.append(check(
+            "B2 收盘板块成分",
+            None if pending_before("2150") else board_ok,
+            board_detail,
+        ))
 
         news = conn.execute(
             "SELECT COUNT(*) FROM news_ai_assessment WHERE date(created_at)=? "
@@ -539,7 +540,7 @@ def main() -> int:
         # 8) 审计脚本（有包才跑）
         audit = subprocess.run(
             [sys.executable, str(Path(__file__).resolve().parent / "ticket_decision_evidence_audit.py"),
-             "--root", str(RUNTIME), "--date", args.date],
+             "--root", str(RUNTIME), "--date", args.date, "--no-report"],
             capture_output=True,
             text=True,
         )

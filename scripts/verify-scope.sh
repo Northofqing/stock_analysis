@@ -58,6 +58,7 @@ cargo_manifest=0
 ticket_pilot=0
 push_caliber=0
 broker_winrate=0
+ticket_readiness=0
 selection_inputs=0
 
 while IFS= read -r path; do
@@ -66,6 +67,12 @@ while IFS= read -r path; do
         scripts/tests/test_auction_selection_review.py|scripts/tests/test_tdx_early_sync.py|\
         scripts/ticket_ops_check_cron.sh|src/bin/monitor/auction_selection.rs|\
         src/bin/monitor/winrate.rs|src/bin/monitor/winrate/*.rs) selection_inputs=1 ;;
+    esac
+    case "$path" in
+        scripts/ticket_readiness.py|scripts/ticket_acceptance_check.py|scripts/ticket_acceptance_streak.py|\
+        scripts/ticket_ops_check.py|scripts/tests/test_ticket_readiness.py|\
+        src/bin/monitor/board_coverage.rs|src/bin/monitor/close_selection.rs|\
+        src/bin/monitor/winrate/inputs.rs) ticket_readiness=1 ;;
     esac
     case "$path" in
         scripts/winrate_live.py|scripts/broker_ledger_reconcile.py|scripts/ticket_ops_check.py|\
@@ -138,6 +145,10 @@ fi
 
 if [ "$broker_winrate" -eq 1 ]; then
     plan+=("python3 -B -m unittest scripts.tests.test_winrate_live scripts.tests.test_broker_winrate")
+fi
+
+if [ "$ticket_readiness" -eq 1 ]; then
+    plan+=("python3 -B -m unittest scripts.tests.test_ticket_readiness")
 fi
 
 if [ "$selection_inputs" -eq 1 ]; then
