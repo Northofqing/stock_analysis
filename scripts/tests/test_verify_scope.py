@@ -142,6 +142,12 @@ class VerifyScopeTest(unittest.TestCase):
         self.assertIn("cargo test --bin monitor", plan)
         self.assertFalse(any(cmd.startswith("cargo test --lib") for cmd in plan))
 
+    def test_single_file_binary_uses_cargo_name(self):
+        self.touch("src/bin/board_member_build.rs")
+        plan, _ = run_plan(self.tmp)
+        self.assertIn("cargo test --bin board_member_build", plan)
+        self.assertNotIn("cargo test --bin board_member_build.rs", plan)
+
     def test_integration_test_change_targets_the_test_binary(self):
         self.touch("tests/ranking.rs")
         plan, _ = run_plan(self.tmp)

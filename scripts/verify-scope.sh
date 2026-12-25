@@ -94,7 +94,7 @@ while IFS= read -r path; do
             case "$path" in
                 src/bin/*)
                     bin="${path#src/bin/}"; bin="${bin%%/*}"
-                    bins+=("$bin")
+                    bins+=("${bin%.rs}")
                     ;;
                 src/lib.rs|src/main.rs) lib_changed=1 ;;
                 *)
