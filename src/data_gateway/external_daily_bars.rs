@@ -1,19 +1,8 @@
-//! ExternalV1（Windows gRPC）日线尾部拉取。
-//!
-//! 为什么有这条：2026-10-19 起本机桥的 `HistoricalBars` 四路 provider
-//! （Tdx/Tencent/Sina/Baidu）全部取不到日线，唯一稳定的替代是 Windows VM 侧的
-//! ExternalV1。它的 Tencent 臂只接受 `limit` 语义（拒绝 `start`/`end`），
-//! 所以这里发的是"尾部 N 根"，由调用方按 `bar_start` 过滤目标交易日。
-//!
-//! 边界：只支持沪深股票（`AssetClass::Equity`）。指数、北交所在 ExternalV1
-//! 上没有已验证的单位语义（`asset class Index has unverified field units`），
-//! 本模块不吞掉这个事实，直接返回错误。
+//! Windows ExternalV1 同花顺不复权日线。只用于显式区间补缺，不能替代实盘日线准入。
 
 use std::path::Path;
 
-use crate::grpc_client::client::external_historical_read::{
-    ExternalHistoricalObservation, ExternalHistoricalReadClient,
-};
+use crate::grpc_client::client::external_historical_read::ExternalHistoricalReadClient;
 use crate::grpc_client::external_v1::build_external_historical_bars_query_request;
 use crate::market_domain::{AssetClass, Exchange, InstrumentId};
 
@@ -32,7 +21,7 @@ pub struct ExternalDailyBar {
     pub close: f64,
     /// 手（100 股），与 `stock_daily.volume` 同口径。
     pub volume: f64,
-    /// Tencent 臂不给成交额，为 `None`。
+    /// 供应商未提供成交额时为 `None`。
     pub amount: Option<f64>,
     /// 交易所口径涨跌幅；上游缺失时为 `None`，不得用 close/prev_close 猜。
     pub pct_chg: Option<f64>,
@@ -61,7 +50,7 @@ fn decode_bar_record(code: &str, value: &serde_json::Value) -> Result<ExternalDa
     if bar_start != bar_end {
         return Err(format!("非单日记录: {bar_start}..{bar_end}"));
     }
-    Ok(ExternalDailyBar {
+    let bar = ExternalDailyBar {
         code: code.to_owned(),
         date: bar_end,
         open: f64_field(value, "open")?,
@@ -69,33 +58,80 @@ fn decode_bar_record(code: &str, value: &serde_json::Value) -> Result<ExternalDa
         low: f64_field(value, "low")?,
         close: f64_field(value, "close")?,
         volume: f64_field(value, "volume")?,
-        amount: value.get("amount").and_then(serde_json::Value::as_f64),
-        pct_chg: value.get("pct_chg").and_then(serde_json::Value::as_f64),
-        provider: value
-            .get("provider")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("ExternalV1")
-            .to_owned(),
-    })
+        amount: serde_json::from_value(value["amount"].clone())
+            .map_err(|e| format!("amount: {e}"))?,
+        pct_chg: serde_json::from_value(value["pct_chg"].clone())
+            .map_err(|e| format!("pct_chg: {e}"))?,
+        provider: string_field(value, "provider")?,
+    };
+    if bar.low <= 0.0
+        || bar.low > bar.open.min(bar.close)
+        || bar.high < bar.open.max(bar.close)
+        || bar.volume < 0.0
+        || bar.amount.is_some_and(|amount| amount < 0.0)
+    {
+        return Err(format!("{} 价格或成交量额异常", bar.date));
+    }
+    Ok(bar)
 }
 
-/// 从一次观察里解出日线；`schema` 不符的记录被跳过。
-fn decode_bars(code: &str, observation: &ExternalHistoricalObservation) -> Result<Vec<ExternalDailyBar>, String> {
-    let mut bars = Vec::new();
-    let result = observation
-        .result
-        .as_ref()
-        .map_err(|error| format!("远端拒绝: {error}"))?;
+/// 客户端已检查准入、完整性和 HithinkFinance。每行还必须能对应本次请求与批次。
+fn decode_bars(
+    instrument: &InstrumentId,
+    start: chrono::NaiveDate,
+    end: chrono::NaiveDate,
+    limit: u32,
+    result: &crate::grpc_client::envelope::QueryResult,
+) -> Result<Vec<ExternalDailyBar>, String> {
+    if result.batch_id.trim().is_empty()
+        || result.observed_at.trim().is_empty()
+        || result.records.len() > limit as usize
+    {
+        return Err("日线批次缺失或超出请求上限".into());
+    }
+    let mut bars = Vec::with_capacity(result.records.len());
+    let mut seen = std::collections::HashSet::new();
+    let requested = serde_json::json!(instrument);
     for record in &result.records {
-        if record.schema != BAR_SCHEMA {
-            continue;
+        if record.schema != BAR_SCHEMA
+            || record.schema_version != 1
+            || record.content_type != "application/json; charset=utf-8"
+        {
+            return Err(format!(
+                "日线记录格式不符: {} v{}",
+                record.schema, record.schema_version
+            ));
         }
         let value: serde_json::Value = serde_json::from_slice(&record.data)
             .map_err(|error| format!("记录解码失败: {error}"))?;
-        bars.push(decode_bar_record(code, &value)?);
-    }
-    if !result.complete {
-        return Err("响应不完整（complete=false）".to_owned());
+        if value["instrument"] != requested
+            || value["interval"] != "Day"
+            || value["adjustment"] != "Unadjusted"
+            || value["batch_id"] != result.batch_id
+            || value["observed_at"] != result.observed_at
+            || !matches!(
+                value["provider"].as_str(),
+                Some("Tonghuashun" | "HithinkFinance")
+            )
+        {
+            return Err(format!(
+                "{} 日线标的、周期、复权或来源不符",
+                instrument.code()
+            ));
+        }
+        let bar = decode_bar_record(instrument.code(), &value)?;
+        let day = bar
+            .date
+            .parse::<chrono::NaiveDate>()
+            .map_err(|e| format!("日线日期: {e}"))?;
+        if day.to_string() != bar.date
+            || value["source_at"] != bar.date
+            || !(start..=end).contains(&day)
+            || !seen.insert(day)
+        {
+            return Err(format!("日线来源日不符、越界或重复: {}", bar.date));
+        }
+        bars.push(bar);
     }
     Ok(bars)
 }
@@ -127,21 +163,94 @@ pub async fn fetch_daily_bars_window(
         .query_once(query)
         .await
         .map_err(|error| format!("查询失败: {error}"))?;
-    decode_bars(code, &observation)
+    let result = observation.result.map_err(|e| format!("远端拒绝: {e}"))?;
+    decode_bars(&instrument, start, end, limit, &result)
 }
 
 /// 6 位代码 → 交易所；北交所（8/4/9 开头）不被 ExternalV1 覆盖，返回 `None`。
 pub fn exchange_for_code(code: &str) -> Option<Exchange> {
-    match code.as_bytes().first() {
-        Some(b'6') => Some(Exchange::Shanghai),
-        Some(b'0') | Some(b'3') => Some(Exchange::Shenzhen),
-        _ => None,
+    let identity = super::instrument_identity::resolve_production_equity(code, None).ok()?;
+    identity.require_a_share().ok()?;
+    match identity.exchange() {
+        Exchange::Beijing => None,
+        exchange => Some(exchange),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_rejects_mislabelled_or_duplicate_data() {
+        use crate::grpc_client::envelope::{
+            AcquisitionProvenance, CanonicalRecord, QueryAdmission, QueryResult,
+        };
+        use serde_json::json;
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let id = InstrumentId::new(Exchange::Shanghai, "600519", AssetClass::Equity).unwrap();
+        let row = json!({"instrument":id,"interval":"Day","adjustment":"Unadjusted","provider":"Tonghuashun",
+            "batch_id":"one","observed_at":"1798260861","bar_start":day,"bar_end":day,"source_at":day,
+            "open":1,"high":2,"low":1,"close":2,"volume":100});
+        let mut q = QueryResult {
+            admission: QueryAdmission::Admitted,
+            complete: true,
+            diagnostic_blocker: String::new(),
+            selected_provider: "HithinkFinance".into(),
+            batch_id: "one".into(),
+            observed_at: "1798260861".into(),
+            source_at: "unix-ms:1798128000000".into(),
+            provenance: AcquisitionProvenance::ExternalMtlsAuthority("grpc-mtls:test".into()),
+            records: vec![CanonicalRecord {
+                schema: BAR_SCHEMA.into(),
+                schema_version: 1,
+                content_type: "application/json; charset=utf-8".into(),
+                data: serde_json::to_vec(&row).unwrap(),
+            }],
+        };
+        let read = |q: &QueryResult| decode_bars(&id, day, day, 5, q);
+        assert_eq!(read(&q).unwrap().len(), 1);
+        assert!(decode_bars(&id, day.succ_opt().unwrap(), day.succ_opt().unwrap(), 5, &q).is_err());
+        q.records.push(q.records[0].clone());
+        assert!(read(&q).is_err());
+        q.records.pop();
+        for (field, bad) in [
+            (
+                "instrument",
+                json!({"code":"000001","exchange":"Shenzhen","asset_class":"Equity"}),
+            ),
+            ("batch_id", json!("other")),
+            ("adjustment", json!("Forward")),
+            ("interval", json!("Minute")),
+            ("provider", json!("Tdx")),
+            ("source_at", json!("2026-12-24")),
+        ] {
+            let mut wrong = row.clone();
+            wrong[field] = bad;
+            q.records[0].data = serde_json::to_vec(&wrong).unwrap();
+            assert!(read(&q).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn daily_record_rejects_bad_price_and_volume() {
+        let mut value = serde_json::json!({
+            "bar_start":"2026-12-25","bar_end":"2026-12-25",
+            "open":1.0,"close":2.0,"high":2.0,"low":1.0,"volume":100,"amount":12000.0,
+            "provider":"Tonghuashun"
+        });
+        for (field, bad) in [
+            ("high", 1.9),
+            ("low", 0.0),
+            ("volume", -1.0),
+            ("amount", -1.0),
+        ] {
+            let old = value[field].take();
+            value[field] = serde_json::json!(bad);
+            assert!(decode_bar_record("600519", &value).is_err(), "{field}");
+            value[field] = old;
+        }
+    }
 
     #[test]
     fn decode_bar_record_preserves_exchange_pct_chg() {
@@ -173,6 +282,7 @@ mod tests {
             "close": 16.63,
             "volume": 12345.0,
             "amount": 20456789.0,
+            "provider": "Tonghuashun",
             "pct_chg": null
         });
         let bar = decode_bar_record("001216", &value).unwrap();
@@ -186,5 +296,7 @@ mod tests {
         assert_eq!(exchange_for_code("300570"), Some(Exchange::Shenzhen));
         assert_eq!(exchange_for_code("920083"), None);
         assert_eq!(exchange_for_code("830799"), None);
+        assert_eq!(exchange_for_code("900901"), None);
+        assert_eq!(exchange_for_code("6bad"), None);
     }
 }

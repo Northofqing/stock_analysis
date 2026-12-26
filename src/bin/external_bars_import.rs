@@ -14,7 +14,6 @@
 //!
 //! 退出码：0 全部成功；2 有失败（明细已打印）；3 参数错误。
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -44,25 +43,14 @@ fn missing_codes_for_date(db: &std::path::Path, date: &str) -> Result<Vec<String
     let connection =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|error| format!("打开数据库失败: {error}"))?;
-    let mut universe_stmt = connection
-        .prepare("SELECT DISTINCT code FROM stock_daily")
-        .map_err(|error| format!("universe 查询失败: {error}"))?;
-    let universe: HashSet<String> = universe_stmt
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|error| format!("universe 读取失败: {error}"))?
-        .filter_map(Result::ok)
-        .collect();
-    let mut present_stmt = connection
-        .prepare("SELECT code FROM stock_daily WHERE date = ?1")
-        .map_err(|error| format!("当日查询失败: {error}"))?;
-    let present: HashSet<String> = present_stmt
+    let mut stmt = connection
+        .prepare("SELECT code FROM stock_daily EXCEPT SELECT code FROM stock_daily WHERE date = ?1 ORDER BY code")
+        .map_err(|e| format!("缺失代码查询失败: {e}"))?;
+    let rows = stmt
         .query_map([date], |row| row.get::<_, String>(0))
-        .map_err(|error| format!("当日读取失败: {error}"))?
-        .filter_map(Result::ok)
-        .collect();
-    let mut missing: Vec<String> = universe.difference(&present).cloned().collect();
-    missing.sort();
-    Ok(missing)
+        .map_err(|e| format!("缺失代码读取失败: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("缺失代码解码失败: {e}"))
 }
 
 fn main() {
@@ -85,6 +73,11 @@ fn main() {
             std::process::exit(3);
         }
     };
+    if target.to_string() != target_date || missing_for.as_ref().is_some_and(|d| d != &target_date)
+    {
+        eprintln!("交易日必须一致并使用 YYYY-MM-DD 格式");
+        std::process::exit(3);
+    }
     let codes: Vec<String> = match &missing_for {
         Some(date) => {
             let Some(db) = db_path.as_deref() else {
@@ -117,14 +110,24 @@ fn main() {
         return;
     }
 
-    let limit: u32 = arg_value(&args, "--limit")
-        .and_then(|raw| raw.parse().ok())
-        .unwrap_or(15);
-    // 窗口天数：服务端会校验区间连续性，太窄会被拒绝。
-    let window_days: i64 = arg_value(&args, "--window-days")
-        .and_then(|raw| raw.parse().ok())
-        .unwrap_or(10);
-    let start = target - chrono::Duration::days(window_days);
+    let Ok(limit) = arg_value(&args, "--limit")
+        .as_deref()
+        .unwrap_or("15")
+        .parse::<u32>()
+    else {
+        eprintln!("--limit 需要正整数");
+        std::process::exit(3);
+    };
+    let start = arg_value(&args, "--window-days")
+        .as_deref()
+        .unwrap_or("10")
+        .parse::<u64>()
+        .ok()
+        .and_then(|days| target.checked_sub_days(chrono::Days::new(days)));
+    let Some(start) = start.filter(|_| limit > 0) else {
+        eprintln!("--window-days 超出范围或 --limit 为零");
+        std::process::exit(3);
+    };
     let dry_run = args.iter().any(|arg| arg == "--dry-run");
     let bundle = arg_value(&args, "--bundle")
         .map(PathBuf::from)
@@ -163,15 +166,13 @@ fn main() {
         match runtime.block_on(fetch_daily_bars_window(
             &bundle, exchange, code, start, target, limit,
         )) {
-            Ok(bars) => {
-                for bar in bars {
-                    if bar.date != target_date {
-                        continue;
-                    }
+            Ok(bars) => match bars.into_iter().find(|bar| bar.date == target_date) {
+                Some(bar) => {
                     fetched += 1;
                     rows.push(bar);
                 }
-            }
+                None => failed.push((code.clone(), format!("缺少目标日 {target_date} 的日线"))),
+            },
             Err(error) => failed.push((code.clone(), error)),
         }
         if index % 200 == 199 {
@@ -208,6 +209,9 @@ fn main() {
         );
         for (code, error) in &failed {
             println!("  ! {code}: {error}");
+        }
+        if !failed.is_empty() {
+            std::process::exit(2);
         }
         return;
     }
