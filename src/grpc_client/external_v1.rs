@@ -76,10 +76,8 @@ pub(crate) fn build_external_historical_bars_query_request(
     limit: u32,
 ) -> Result<ExternalHistoricalBarsQuery, ExternalContractError> {
     if instrument.asset_class() != AssetClass::Equity
-        || !matches!(
-            instrument.exchange(),
-            crate::market_domain::Exchange::Shanghai | crate::market_domain::Exchange::Shenzhen
-        )
+        || (instrument.exchange() == crate::market_domain::Exchange::Beijing)
+            != instrument.code().starts_with("92")
         || instrument.code().len() != 6
         || !instrument.code().bytes().all(|byte| byte.is_ascii_digit())
         || start > end
@@ -803,6 +801,36 @@ mod tests {
         let payload = request.payload.expect("external request payload");
         let data = serde_json::from_slice(&payload.data).expect("external request JSON");
         (payload.schema, data, request.allow_unadmitted)
+    }
+
+    #[test]
+    fn beijing_day_bars_use_hithink_without_enabling_tdx_minute_bars() {
+        use crate::market_domain::Exchange;
+
+        let day = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let id = InstrumentId::new(Exchange::Beijing, "920522", AssetClass::Equity).unwrap();
+        let query = build_external_historical_bars_query_request(&id, day, day, 1)
+            .unwrap()
+            .into_request();
+        assert_eq!(query.preferred_provider, "HithinkFinance");
+        let (schema, body, unadmitted) = payload_json(query);
+        assert_eq!(schema, "magic.market.historical_bars.request");
+        assert!(!unadmitted);
+        assert_eq!(
+            body,
+            json!({
+                "instrument": {"exchange":"Beijing","code":"920522","asset_class":"Equity"},
+                "interval":"Day","start":"2026-12-25","end":"2026-12-25","limit":1
+            })
+        );
+        assert!(build_external_minute15_tail_request(&id, 1).is_err());
+        for (exchange, code) in [
+            (Exchange::Beijing, "830799"),
+            (Exchange::Shenzhen, "920522"),
+        ] {
+            let invalid = InstrumentId::new(exchange, code, AssetClass::Equity).unwrap();
+            assert!(build_external_historical_bars_query_request(&invalid, day, day, 1).is_err());
+        }
     }
 
     #[test]

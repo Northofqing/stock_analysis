@@ -9,8 +9,8 @@
 //!   external_bars_import --missing-for-date 2026-10-23 --db <path>
 //!   external_bars_import --codes 000001 --date 2026-10-23 --dry-run
 //!
-//! `--missing-for-date` 用库内 universe（`stock_daily` 全部 code）减去该日已有行，
-//! 得到需要补的代码；文件同步失败后的兜底就走这条。
+//! `--missing-for-date` 从日线历史和当日板块快照中的北交所代码里扣除已有行。
+//! 只写来源提供的涨跌幅，缺失值保持 NULL。
 //!
 //! 退出码：0 全部成功；2 有失败（明细已打印）；3 参数错误。
 
@@ -38,13 +38,30 @@ fn source_label_for(provider: &str) -> String {
     }
 }
 
-/// 该日缺失的代码：库内 universe − 已有行。
+/// 北交所标的可能从未入过日线库。仅从同日快照补充，兼容没有快照表的旧库。
 fn missing_codes_for_date(db: &std::path::Path, date: &str) -> Result<Vec<String>, String> {
     let connection =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|error| format!("打开数据库失败: {error}"))?;
+    let has_snapshot: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='board_member_snapshot')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("板块快照表检查失败: {e}"))?;
+    let members = if has_snapshot {
+        "UNION SELECT instrument_code FROM board_member_snapshot
+         WHERE trade_date = ?1 AND instrument_code GLOB '92[0-9][0-9][0-9][0-9]'"
+    } else {
+        ""
+    };
+    // 先按代码索引去重，避免把同一证券多年的日线逐条送入 UNION。
     let mut stmt = connection
-        .prepare("SELECT code FROM stock_daily EXCEPT SELECT code FROM stock_daily WHERE date = ?1 ORDER BY code")
+        .prepare(&format!(
+            "SELECT DISTINCT code FROM stock_daily {members}
+             EXCEPT SELECT code FROM stock_daily WHERE date = ?1 ORDER BY code"
+        ))
         .map_err(|e| format!("缺失代码查询失败: {e}"))?;
     let rows = stmt
         .query_map([date], |row| row.get::<_, String>(0))
@@ -160,7 +177,7 @@ fn main() {
 
     for (index, code) in codes.iter().enumerate() {
         let Some(exchange) = exchange_for_code(code) else {
-            failed.push((code.clone(), "ExternalV1 不覆盖（非沪深股票）".to_owned()));
+            failed.push((code.clone(), "无法识别为当前沪深北 A 股代码".to_owned()));
             continue;
         };
         match runtime.block_on(fetch_daily_bars_window(
@@ -272,5 +289,35 @@ fn main() {
     }
     if !failed.is_empty() {
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_codes_include_only_same_day_new_members_once_and_keep_legacy_databases() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let db = rusqlite::Connection::open(file.path()).unwrap();
+        db.execute_batch(
+            "CREATE TABLE stock_daily(code TEXT, date TEXT);
+             INSERT INTO stock_daily VALUES
+               ('600519','2026-12-23'), ('600519','2026-12-24'), ('920523','2026-12-25');",
+        )
+        .unwrap();
+        let missing = || missing_codes_for_date(file.path(), "2026-12-25").unwrap();
+        assert_eq!(missing(), ["600519"]);
+
+        db.execute_batch(
+            "CREATE TABLE board_member_snapshot(instrument_code TEXT, trade_date TEXT);
+             INSERT INTO board_member_snapshot VALUES
+               ('920522','2026-12-25'), ('920522','2026-12-25'),
+               ('920523','2026-12-25'), ('920524','2026-12-24'),
+               ('920525','2026-12-28'), ('830799','2026-12-25'),
+               ('92oops','2026-12-25'), ('000001','2026-12-25');",
+        )
+        .unwrap();
+        assert_eq!(missing(), ["600519", "920522"]);
     }
 }

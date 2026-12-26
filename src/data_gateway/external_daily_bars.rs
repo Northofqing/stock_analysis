@@ -167,14 +167,11 @@ pub async fn fetch_daily_bars_window(
     decode_bars(&instrument, start, end, limit, &result)
 }
 
-/// 6 位代码 → 交易所；北交所（8/4/9 开头）不被 ExternalV1 覆盖，返回 `None`。
+/// 6 位代码按统一证券身份解析，只接受当前沪深北 A 股。
 pub fn exchange_for_code(code: &str) -> Option<Exchange> {
     let identity = super::instrument_identity::resolve_production_equity(code, None).ok()?;
     identity.require_a_share().ok()?;
-    match identity.exchange() {
-        Exchange::Beijing => None,
-        exchange => Some(exchange),
-    }
+    Some(identity.exchange())
 }
 
 #[cfg(test)]
@@ -290,11 +287,12 @@ mod tests {
     }
 
     #[test]
-    fn exchange_inference_covers_sh_sz_and_rejects_bse() {
+    fn exchange_inference_covers_current_a_shares_and_rejects_ambiguous_codes() {
         assert_eq!(exchange_for_code("600396"), Some(Exchange::Shanghai));
         assert_eq!(exchange_for_code("002131"), Some(Exchange::Shenzhen));
         assert_eq!(exchange_for_code("300570"), Some(Exchange::Shenzhen));
-        assert_eq!(exchange_for_code("920083"), None);
+        assert_eq!(exchange_for_code("920083"), Some(Exchange::Beijing));
+        assert_eq!(exchange_for_code("920522"), Some(Exchange::Beijing));
         assert_eq!(exchange_for_code("830799"), None);
         assert_eq!(exchange_for_code("900901"), None);
         assert_eq!(exchange_for_code("6bad"), None);
