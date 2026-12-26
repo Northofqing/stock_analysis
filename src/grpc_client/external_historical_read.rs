@@ -61,8 +61,14 @@ impl ExternalHistoricalReadClient {
         query: ExternalHistoricalBarsQuery,
     ) -> Result<ExternalHistoricalObservation, GrpcError> {
         let mut retained = WindowTransportEvidence::default();
-        self.query_observed(query.into_request(), None, &mut retained, false)
-            .await
+        self.query_observed(
+            ExternalOperation::HistoricalBars,
+            query.into_request(),
+            None,
+            &mut retained,
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn query_minute15(
@@ -70,8 +76,14 @@ impl ExternalHistoricalReadClient {
         query: crate::grpc_client::external_v1::ExternalMinute15TailQuery,
         retained: &mut WindowTransportEvidence,
     ) -> Result<ExternalHistoricalObservation, GrpcError> {
-        self.query_observed(query.into_request(), None, retained, true)
-            .await
+        self.query_observed(
+            ExternalOperation::HistoricalBars,
+            query.into_request(),
+            None,
+            retained,
+            true,
+        )
+        .await
     }
 
     pub(crate) async fn query_window(
@@ -80,12 +92,39 @@ impl ExternalHistoricalReadClient {
         profile: &crate::data_gateway::ordinary_daily_change_window_contract::CompiledWindowProfile,
         retained: &mut WindowTransportEvidence,
     ) -> Result<ExternalHistoricalObservation, GrpcError> {
-        self.query_observed(query.into_request(), Some(profile), retained, false)
-            .await
+        self.query_observed(
+            ExternalOperation::HistoricalBars,
+            query.into_request(),
+            Some(profile),
+            retained,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn query_file(
+        &mut self,
+        read: crate::grpc_client::external_v1::FileDailyRead,
+        instrument: &crate::market_domain::InstrumentId,
+        day: chrono::NaiveDate,
+    ) -> Result<QueryResult, GrpcError> {
+        let (operation, request) = read
+            .request(instrument, day)
+            .map_err(|_| wire_error("external_file_request_invalid"))?;
+        self.query_observed(
+            operation,
+            request,
+            None,
+            &mut WindowTransportEvidence::default(),
+            false,
+        )
+        .await?
+        .result
     }
 
     async fn query_observed(
         &mut self,
+        operation: ExternalOperation,
         request: crate::grpc_client::external_pb::magic::market::v1::QueryRequest,
         profile: Option<
             &crate::data_gateway::ordinary_daily_change_window_contract::CompiledWindowProfile,
@@ -93,8 +132,9 @@ impl ExternalHistoricalReadClient {
         retained: &mut WindowTransportEvidence,
         minute15: bool,
     ) -> Result<ExternalHistoricalObservation, GrpcError> {
-        let operation = ExternalOperation::HistoricalBars;
-        let method = ExternalQueryMethod::HistoricalBars;
+        let method = ExternalQueryMethod::from_external_operation(operation)
+            .ok_or_else(|| wire_error("external_historical_method_invalid"))?;
+        let tdx = request.preferred_provider == "Tdx";
         if self.client.profile != ContractProfile::ExternalV1 {
             return Err(GrpcError::Unimplemented {
                 details: Box::default(),
@@ -144,8 +184,8 @@ impl ExternalHistoricalReadClient {
             retained.capabilities_hex = Some(hex::encode(&capabilities_wire));
         }
         let capability = match profile {
-            None if minute15 => {
-                require_provider_historical_capability(&capabilities_response.capabilities, "Tdx")?
+            None if tdx => {
+                require_bar_capability(&capabilities_response.capabilities, operation, "Tdx")?
             }
             None => require_historical_capability(&capabilities_response.capabilities)?,
             Some(profile) => {
@@ -177,7 +217,7 @@ impl ExternalHistoricalReadClient {
         let mut authorized = tonic::Request::new(request);
         self.client.attach_request_auth(&mut authorized)?;
         self.client.require_external_qualification()?;
-        retained.stage = "HistoricalBars".into();
+        retained.stage = format!("{operation:?}");
         let outcome = match &mut self.client.data {
             DataTransport::External(data) => {
                 if profile.is_some() {
@@ -227,7 +267,7 @@ impl ExternalHistoricalReadClient {
                         .map_err(GrpcError::from)
                     })
                     .and_then(|result| match profile {
-                        None if minute15 => observe_provider_historical_envelope(result, "Tdx"),
+                        None if tdx => observe_provider_historical_envelope(result, "Tdx"),
                         None => observe_historical_envelope(result),
                         Some(profile) => {
                             if result.admission != QueryAdmission::Admitted
@@ -329,9 +369,16 @@ fn require_provider_historical_capability<'a>(
     capabilities: &'a [Capability],
     provider: &str,
 ) -> Result<&'a Capability, GrpcError> {
+    require_bar_capability(capabilities, ExternalOperation::HistoricalBars, provider)
+}
+
+fn require_bar_capability<'a>(
+    capabilities: &'a [Capability],
+    operation: ExternalOperation,
+    provider: &str,
+) -> Result<&'a Capability, GrpcError> {
     let mut matching = capabilities.iter().filter(|capability| {
-        capability.operation == ExternalOperation::HistoricalBars as i32
-            && capability.provider == provider
+        capability.operation == operation as i32 && capability.provider == provider
     });
     let capability = matching
         .next()

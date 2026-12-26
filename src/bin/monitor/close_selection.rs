@@ -37,19 +37,17 @@ pub(super) async fn prepare(db: &DatabaseManager, day: NaiveDate) -> Result<(), 
     let limits = market_regime::refresh_after_close(db, day)?.ok_or("缺少当日收盘涨停池")?;
     let members = board_member::build_from_ranking(db, &date, 10, 10_000).await?;
     members.log();
-    let manifest = super::board_coverage::Coverage {
-        date: date.clone(),
-        total: members.boards_total,
-        failed: members.boards_failed,
-        snapshot_rows: members.snapshot_rows,
-        confirmed: members.per_board,
-    };
+    let manifest = super::board_coverage::Coverage::from_report(&date, members);
     // 缺口也归档，供巡检解释本轮为什么没有建池。
     save(
         &Path::new("data/board_coverage").join(format!("{date}.json")),
         &serde_json::to_vec(&manifest).map_err(|e| e.to_string())?,
     )?;
     manifest.require_ready(&date)?;
+    if let Err(error) = super::close_daily::fill(db, Path::new("data"), day, Some(&manifest)).await
+    {
+        log::warn!("[观察池] 板块日线补缺未完成，沿用现有有效行情: {error}");
+    }
     super::refresh_attribution_benchmark_if_needed(&date);
     let leaders = watch_pool_intraday::collect_leader_codes().await;
     if chrono::Local::now().date_naive() != day {
@@ -130,9 +128,14 @@ pub(super) fn archive(
     std::fs::create_dir_all(root.join("buy_zone_pushed")).map_err(|e| e.to_string())
 }
 
-pub(super) fn review(db: &DatabaseManager, day: NaiveDate) -> Result<(), String> {
+pub(super) async fn review(db: &DatabaseManager, day: NaiveDate) -> Result<(), String> {
     let root = Path::new("data");
+    if let Err(error) = super::close_daily::fill(db, root, day, None).await {
+        log::warn!("[计划复盘] 结果日线补缺未完成，缺数不计入分母: {error}");
+    }
     let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+    // 新库在首次导入成交前可能还没有 trades.source，复盘也需要区分成交来源。
+    stock_analysis::monitor::trade_ledger::ensure_schema(&mut conn)?;
     let text = stock_analysis::monitor::plan_tracking::review(&mut conn, root, day)?;
     save(&root.join("buy_zone_archive/review.txt"), text.as_bytes())
 }

@@ -43,6 +43,8 @@ pub(crate) const EXTERNAL_V1_CLIENT_DESCRIPTOR_SHA256: &str =
 pub(crate) enum ExternalQueryMethod {
     #[serde(rename = "OPERATION_HISTORICAL_BARS")]
     HistoricalBars,
+    #[serde(rename = "OPERATION_OUTCOME_DAILY_BARS")]
+    OutcomeDailyBars,
     #[serde(rename = "OPERATION_MONEY_FLOWS")]
     MoneyFlows,
     #[serde(rename = "OPERATION_BOARD_FLOWS")]
@@ -105,6 +107,7 @@ impl ExternalQueryMethod {
     fn generated_method(self) -> &'static str {
         match self {
             Self::HistoricalBars => "HistoricalBars",
+            Self::OutcomeDailyBars => "OutcomeDailyBars",
             Self::MoneyFlows => "MoneyFlows",
             Self::BoardFlows => "BoardFlows",
             Self::FuturesDelivery => "FuturesDelivery",
@@ -131,6 +134,7 @@ impl ExternalQueryMethod {
     fn path(self) -> &'static str {
         match self {
             Self::HistoricalBars => "/magic.market.v1.MarketDataService/HistoricalBars",
+            Self::OutcomeDailyBars => "/magic.market.v1.MarketDataService/OutcomeDailyBars",
             Self::MoneyFlows => "/magic.market.v1.MarketDataService/MoneyFlows",
             Self::BoardFlows => "/magic.market.v1.MarketDataService/BoardFlows",
             Self::FuturesDelivery => "/magic.market.v1.MarketDataService/FuturesDelivery",
@@ -192,6 +196,7 @@ impl ExternalQueryMethod {
         use crate::grpc_client::external_pb::magic::market::v1::Operation;
         match operation {
             Operation::HistoricalBars => Some(Self::HistoricalBars),
+            Operation::OutcomeDailyBars => Some(Self::OutcomeDailyBars),
             Operation::MoneyFlows => Some(Self::MoneyFlows),
             Operation::BoardFlows => Some(Self::BoardFlows),
             Operation::FuturesDelivery => Some(Self::FuturesDelivery),
@@ -480,6 +485,7 @@ impl ExternalQueryTransport {
         } else {
             match method {
                 ExternalQueryMethod::HistoricalBars => client.historical_bars(request).await,
+                ExternalQueryMethod::OutcomeDailyBars => client.outcome_daily_bars(request).await,
                 ExternalQueryMethod::MoneyFlows => client.money_flows(request).await,
                 ExternalQueryMethod::BoardFlows => client.board_flows(request).await,
                 ExternalQueryMethod::FuturesDelivery => client.futures_delivery(request).await,

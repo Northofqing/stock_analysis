@@ -441,7 +441,18 @@ pub async fn build_from_ranking(
                 )
                 .await
             {
-                Ok(GatewayBatch::Available { records, .. }) if !records.is_empty() => {
+                Ok(GatewayBatch::Available { records, evidence }) if !records.is_empty() => {
+                    // BK 成分请求没有日期选择器。只接受来源日与收盘榜一致的东财名单。
+                    if board_code.starts_with("BK")
+                        && evidence.provider == crate::market_domain::ProviderId::Eastmoney
+                        && evidence.source_at.as_deref() != Some(trade_date)
+                    {
+                        errors.push(format!(
+                            "{board_code} 成分来源日 {:?} 不符 {trade_date}",
+                            evidence.source_at
+                        ));
+                        continue;
+                    }
                     if let Some((_, total, expected_kind)) =
                         expected.filter(|(code, _, _)| *code == board_code.as_str())
                     {

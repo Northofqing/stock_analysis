@@ -12,6 +12,19 @@ pub(super) struct Coverage {
 }
 
 impl Coverage {
+    pub(super) fn from_report(
+        date: &str,
+        report: stock_analysis::monitor::board_member::RankingBuildReport,
+    ) -> Self {
+        Self {
+            date: date.into(),
+            total: report.boards_total,
+            failed: report.boards_failed,
+            snapshot_rows: report.snapshot_rows,
+            confirmed: report.per_board,
+        }
+    }
+
     pub(super) fn require_ready(&self, day: &str) -> Result<(), String> {
         let n = self.confirmed.len();
         if self.date != day || n.checked_add(self.failed) != Some(self.total) {

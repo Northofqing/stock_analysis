@@ -8,6 +8,9 @@
 //!   external_bars_import --codes 000001,600519 --date 2026-10-23 --window-days 10
 //!   external_bars_import --missing-for-date 2026-10-23 --db <path>
 //!   external_bars_import --codes 000001 --date 2026-10-23 --dry-run
+//!   external_bars_import --codes 920522 --date 2026-12-25 --source tdx-day --dry-run
+//!   external_bars_import --codes 600519 --date 2026-12-25 --source tdx-outcome --dry-run
+//! 默认 hithink 保留区间语义。两种 TDX 模式只写目标日，文件由 Windows 读取。
 //!
 //! `--missing-for-date` 从日线历史和当日板块快照中的北交所代码里扣除已有行。
 //! 只写来源提供的涨跌幅，缺失值保持 NULL。
@@ -18,7 +21,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use stock_analysis::data_gateway::external_daily_bars::{
-    exchange_for_code, fetch_daily_bars_window, ExternalDailyBar,
+    exchange_for_code, fetch_daily_bars_window, fetch_file_day, fetch_file_outcome,
+    ExternalDailyBar,
 };
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
@@ -32,6 +36,7 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 fn source_label_for(provider: &str) -> String {
     match provider {
         "Tonghuashun" | "HithinkFinance" => "hithink-web".to_owned(),
+        "Tdx" => "tdx-day-file".to_owned(),
         "Tencent" => "tencent-web".to_owned(),
         other if other.is_empty() => "external-web".to_owned(),
         other => format!("{}-web", other.to_ascii_lowercase()),
@@ -72,6 +77,22 @@ fn missing_codes_for_date(db: &std::path::Path, date: &str) -> Result<Vec<String
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let source = arg_value(&args, "--source");
+    let source = match source.as_deref() {
+        None if !args.iter().any(|a| a == "--source") => "hithink",
+        Some("hithink") => "hithink",
+        Some(s @ ("tdx-day" | "tdx-outcome"))
+            if !args
+                .iter()
+                .any(|a| matches!(a.as_str(), "--limit" | "--window-days")) =>
+        {
+            s
+        }
+        _ => {
+            eprintln!("--source 仅接受 hithink、tdx-day 或 tdx-outcome，TDX 不接受 --limit 或 --window-days");
+            std::process::exit(3);
+        }
+    };
     let db_path = arg_value(&args, "--db")
         .map(PathBuf::from)
         .or_else(|| std::env::var("STOCK_DB").ok().map(PathBuf::from));
@@ -180,9 +201,16 @@ fn main() {
             failed.push((code.clone(), "无法识别为当前沪深北 A 股代码".to_owned()));
             continue;
         };
-        match runtime.block_on(fetch_daily_bars_window(
-            &bundle, exchange, code, start, target, limit,
-        )) {
+        let result = match source {
+            "tdx-day" => runtime
+                .block_on(fetch_file_day(&bundle, code, target))
+                .map(|bar| vec![bar]),
+            "tdx-outcome" => runtime.block_on(fetch_file_outcome(&bundle, code, target)),
+            _ => runtime.block_on(fetch_daily_bars_window(
+                &bundle, exchange, code, start, target, limit,
+            )),
+        };
+        match result {
             Ok(bars) => match bars.into_iter().find(|bar| bar.date == target_date) {
                 Some(bar) => {
                     fetched += 1;
@@ -206,7 +234,7 @@ fn main() {
     if dry_run {
         for bar in &rows {
             println!(
-                "{} {} O={:.2} H={:.2} L={:.2} C={:.2} vol={:.0} amount={:?} provider={}",
+                "{} {} O={:.2} H={:.2} L={:.2} C={:.2} vol={:.2} amount={:?} provider={}",
                 bar.code,
                 bar.date,
                 bar.open,
@@ -295,6 +323,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_source_never_claims_to_be_local_or_web() {
+        assert_eq!(source_label_for("Tdx"), "tdx-day-file");
+        assert_eq!(source_label_for("Tonghuashun"), "hithink-web");
+    }
 
     #[test]
     fn missing_codes_include_only_same_day_new_members_once_and_keep_legacy_databases() {

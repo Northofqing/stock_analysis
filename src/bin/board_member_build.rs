@@ -4,10 +4,14 @@
 //!       board_member_build                 # 全市场（stock_concepts 里的 6 位代码）
 //!     ... board_member_build --codes 600396,000338
 //!     ... board_member_build --limit 100    # 先跑一小批验证
+//!     ... board_member_build --from-ranking --date 2026-12-25 --coverage-dir data/board_coverage
+//! 补归档只允许最近已收盘交易日，须两榜前十、完整成分及同日来源。
 //!
 //! 数据源只给「票 → 板块」，这里反向落成 `board_member`，
 //! 供 P5 板块轮动做「板块 → 成分股」。
 
+#[path = "monitor/board_coverage.rs"]
+mod board_coverage;
 use std::path::PathBuf;
 
 use diesel::prelude::*;
@@ -21,6 +25,42 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
         .position(|arg| arg == flag)
         .and_then(|index| args.get(index + 1))
         .cloned()
+}
+
+fn require_archive_ranks(conn: &mut SqliteConnection, date: &str) -> Result<(), String> {
+    #[derive(QueryableByName)]
+    struct Count {
+        #[diesel(sql_type=diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    let count = diesel::sql_query(
+        "SELECT COUNT(*) n FROM (
+        SELECT rank_fid FROM board_ranking_daily
+        WHERE trade_date=?1 AND rank_fid IN ('f3','f62') AND rank_position BETWEEN 0 AND 9
+            AND board_code GLOB 'BK[0-9][0-9][0-9][0-9]'
+        GROUP BY rank_fid HAVING COUNT(DISTINCT rank_position)=10 AND COUNT(DISTINCT board_code)=10
+    )",
+    )
+    .bind::<Text, _>(date)
+    .get_result::<Count>(conn)
+    .map_err(|e| e.to_string())?;
+    if count.n != 2 {
+        return Err("补归档需要涨幅和资金两份行业榜的完整前十，请先重建指定日榜单".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn archive_needs_both_rankings_even_when_one_has_ten_boards() {
+    use diesel::connection::SimpleConnection;
+    let mut c = SqliteConnection::establish(":memory:").unwrap();
+    c.batch_execute("CREATE TABLE board_ranking_daily(trade_date TEXT,rank_fid TEXT,rank_position INTEGER,board_code TEXT);
+        WITH RECURSIVE ranks(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ranks WHERE i<9)
+        INSERT INTO board_ranking_daily SELECT '2026-12-25','f3',i,printf('BK%04d',i) FROM ranks").unwrap();
+    assert!(require_archive_ranks(&mut c, "2026-12-25").is_err());
+    c.batch_execute("INSERT INTO board_ranking_daily SELECT trade_date,'f62',rank_position,board_code FROM board_ranking_daily").unwrap();
+    require_archive_ranks(&mut c, "2026-12-25").unwrap();
+    assert!(require_archive_ranks(&mut c, "2026-12-24").is_err());
 }
 
 #[tokio::main]
@@ -39,6 +79,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             runtime.exists().then_some(runtime)
         });
 
+    let coverage_dir = arg_value(&args, "--coverage-dir").map(PathBuf::from);
+    if args.iter().any(|a| a == "--coverage-dir")
+        && (coverage_dir.is_none() || !args.iter().any(|a| a == "--from-ranking"))
+    {
+        return Err("--coverage-dir 需要目录和 --from-ranking".into());
+    }
     if let Err(error) = DatabaseManager::init(db_path) {
         eprintln!("数据库初始化失败: {error}");
         std::process::exit(1);
@@ -53,14 +99,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 榜单模式：当日板块榜 top N → 成分股 → board_member（P5 选票入口用）。
     if args.iter().any(|arg| arg == "--from-ranking") {
-        let date = arg_value(&args, "--date")
-            .unwrap_or_else(|| chrono::Local::now().date_naive().format("%Y-%m-%d").to_string());
+        let date = arg_value(&args, "--date").unwrap_or_else(|| {
+            chrono::Local::now()
+                .date_naive()
+                .format("%Y-%m-%d")
+                .to_string()
+        });
         let top = arg_value(&args, "--top")
             .and_then(|raw| raw.parse::<usize>().ok())
             .unwrap_or(10);
         let per_board_limit = arg_value(&args, "--per-board-limit")
             .and_then(|raw| raw.parse::<u32>().ok())
             .unwrap_or(10_000);
+        if coverage_dir.is_some() {
+            let now =
+                chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap());
+            if top != 10
+                || date
+                    != stock_analysis::calendar::latest_completed_trading_day_at(now.naive_local())
+                        .to_string()
+            {
+                return Err("补归档仅支持最近已收盘交易日，要求 --top 10".into());
+            }
+            let mut conn = db.get_conn()?;
+            require_archive_ranks(&mut conn, &date)?;
+        }
         println!("[板块成分] 榜单模式 date={date} top={top} limit={per_board_limit}");
         match board_member::build_from_ranking(db, &date, top, per_board_limit).await {
             Ok(report) => {
@@ -77,6 +140,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if !report.failures.is_empty() {
                     return Err(format!("榜单构建有 {} 项失败", report.failures.len()).into());
+                }
+                if let Some(dir) = coverage_dir {
+                    let manifest = board_coverage::Coverage::from_report(&date, report);
+                    manifest.require_ready(&date)?;
+                    std::fs::create_dir_all(&dir)?;
+                    let path = dir.join(format!("{date}.json"));
+                    let tmp = dir.join(format!(".{date}.{}.tmp", std::process::id()));
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp)?;
+                    serde_json::to_writer(&mut f, &manifest)?;
+                    f.sync_all()?;
+                    std::fs::rename(&tmp, &path)?;
+                    println!(
+                        "已补归档 {}，确认 {}/{}",
+                        path.display(),
+                        manifest.confirmed.len(),
+                        manifest.total
+                    );
                 }
             }
             Err(error) => {
@@ -116,7 +199,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(offset) = arg_value(&args, "--offset").and_then(|raw| raw.parse::<usize>().ok()) {
         if offset >= codes.len() {
-            println!("[板块成分] offset={offset} 超出总数 {}，无事可做", codes.len());
+            println!(
+                "[板块成分] offset={offset} 超出总数 {}，无事可做",
+                codes.len()
+            );
             return Ok(());
         }
         codes.drain(..offset);

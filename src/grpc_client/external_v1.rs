@@ -100,6 +100,35 @@ pub(crate) fn build_external_historical_bars_query_request(
     .map(ExternalHistoricalBarsQuery)
 }
 
+/// Windows 端的日线文件只能显式请求。单日补缺与五日复盘分别绑定不同 RPC。
+#[derive(Clone, Copy)]
+pub(crate) enum FileDailyRead {
+    Day,
+    Outcome,
+}
+
+impl FileDailyRead {
+    pub(crate) fn request(
+        self,
+        id: &InstrumentId,
+        day: NaiveDate,
+    ) -> Result<(ExternalOperation, QueryRequest), ExternalContractError> {
+        let (operation, schema, data) = match self {
+            Self::Day => (
+                ExternalOperation::HistoricalBars,
+                "magic.market.historical_bars.request",
+                serde_json::json!({"instrument":id,"interval":"Day","start":day,"end":day,"limit":1}),
+            ),
+            Self::Outcome => (
+                ExternalOperation::OutcomeDailyBars,
+                "magic.market.outcome_daily_bars.request",
+                serde_json::json!({"instrument":id,"through":day,"limit":5,"outcome_due_at":format!("{day}T15:35:00+08:00")}),
+            ),
+        };
+        Ok((operation, assemble_request(schema, 2, "Tdx".into(), data)?))
+    }
+}
+
 /// Flow-only ExternalV1 entry point. The two profile catalogs are kept
 /// distinct even though their request JSON happens to have the same shape.
 pub fn build_external_flow_query_request(
@@ -801,6 +830,37 @@ mod tests {
         let payload = request.payload.expect("external request payload");
         let data = serde_json::from_slice(&payload.data).expect("external request JSON");
         (payload.schema, data, request.allow_unadmitted)
+    }
+
+    #[test]
+    fn file_day_and_outcome_are_explicit_external_v2_requests() {
+        let day = "2026-12-25".parse().unwrap();
+        let id = InstrumentId::new(
+            crate::market_domain::Exchange::Beijing,
+            "920522",
+            AssetClass::Equity,
+        )
+        .unwrap();
+        for (read, op, schema, expected) in [
+            (
+                FileDailyRead::Day,
+                ExternalOperation::HistoricalBars,
+                "magic.market.historical_bars.request",
+                json!({"instrument":id,"interval":"Day","start":"2026-12-25","end":"2026-12-25","limit":1}),
+            ),
+            (
+                FileDailyRead::Outcome,
+                ExternalOperation::OutcomeDailyBars,
+                "magic.market.outcome_daily_bars.request",
+                json!({"instrument":id,"through":"2026-12-25","limit":5,"outcome_due_at":"2026-12-25T15:35:00+08:00"}),
+            ),
+        ] {
+            let (operation, q) = read.request(&id, day).unwrap();
+            assert_eq!(operation, op);
+            assert_eq!(q.preferred_provider, "Tdx");
+            assert_eq!(q.payload.as_ref().unwrap().schema_version, 2);
+            assert_eq!(payload_json(q), (schema.to_string(), expected, false));
+        }
     }
 
     #[test]

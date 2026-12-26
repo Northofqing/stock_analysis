@@ -132,6 +132,7 @@ impl Drop for TestEnvGuard {
 }
 
 mod board_coverage;
+mod close_daily;
 mod close_selection;
 mod intraday_selection;
 mod notify;
@@ -16096,7 +16097,7 @@ async fn post_close_plan_scheduler() {
             continue;
         }
         if reviewed != Some(today) && now.time() >= threshold {
-            match close_selection::review(db, today) {
+            match close_selection::review(db, today).await {
                 Ok(()) => reviewed = Some(today),
                 Err(error) => log::warn!("[计划复盘] 未更新，保留重试: {error}"),
             }

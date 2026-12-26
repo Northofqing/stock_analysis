@@ -86,6 +86,42 @@ fn buying(
     Ok("待核交割单")
 }
 
+fn review_days(day: NaiveDate) -> [NaiveDate; 3] {
+    let first = next_trading_day(day);
+    let third = next_trading_day(next_trading_day(first));
+    [first, third, next_trading_day(next_trading_day(third))]
+}
+
+/// 仅补已推送计划中已到期且完全缺行的交易日。停牌、零成交或已有异常行都不覆盖。
+pub fn missing_review_days(
+    c: &mut SqliteConnection,
+    root: &Path,
+    as_of: NaiveDate,
+) -> Result<Vec<(String, NaiveDate)>, String> {
+    let mut missing = std::collections::BTreeSet::new();
+    for day in recent_trading_days(prev_trading_day(as_of), 20) {
+        let Some(plan) = sent_plan(root, day)? else {
+            continue;
+        };
+        for target in review_days(day).into_iter().filter(|d| *d <= as_of) {
+            for pick in &plan.picks {
+                let exists = diesel::sql_query(
+                    "SELECT EXISTS(SELECT 1 FROM stock_daily WHERE code=?1 AND date=?2) AS n",
+                )
+                .bind::<Text, _>(&pick.code)
+                .bind::<Text, _>(target.to_string())
+                .get_result::<Count>(c)
+                .map_err(|e| e.to_string())?
+                .n;
+                if exists == 0 {
+                    missing.insert((pick.code.clone(), target));
+                }
+            }
+        }
+    }
+    Ok(missing.into_iter().collect())
+}
+
 /// 回看前 20 个交易日。归档逐日留存，汇总滚动更新，缺失和未到期都不计入涨跌分母。
 pub fn review(c: &mut SqliteConnection, root: &Path, as_of: NaiveDate) -> Result<String, String> {
     #[derive(QueryableByName)]
@@ -104,9 +140,7 @@ pub fn review(c: &mut SqliteConnection, root: &Path, as_of: NaiveDate) -> Result
             continue;
         };
         let date = day.to_string();
-        let next = next_trading_day(day);
-        let third = next_trading_day(next_trading_day(next));
-        let fifth = next_trading_day(next_trading_day(third));
+        let dates = review_days(day);
         for pick in &plan.picks {
             if !pick.close.is_finite() || pick.close <= 0. {
                 return Err(format!("{date} {} 收盘价无效", pick.code));
@@ -129,7 +163,7 @@ pub fn review(c: &mut SqliteConnection, root: &Path, as_of: NaiveDate) -> Result
             let receipt =
                 buying(c, pick, &plan.execution_day, has_receipts).map_err(|e| e.to_string())?;
             let mut line = format!("{date} {} {event} · {receipt}", pick.code);
-            for (i, target) in [next, third, fifth].into_iter().enumerate() {
+            for (i, target) in dates.into_iter().enumerate() {
                 let value = if target > as_of {
                     "未到期".into()
                 } else {
@@ -206,7 +240,25 @@ mod tests {
         .unwrap();
         let day = "2026-12-25".parse().unwrap();
         assert!(!review(&mut c, root, day).unwrap().contains(" A "));
+        assert!(missing_review_days(&mut c, root, day).unwrap().is_empty());
         std::fs::write(root.join("buy_zone_pushed/2026-12-18"), "6").unwrap();
+        assert!(
+            missing_review_days(&mut c, root, day).unwrap().is_empty(),
+            "停牌日不能补"
+        );
+        c.batch_execute("DELETE FROM stock_daily WHERE date='2026-12-25'")
+            .unwrap();
+        assert!(
+            missing_review_days(&mut c, root, "2026-12-24".parse().unwrap())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            missing_review_days(&mut c, root, day).unwrap(),
+            vec![("A".to_string(), day)]
+        );
+        c.batch_execute("INSERT INTO stock_daily VALUES ('A','2026-12-25',9,100,0)")
+            .unwrap();
         let text = review(&mut c, root, day).unwrap();
         assert!(text.contains(" A 无触发记录 · 无券商买入记录"), "{text}");
         assert!(text.contains("D+1 +10.00% · D+3 缺数 · D+5 -10.00%"));
