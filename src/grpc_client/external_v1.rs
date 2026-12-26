@@ -140,27 +140,40 @@ pub fn build_external_query_request(
             )
         }
         Operation::BoardFlows => {
-            ensure_only_keys(&params, &["category", "interval", "limit"])?;
-            let category = params
-                .get("category")
-                .and_then(Value::as_str)
-                .filter(|value| matches!(*value, "Industry" | "Concept" | "Region"))
-                .ok_or(ExternalContractError::InvalidParameters)?;
-            let interval = params
-                .get("interval")
-                .and_then(Value::as_str)
-                .filter(|value| matches!(*value, "Day1" | "Day5" | "Day10"))
-                .ok_or(ExternalContractError::InvalidParameters)?;
-            let limit = params
-                .get("limit")
-                .and_then(Value::as_u64)
-                .filter(|value| (1..=200).contains(value))
-                .ok_or(ExternalContractError::InvalidParameters)?;
+            ensure_only_keys(&params, &["category", "interval", "limit", "trading_date"])?;
+            let version = if let Some(raw) = params.get("trading_date") {
+                let date = parse_iso_date(raw)?;
+                if *raw != date.to_string() || params["interval"] != "Day1" {
+                    return Err(ExternalContractError::InvalidParameters);
+                }
+                2
+            } else {
+                1
+            };
+            // 指定交易日的 v2 与实时 v1 使用相同的响应记录，但请求范围不同。
+            let max = match (
+                version,
+                params["category"].as_str(),
+                params["interval"].as_str(),
+            ) {
+                (2, Some("Concept"), _) => 500,
+                (2, Some("Industry"), _) => 200,
+                (1, Some("Industry" | "Concept" | "Region"), Some("Day1" | "Day5" | "Day10")) => {
+                    200
+                }
+                _ => return Err(ExternalContractError::InvalidParameters),
+            };
+            if !params["limit"]
+                .as_u64()
+                .is_some_and(|n| (1..=max).contains(&n))
+            {
+                return Err(ExternalContractError::InvalidParameters);
+            }
             (
                 "magic.market.board_flows.request",
-                1,
+                version,
                 "Eastmoney".to_owned(),
-                serde_json::json!({"category": category, "interval": interval, "limit": limit}),
+                params,
             )
         }
         Operation::SecurityMetadata => {
@@ -1099,6 +1112,40 @@ mod tests {
         ] {
             assert_eq!(
                 build_external_query_request(Operation::MoneyFlows, params).unwrap_err(),
+                ExternalContractError::InvalidParameters
+            );
+        }
+    }
+
+    #[test]
+    fn dated_day1_board_requests_pin_date_version_and_provider_limits() {
+        for (category, limit) in [("Industry", 200), ("Concept", 500)] {
+            let params = json!({"category":category,"interval":"Day1","limit":limit,"trading_date":"2026-12-25"});
+            let request =
+                build_external_flow_query_request(ExternalOperation::BoardFlows, params.clone())
+                    .unwrap();
+            assert_eq!(request.preferred_provider, "Eastmoney");
+            assert!(!request.allow_unadmitted);
+            let payload = request.payload.unwrap();
+            assert_eq!(payload.schema_version, 2);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&payload.data).unwrap(),
+                params
+            );
+        }
+        for (cat, interval, limit, date) in [
+            ("Region", "Day1", 20, "2026-12-25"),
+            ("Industry", "Day5", 20, "2026-12-25"),
+            ("Industry", "Day1", 201, "2026-12-25"),
+            ("Concept", "Day1", 501, "2026-12-25"),
+            ("Concept", "Day1", 50, "2026-12-32"),
+            ("Industry", "Day1", 20, "2026-1-2"),
+        ] {
+            let params =
+                json!({"category":cat,"interval":interval,"limit":limit,"trading_date":date});
+            assert_eq!(
+                build_external_flow_query_request(ExternalOperation::BoardFlows, params)
+                    .unwrap_err(),
                 ExternalContractError::InvalidParameters
             );
         }

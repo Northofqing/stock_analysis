@@ -316,31 +316,39 @@ impl BoardDataGateway {
         )
     }
 
-    /// Snapshot fallback only. Verify the external build, capability, wire and
+    /// Verify the external build, capability, wire and
     /// individual record evidence before projecting a single Day1 page.
     pub(crate) async fn external_industry_snapshot(
         &self,
         bundle: &std::path::Path,
-        limit: u32,
+        trading_date: Option<chrono::NaiveDate>,
     ) -> Result<GatewayBatch<BoardFlowFact>, GatewayError> {
-        use super::external_flow::{admit_board_flows, FlowRatioUnit};
+        use super::external_flow::{
+            admit_board_flows, admit_dated_industry, FlowRatioUnit, INDUSTRY_LIMIT,
+        };
         use super::grpc_source::{map_external_connection_error, map_external_query_error};
         use crate::grpc_client::client::external_flow_read::ExternalFlowReadClient;
         use crate::grpc_client::external_pb::magic::market::v1::Operation as ExternalOperation;
         use crate::grpc_client::pb::magic::market::v1::Operation;
         use crate::market_domain::FlowInterval;
 
+        let limit = if trading_date.is_some() {
+            INDUSTRY_LIMIT
+        } else {
+            100
+        };
+        let mut params = serde_json::json!({"category":"Industry","interval":"Day1","limit":limit});
+        if let Some(date) = trading_date {
+            params["trading_date"] = serde_json::json!(date);
+        }
         let request_hash =
-            acquisition_request_hash(FLOW_CAPABILITY, format!("ExternalV1:Industry:Day1:{limit}"));
+            acquisition_request_hash(FLOW_CAPABILITY, format!("ExternalV1:{params}"));
         let result = async {
             let mut reader = ExternalFlowReadClient::connect_client_bundle(bundle)
                 .await
                 .map_err(map_external_connection_error)?;
             let response = reader
-                .query_once(
-                    ExternalOperation::BoardFlows,
-                    serde_json::json!({"category":"Industry","interval":"Day1","limit":limit}),
-                )
+                .query_once(ExternalOperation::BoardFlows, params)
                 .await
                 .map_err(map_external_connection_error)?;
             log::info!(
@@ -351,13 +359,11 @@ impl BoardDataGateway {
             let q = response
                 .result
                 .map_err(|error| map_external_query_error(Operation::BoardFlows, &error))?;
-            let page = admit_board_flows(
-                BoardKind::Industry,
-                FlowInterval::Day1,
-                limit,
-                &q,
-                chrono::Utc::now(),
-            )?;
+            let now = chrono::Utc::now();
+            let page = match trading_date {
+                Some(date) => admit_dated_industry(date, &q, now)?,
+                None => admit_board_flows(BoardKind::Industry, FlowInterval::Day1, limit, &q, now)?,
+            };
             let records = page
                 .records()
                 .iter()

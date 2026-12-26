@@ -511,6 +511,57 @@ fn optional_ratio(
         .transpose()
 }
 
+pub(super) const INDUSTRY_LIMIT: u32 = 200;
+
+/// v2 返回交易日，不能伪造一个盘中时间戳。实时 v1 继续校验证据时刻。
+pub(super) fn admit_dated_industry(
+    date: NaiveDate,
+    q: &QueryResult,
+    now: DateTime<Utc>,
+) -> Result<GatewayBatch<ExternalBoardFlowRow>, GatewayError> {
+    let (evidence, observed_at) = admitted_envelope(q, BOARD_CAPABILITY, now)?;
+    if q.source_at != date.to_string()
+        || date > shanghai_date(observed_at)
+        || date > shanghai_date(now)
+    {
+        return Err(invalid(
+            BOARD_CAPABILITY,
+            format!(
+                "行业日榜来源日期 {} 与请求 {date} 或观测时间不符",
+                q.source_at
+            ),
+        ));
+    }
+    // 来源按资金排序。达到上限时即使 complete=true，也无法证明涨幅排名完整。
+    if q.records.is_empty() || q.records.len() >= INDUSTRY_LIMIT as usize {
+        return Err(invalid(
+            BOARD_CAPABILITY,
+            format!("行业日榜为空或可能截断，实际 {} 条", q.records.len()),
+        ));
+    }
+    let page = decode_board_page(
+        BoardKind::Industry,
+        FlowInterval::Day1,
+        INDUSTRY_LIMIT,
+        q,
+        evidence,
+    )?;
+    for (index, row) in page.records().iter().enumerate() {
+        if row.rank as usize != index + 1
+            || !row.board_code.starts_with("BK")
+            || !crate::grpc_client::external_v1::is_eastmoney_board_code(&row.board_code)
+            || row.return_ratio.is_none()
+            || row.main_net.is_none()
+        {
+            return Err(invalid(
+                BOARD_CAPABILITY,
+                format!("行业日榜第 {} 行编号、名次或指标不完整", index + 1),
+            ));
+        }
+    }
+    Ok(page)
+}
+
 /// Admits one bounded ranked page. It does not prove the complete board
 /// universe, and never merges pages from separate requests.
 pub fn admit_board_flows(
@@ -563,6 +614,16 @@ pub fn admit_board_flows(
         ));
     }
     require_recent_source_date(shanghai_date(source_at), observed_at, now, BOARD_CAPABILITY)?;
+    decode_board_page(requested_category, requested_interval, limit, q, evidence)
+}
+
+fn decode_board_page(
+    requested_category: BoardKind,
+    requested_interval: FlowInterval,
+    limit: u32,
+    q: &QueryResult,
+    evidence: BatchEvidence,
+) -> Result<GatewayBatch<ExternalBoardFlowRow>, GatewayError> {
     let mut seen_codes = HashSet::with_capacity(q.records.len());
     let mut seen_ranks = HashSet::with_capacity(q.records.len());
     let mut records = Vec::with_capacity(q.records.len());
@@ -845,6 +906,44 @@ mod tests {
         assert_eq!(row.leader_instrument.as_ref().unwrap().code(), "600276");
         assert_eq!(row.evidence.source_at(), Some("1790753970"));
         assert_eq!(batch.evidence().source_at.as_deref(), Some("1790753970"));
+    }
+
+    #[test]
+    fn dated_board_page_binds_the_requested_day_without_relaxing_realtime() {
+        let now = observed_now(1_790_794_372_052);
+        let day = shanghai_date(now);
+        let response = || {
+            let mut q = board_response();
+            q.source_at = day.to_string();
+            let mut row: Value = serde_json::from_slice(&q.records[0].data).unwrap();
+            row["evidence"]["source_at"] = json!(day);
+            mutate_record(&mut q, "evidence", row["evidence"].clone());
+            q
+        };
+        let mut q = response();
+        let dated = |response: &QueryResult| admit_dated_industry(day, response, now);
+        let page = dated(&q).unwrap();
+        assert_eq!(page.records()[0].board_code, "BK1216");
+        assert_eq!(page.evidence().source_at, Some(day.to_string()));
+        assert!(admit_board_flows(BoardKind::Industry, FlowInterval::Day1, 200, &q, now).is_err());
+        assert!(admit_dated_industry(day.pred_opt().unwrap(), &q, now).is_err());
+        assert!(admit_dated_industry(day, &q, now + chrono::Duration::minutes(1)).is_err());
+        assert!(dated(&board_response()).is_err());
+        for (key, bad) in [
+            ("board_code", json!("gn_other")),
+            ("rank", json!(2)),
+            ("category", json!("Concept")),
+            ("main_net", Value::Null),
+        ] {
+            let mut invalid = response();
+            mutate_record(&mut invalid, key, bad);
+            assert!(dated(&invalid).is_err(), "{key}");
+        }
+        let mut capped = response();
+        capped.records.resize(200, q.records[0].clone());
+        assert!(dated(&capped).is_err());
+        q.complete = false;
+        assert!(dated(&q).is_err());
     }
 
     #[test]

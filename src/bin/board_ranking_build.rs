@@ -24,7 +24,16 @@ async fn main() {
         .iter()
         .position(|arg| arg == "--date")
         .and_then(|index| args.get(index + 1).cloned())
-        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+        .unwrap_or_else(|| {
+            let today = chrono::Utc::now()
+                .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+                .date_naive();
+            if stock_analysis::calendar::is_trading_day(today) {
+                today.to_string()
+            } else {
+                stock_analysis::calendar::prev_trading_day(today).to_string()
+            }
+        });
 
     DatabaseManager::init_retained_monitor(Some(std::path::PathBuf::from(&db_path)))
         .unwrap_or_else(|error| {
@@ -49,6 +58,9 @@ async fn main() {
             );
             for error in &report.errors {
                 println!("  ! {error}");
+            }
+            if report.persisted == 0 {
+                std::process::exit(1);
             }
         }
         Err(error) => {

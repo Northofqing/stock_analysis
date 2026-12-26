@@ -24,7 +24,7 @@ use encoding_rs::GBK;
 
 use crate::database::DatabaseManager;
 
-/// 行业榜单页最多取 100 行，新浪概念榜继续保留全部可用概念。
+/// 盘中保留实时页大小。收盘日榜独立使用行业接口上限，排序后再取前十。
 const TOP_N: usize = 100;
 const SINA_CONCEPT_LIMIT: usize = 200;
 
@@ -238,9 +238,14 @@ fn ranked_rows(
     if day.to_string() != date {
         return Err(format!("板块来源日期 {day} 与目标 {date} 不一致"));
     }
+    Ok(rank_metrics(batch.records()))
+}
+
+// 指定日期的日榜已由网关按交易日准入，实时榜由上面的来源时刻确定交易日。
+fn rank_metrics(records: &[crate::data_gateway::BoardFlowFact]) -> (Vec<BoardRow>, Vec<BoardRow>) {
     let mut by_change = Vec::new();
     let mut by_inflow = Vec::new();
-    for fact in batch.records() {
+    for fact in records {
         let row = BoardRow {
             code: fact.code.clone(),
             name: fact.name.clone(),
@@ -256,7 +261,7 @@ fn ranked_rows(
     }
     rank_changes(&mut by_change);
     by_inflow.sort_by(|a, b| b.main_inflow.partial_cmp(&a.main_inflow).unwrap());
-    Ok((by_change, by_inflow))
+    (by_change, by_inflow)
 }
 
 fn persist(
@@ -301,34 +306,63 @@ fn persist(
     })
 }
 
+fn dated_snapshot(
+    date: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<Option<chrono::NaiveDate>, String> {
+    let day = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|e| e.to_string())?;
+    if day.to_string() != date || day > now.date() || !crate::calendar::is_trading_day(day) {
+        return Err(format!("非法板块交易日 {date}"));
+    }
+    Ok((day <= crate::calendar::latest_completed_trading_day_at(now)).then_some(day))
+}
+
 pub async fn refresh_board_rankings(
     db: &DatabaseManager,
     date: &str,
 ) -> Result<BoardReport, String> {
     let mut report = BoardReport::default();
 
+    let now = chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap());
+    let dated = dated_snapshot(date, now.naive_local())?;
     let gateway = crate::data_gateway::BoardDataGateway::default();
-    let local = gateway
-        .day1_flows(crate::data_gateway::BoardKind::Industry, TOP_N as u32)
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|batch| ranked_rows(date, &batch));
-    let (mut f3, mut f62) = local.unwrap_or_else(|error| {
-        report
-            .errors
-            .push(format!("LocalBridge BoardFlows: {error}"));
-        Default::default()
-    });
+    let bundle = std::env::var_os("GRPC_MARKET_CLIENT_BUNDLE")
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from);
+    let mut f3 = Vec::new();
+    let mut f62 = Vec::new();
+
+    // 盘后先取指定交易日的完整行业页。盘中保持原顺序，历史补跑绝不使用当天快照。
+    if let Some(day) = dated {
+        if let Some(path) = &bundle {
+            match gateway.external_industry_snapshot(path, Some(day)).await {
+                Ok(batch) => (f3, f62) = rank_metrics(batch.records()),
+                Err(e) => report.errors.push(format!("ExternalV1 日榜 {date}: {e}")),
+            }
+        } else {
+            report.errors.push("缺少 GRPC_MARKET_CLIENT_BUNDLE".into());
+        }
+        if day != now.date_naive() && (f3.is_empty() || f62.is_empty()) {
+            return Err(format!(
+                "{date} 历史板块日榜不可用，禁止使用实时榜回填。{}",
+                report.errors.join("；")
+            ));
+        }
+    }
     if f3.is_empty() || f62.is_empty() {
-        if let Some(bundle) =
-            std::env::var_os("GRPC_MARKET_CLIENT_BUNDLE").filter(|p| !p.is_empty())
-        {
-            let external = gateway
-                .external_industry_snapshot(std::path::Path::new(&bundle), TOP_N as u32)
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|batch| ranked_rows(date, &batch));
-            match external {
+        for external in [false, true] {
+            let response = if external {
+                let Some(path) = &bundle else { break };
+                gateway.external_industry_snapshot(path, None).await
+            } else {
+                gateway
+                    .day1_flows(crate::data_gateway::BoardKind::Industry, TOP_N as u32)
+                    .await
+            };
+            match response
+                .map_err(|e| e.to_string())
+                .and_then(|batch| ranked_rows(date, &batch))
+            {
                 Ok((changes, flows)) => {
                     if f3.is_empty() {
                         f3 = changes;
@@ -336,10 +370,18 @@ pub async fn refresh_board_rankings(
                     if f62.is_empty() {
                         f62 = flows;
                     }
+                    if !f3.is_empty() && !f62.is_empty() {
+                        break;
+                    }
                 }
-                Err(error) => report
-                    .errors
-                    .push(format!("ExternalV1 BoardFlows: {error}")),
+                Err(e) => {
+                    let source = if external {
+                        "ExternalV1"
+                    } else {
+                        "LocalBridge"
+                    };
+                    report.errors.push(format!("{source} BoardFlows: {e}"));
+                }
             }
         }
     }
@@ -416,6 +458,54 @@ pub fn top_gaining_boards(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_date_uses_shanghai_session_and_rejects_non_trading_days() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let before = day.and_hms_opt(14, 50, 0).unwrap();
+        let close = day.and_hms_opt(15, 0, 0).unwrap();
+        assert_eq!(dated_snapshot("2026-12-25", before).unwrap(), None);
+        assert_eq!(dated_snapshot("2026-12-25", close).unwrap(), Some(day));
+        let saturday = close + chrono::Duration::days(1);
+        assert_eq!(dated_snapshot("2026-12-25", saturday).unwrap(), Some(day));
+        assert!(dated_snapshot("2026-12-26", saturday).is_err());
+        assert!(dated_snapshot("2026-12-28", saturday).is_err());
+    }
+
+    #[test]
+    fn industry_snapshot_keeps_gainers_beyond_first_hundred_money_ranks() {
+        use crate::data_gateway::{BatchEvidence, BoardFlowFact, BoardKind, GatewayBatch};
+        let batch = GatewayBatch::Available {
+            evidence: BatchEvidence {
+                provider: crate::market_domain::ProviderId::Eastmoney,
+                source: "grpc-mtls:test".into(),
+                source_at: Some("2026-12-25".into()),
+                observed_at: "unix-ms:1798260855907".into(),
+                batch_id: "test-daily".into(),
+            },
+            records: (1..=128)
+                .map(|rank| BoardFlowFact {
+                    code: format!("BK{rank:04}"),
+                    name: format!("板块{rank}"),
+                    kind: BoardKind::Industry,
+                    rank,
+                    return_pct: Some(match rank {
+                        56 => 1.93,
+                        108 => 0.48,
+                        _ => -0.5,
+                    }),
+                    main_net_yuan: Some(1000.0 - f64::from(rank)),
+                    leader_name: None,
+                    leader_code: None,
+                })
+                .collect(),
+        };
+        let (changes, flows) = rank_metrics(batch.records());
+        assert_eq!((changes.len(), flows.len()), (128, 128));
+        assert_eq!(changes[1].code, "BK0108");
+        assert_eq!(flows[107].code, "BK0108");
+        assert!(ranked_rows("2026-12-25", &batch).is_err());
+    }
 
     #[test]
     fn board_flows_require_source_date_and_rank_each_observed_metric() {
