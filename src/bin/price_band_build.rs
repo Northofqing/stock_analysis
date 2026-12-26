@@ -89,5 +89,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for error in &report.errors {
         println!("  ! {error}");
     }
+    if !report.errors.is_empty() {
+        std::process::exit(2);
+    }
     Ok(())
 }

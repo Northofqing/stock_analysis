@@ -3,22 +3,23 @@
 //!   set -a && . ./.env && set +a
 //!   STOCK_DB=data/stock_analysis.db ./target/release/qualified_facts_probe 001216 2026-11-18
 //!
-//! 只读：走本地桥 op 67（与 trading_fact_snapshot 生产者同一条路径）。
+//! 只读：走 Windows ExternalV1 op 67（与 trading_fact_snapshot 生产者同一条路径）。
 
 use serde_json::json;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let code = std::env::args().nth(1).unwrap_or_else(|| "001216".to_owned());
-    let date = std::env::args().nth(2).unwrap_or_else(|| "2026-11-18".to_owned());
-    let exchange = match code.chars().next() {
-        Some('6') => "Shanghai",
-        Some('0') | Some('3') => "Shenzhen",
-        _ => "Shanghai",
-    };
+    let code = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "001216".to_owned());
+    let date = std::env::args()
+        .nth(2)
+        .unwrap_or_else(|| "2026-11-18".to_owned());
+    let identity =
+        stock_analysis::data_gateway::instrument_identity::resolve_production_equity(&code, None)?;
     let bridge = stock_analysis::data_gateway::grpc_source::bridge_for("QualifiedTradingFacts")?;
     let params = json!({
-        "instruments": [{"exchange": exchange, "code": code, "asset_class": "Equity"}],
+        "instruments": [identity.instrument()],
         "dates": [date],
         "include": ["lifecycle", "price_band"],
     });

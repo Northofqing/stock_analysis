@@ -23,8 +23,11 @@ use diesel::sql_types::Text;
 use serde_json::{json, Value};
 
 use crate::data_gateway::grpc_source;
+use crate::data_gateway::instrument_identity::resolve_production_equity;
 use crate::data_gateway::provider_observed_trading_facts::{self, ProviderObservedTradingFact};
 use crate::database::DatabaseManager;
+use crate::grpc_client::envelope::{QueryAdmission, QueryResult};
+use crate::market_domain::InstrumentId;
 
 /// op 67 的 instruments 上限（对端清单 §1.2）。
 const MAX_INSTRUMENTS_PER_QUERY: usize = 50;
@@ -89,25 +92,90 @@ fn collect_target_codes(conn: &mut SqliteConnection) -> Result<Vec<String>, Stri
     let ticket_rows: Vec<CodeRow> =
         diesel::sql_query("SELECT code FROM ticket_lifecycle WHERE close_date IS NULL")
             .load(conn)
-            .unwrap_or_default();
+            .map_err(|e| format!("读取活跃票据失败: {e}"))?;
     for row in ticket_rows {
         codes.insert(row.code);
     }
 
-    for position in crate::portfolio::load_positions().unwrap_or_default() {
+    for position in crate::portfolio::load_positions()? {
         codes.insert(position.code);
     }
 
     Ok(codes.into_iter().collect())
 }
 
-/// 6 → Shanghai；0/3 → Shenzhen（与项目其它 InstrumentId 推断一致）。
-fn exchange_for(code: &str) -> &'static str {
-    match code.chars().next() {
-        Some('6') => "Shanghai",
-        Some('0') | Some('3') => "Shenzhen",
-        _ => "Shanghai",
+/// 组合响应的价格带证据有自己的供应商和批次，按证券、交易日和观测时间关联。
+fn parse_snapshot_batch(
+    result: &QueryResult,
+    requested: &[InstrumentId],
+    trade_date: &str,
+) -> Result<Vec<ProviderObservedTradingFact>, String> {
+    if result.admission != QueryAdmission::Admitted
+        || !result.diagnostic_blocker.is_empty()
+        || !result.complete
+        || result.selected_provider != "Composition"
+        || result.observed_at.trim().is_empty()
+        || result.records.len() != requested.len()
+    {
+        return Err(format!(
+            "价格带未准入或响应不完整 provider={} complete={} records={}/{} blocker={}",
+            result.selected_provider,
+            result.complete,
+            result.records.len(),
+            requested.len(),
+            result.diagnostic_blocker
+        ));
     }
+    let mut pending: std::collections::HashSet<_> = requested.iter().collect();
+    let mut facts = Vec::with_capacity(requested.len());
+    for record in &result.records {
+        if record.schema != "magic.market.qualified_trading_fact"
+            || record.schema_version != 1
+            || record.content_type != "application/json; charset=utf-8"
+        {
+            return Err(format!(
+                "价格带记录格式不符: {} v{}",
+                record.schema, record.schema_version
+            ));
+        }
+        let value: Value = serde_json::from_slice(&record.data).map_err(|e| e.to_string())?;
+        let fact =
+            provider_observed_trading_facts::parse_fact(&value).map_err(|e| e.to_string())?;
+        let id: InstrumentId =
+            serde_json::from_value(value["instrument"].clone()).map_err(|e| e.to_string())?;
+        if !pending.remove(&id) || fact.date != trade_date || fact.observed_at != result.observed_at
+        {
+            return Err(format!(
+                "{} {} 标的重复、未请求或观测不匹配",
+                fact.code, fact.date
+            ));
+        }
+        if let Some(evidence) = &fact.price_band_evidence {
+            let source = evidence.source_at.as_deref().ok_or("价格带缺少来源时间")?;
+            let instant = crate::data_gateway::parse_evidence_instant(
+                "QualifiedTradingFacts",
+                crate::market_domain::ProviderId::Tencent,
+                "price_band_evidence.source_at",
+                source,
+            )
+            .map_err(|e| e.to_string())?;
+            let day = instant
+                .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+                .date_naive();
+            if day.to_string() != trade_date
+                || evidence.batch_id.trim().is_empty()
+                || evidence.provider != "Tencent"
+                || fact.price_band_source
+                    != Some(
+                        provider_observed_trading_facts::TradingFactSource::TencentMarketStatistics,
+                    )
+            {
+                return Err(format!("{} 价格带来源或交易日不符: {source}", fact.code));
+            }
+        }
+        facts.push(fact);
+    }
+    Ok(facts)
 }
 
 pub async fn refresh_daily_snapshots(
@@ -130,17 +198,14 @@ pub async fn refresh_daily_snapshots(
     let bridge = grpc_source::bridge_for("QualifiedTradingFacts")
         .map_err(|e| format!("grpc bridge unavailable: {e}"))?;
 
-    for chunk in codes.chunks(MAX_INSTRUMENTS_PER_QUERY) {
-        let instruments: Vec<Value> = chunk
-            .iter()
-            .map(|code| {
-                json!({
-                    "exchange": exchange_for(code),
-                    "code": code,
-                    "asset_class": "Equity",
-                })
-            })
-            .collect();
+    let mut targets = Vec::with_capacity(codes.len());
+    for code in codes {
+        match resolve_production_equity(&code, None) {
+            Ok(identity) => targets.push(identity.instrument().clone()),
+            Err(error) => report.errors.push(format!("标的 {code} 无法识别: {error}")),
+        }
+    }
+    for instruments in targets.chunks(MAX_INSTRUMENTS_PER_QUERY) {
         let params = json!({
             "instruments": instruments,
             "dates": [trade_date],
@@ -152,53 +217,40 @@ pub async fn refresh_daily_snapshots(
             Err(error) => {
                 report
                     .errors
-                    .push(format!("查询失败 ({}..): {error}", &chunk[0]));
+                    .push(format!("查询失败 ({}..): {error}", instruments[0].code()));
                 continue;
             }
         };
-        if !result.diagnostic_blocker.is_empty() {
-            report.errors.push(format!(
-                "诊断读取被拒 ({}..): {}",
-                &chunk[0], result.diagnostic_blocker
-            ));
-            continue;
-        }
-
-        for record in &result.records {
-            let value: Value = match serde_json::from_slice(&record.data) {
-                Ok(value) => value,
-                Err(error) => {
-                    report.errors.push(format!("record 非 JSON: {error}"));
-                    continue;
-                }
-            };
-            let fact = match provider_observed_trading_facts::parse_fact(&value) {
-                Ok(fact) => fact,
-                Err(error) => {
-                    report.errors.push(format!("record 解析失败: {error}"));
-                    continue;
-                }
-            };
-            report.queried += 1;
-            match persist(db, &fact) {
-                Ok(()) => {
-                    report.persisted += 1;
-                    if !fact.price_band_available() {
-                        report.without_price_band += 1;
-                    }
-                }
-                Err(error) => report
+        let facts = match parse_snapshot_batch(&result, instruments, trade_date) {
+            Ok(facts) => facts,
+            Err(error) => {
+                report
                     .errors
-                    .push(format!("{} 落库失败: {error}", fact.code)),
+                    .push(format!("{}.. {error}", instruments[0].code()));
+                continue;
             }
+        };
+        report.queried += facts.len();
+        let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+        match conn.transaction(|conn| facts.iter().try_for_each(|fact| persist(conn, fact))) {
+            Ok(()) => {
+                report.persisted += facts.len();
+                report.without_price_band +=
+                    facts.iter().filter(|f| !f.price_band_available()).count();
+            }
+            Err(error) => report
+                .errors
+                .push(format!("{}.. 批量落库失败: {error}", instruments[0].code())),
         }
     }
 
     Ok(report)
 }
 
-fn persist(db: &DatabaseManager, fact: &ProviderObservedTradingFact) -> Result<(), String> {
-    let mut conn = db.get_conn().map_err(|e| e.to_string())?;
+fn persist(
+    conn: &mut SqliteConnection,
+    fact: &ProviderObservedTradingFact,
+) -> diesel::QueryResult<()> {
     let quality = match fact.quality {
         provider_observed_trading_facts::TradingFactQuality::ProviderObserved => {
             "provider_observed"
@@ -244,8 +296,7 @@ fn persist(db: &DatabaseManager, fact: &ProviderObservedTradingFact) -> Result<(
     )
     .bind::<diesel::sql_types::Nullable<Text>, _>(evidence_batch)
     .bind::<Text, _>(&fact.observed_at)
-    .execute(&mut *conn)
-    .map_err(|e| format!("upsert snapshot: {e}"))?;
+    .execute(conn)?;
     Ok(())
 }
 
@@ -255,8 +306,82 @@ mod tests {
 
     #[test]
     fn exchange_infers_shanghai_for_6_and_shenzhen_for_0_or_3() {
-        assert_eq!(exchange_for("600396"), "Shanghai");
-        assert_eq!(exchange_for("000813"), "Shenzhen");
-        assert_eq!(exchange_for("300750"), "Shenzhen");
+        use crate::market_domain::Exchange;
+        for (code, exchange) in [
+            ("600396", Exchange::Shanghai),
+            ("000813", Exchange::Shenzhen),
+            ("300750", Exchange::Shenzhen),
+            ("920522", Exchange::Beijing),
+        ] {
+            assert_eq!(
+                resolve_production_equity(code, None)
+                    .unwrap()
+                    .instrument()
+                    .exchange(),
+                exchange
+            );
+        }
+        assert!(resolve_production_equity("830799", None).is_err());
+    }
+
+    #[test]
+    fn price_band_binds_the_entire_request_and_source_day() {
+        use crate::grpc_client::envelope::{AcquisitionProvenance, CanonicalRecord};
+        let id = resolve_production_equity("600519", None).unwrap();
+        let day = "2026-12-25";
+        let observed = "2026-12-26T12:54:37+08:00";
+        let row = json!({"instrument":id.instrument(),"date":day,"quality":"provider_observed",
+            "source":"tdx-security-metadata","observed_at":observed,
+            "limit_down":9.0,"limit_up":11.0,"price_band_source":"tencent-market-statistics",
+            "price_band_evidence":{"provider":"Tencent","source_at":"2026-12-25T16:14:44+08:00",
+                "observed_at":"1798260877","batch_id":"inner"}});
+        let mut q = QueryResult {
+            admission: QueryAdmission::Admitted,
+            diagnostic_blocker: String::new(),
+            selected_provider: "Composition".into(),
+            batch_id: "outer".into(),
+            observed_at: observed.into(),
+            source_at: String::new(),
+            complete: true,
+            provenance: AcquisitionProvenance::ExternalMtlsAuthority("grpc-mtls:test".into()),
+            records: vec![CanonicalRecord {
+                schema: "magic.market.qualified_trading_fact".into(),
+                schema_version: 1,
+                content_type: "application/json; charset=utf-8".into(),
+                data: serde_json::to_vec(&row).unwrap(),
+            }],
+        };
+        let requested = std::slice::from_ref(id.instrument());
+        let parse = |q: &QueryResult| parse_snapshot_batch(q, requested, day);
+        assert_eq!(parse(&q).unwrap()[0].limit_up, Some(11.0));
+        let other = resolve_production_equity("000001", None).unwrap();
+        assert!(parse_snapshot_batch(&q, std::slice::from_ref(other.instrument()), day).is_err());
+        assert!(parse_snapshot_batch(&q, requested, "2026-12-24").is_err());
+        q.records.push(q.records[0].clone());
+        assert!(parse_snapshot_batch(
+            &q,
+            &[id.instrument().clone(), other.instrument().clone()],
+            day
+        )
+        .is_err());
+        q.records.pop();
+        q.complete = false;
+        assert!(parse(&q).is_err());
+        q.complete = true;
+        let mut wrong = row.clone();
+        wrong["price_band_evidence"]["source_at"] = json!("2026-12-24T15:00:00+08:00");
+        q.records[0].data = serde_json::to_vec(&wrong).unwrap();
+        assert!(parse(&q).is_err());
+        let mut missing = row;
+        for key in [
+            "price_band_evidence",
+            "price_band_source",
+            "limit_up",
+            "limit_down",
+        ] {
+            missing[key] = Value::Null;
+        }
+        q.records[0].data = serde_json::to_vec(&missing).unwrap();
+        assert!(!parse(&q).unwrap()[0].price_band_available());
     }
 }
